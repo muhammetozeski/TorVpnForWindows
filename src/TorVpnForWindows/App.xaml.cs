@@ -55,11 +55,7 @@ public partial class App : Application
         if (args.Length > 0)
         {
             var requested = args[0] == "--profile" && args.Length > 1 ? args[1] : args[0];
-            var profile = settings.Profiles.FirstOrDefault(p => p.Id == requested ||
-                p.Name.Equals(requested, StringComparison.OrdinalIgnoreCase));
-            var id = requested.Equals("Default", StringComparison.OrdinalIgnoreCase)
-                ? AppSettings.DefaultProfileId : profile?.Id;
-            if (id is null || !settings.SelectProfile(id))
+            if (!settings.SelectProfileByName(requested))
                 throw new ArgumentException($"Unknown profile: {requested}");
         }
 

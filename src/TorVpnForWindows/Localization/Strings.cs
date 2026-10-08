@@ -19,7 +19,7 @@ internal static class Strings
     public static string ProfileShortcutCopied = "\"{0}\" panoya kopyalandı";
     public static string ProfileName = "Profil adı";
     public static string ProfileNew = "Yeni profil";
-    public static string ProfileNameInvalid = "Boş, Default veya başka bir profille aynı adı kullanamazsınız.";
+    public static string ProfileNameInvalid = "Profil adı boş olamaz.";
     public static string SettingReset = "Bu ayarı varsayılana sıfırla";
     public static string ListResetEntries = "Yalnızca bu listenin programlarını sıfırla";
     public static string ListResetMode = "Liste seçimini kapalıya sıfırla; programları koru";

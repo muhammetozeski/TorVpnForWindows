@@ -1,6 +1,7 @@
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -38,7 +39,7 @@ public partial class MainWindow
                 dynamic link = ((dynamic)shell!).CreateShortcut(path);
                 shortcut = link;
                 link.TargetPath = executable;
-                link.Arguments = "--profile \"" + _settings.ActiveProfileId + "\"";
+                link.Arguments = "--profile " + QuoteProfileArgument(ProfileNameBox.Text);
                 link.WorkingDirectory = AppContext.BaseDirectory;
                 link.IconLocation = executable + ",0";
                 link.Save();
@@ -71,4 +72,10 @@ public partial class MainWindow
     }
 
     void OnShortcutToastClick(object sender, MouseButtonEventArgs e) => HideShortcutToast(sender, e);
+
+    /// <summary>Quotes the actual profile name using Windows command-line escaping rules.</summary>
+    static string QuoteProfileArgument(string name) => "\"" +
+        Regex.Replace(name, @"(\\*)(""|$)", match =>
+            new string('\\', match.Groups[1].Length * 2 + (match.Groups[2].Value == "\"" ? 1 : 0)) +
+            match.Groups[2].Value) + "\"";
 }

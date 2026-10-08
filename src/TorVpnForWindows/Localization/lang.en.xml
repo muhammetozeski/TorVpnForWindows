@@ -8,7 +8,7 @@
   <s name="ProfileShortcutCopied">"{0}" copied to clipboard</s>
   <s name="ProfileName">Profile name</s>
   <s name="ProfileNew">New profile</s>
-  <s name="ProfileNameInvalid">Use a nonempty name other than Default or another profile's name.</s>
+  <s name="ProfileNameInvalid">Profile name cannot be empty.</s>
   <s name="SettingReset">Reset this setting to its default</s>
   <s name="ListResetEntries">Reset only the programs in this list</s>
   <s name="ListResetMode">Reset list selection to off; keep the programs</s>

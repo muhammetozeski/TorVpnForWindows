@@ -56,8 +56,20 @@ namespace TorVpnForWindows.Tests
                 settings.CustomBridges.Add("other-bridge");
                 settings.AllowLan = false;
                 Check(settings.RenameActiveProfile("Work"), "User profile accepts its own name");
-                Check(!settings.RenameActiveProfile("Default") && !settings.RenameActiveProfile("Profile 1") &&
-                    !settings.RenameActiveProfile("  "), "Reserved, duplicate and empty names are rejected");
+                var profileValues = Values(settings);
+                settings.CreateProfile();
+                settings.RenameActiveProfile("Profile 1 2");
+                settings.SelectProfile(other.Id);
+                Check(settings.RenameActiveProfile("profile 1") && other.Name == "profile 1 3",
+                    "Duplicate names ignore case and skip occupied numeric suffixes");
+                Check(Values(settings) == profileValues, "Automatic renaming preserves every profile setting");
+                Check(settings.RenameActiveProfile("Default") && other.Name == "Default 2",
+                    "The shipped Default name also receives a unique suffix");
+                Check(!settings.RenameActiveProfile("  "), "Empty names are rejected");
+                settings.RenameActiveProfile("Work");
+                Check(settings.SelectProfileByName("wOrK") && settings.ActiveProfileId == other.Id,
+                    "Startup lookup uses the actual name without regard to case");
+                Check(!settings.SelectProfileByName(other.Id), "Startup lookup does not interpret an ID as a name");
 
                 settings.SelectProfile("profile-1");
                 Check(Values(settings) == Values(legacy), "Other profile edits do not mutate Profile 1");
@@ -123,6 +135,27 @@ namespace TorVpnForWindows.Tests
                 File.WriteAllText(Path.Combine(TorVpnForWindows.Core.AppPaths.LegacyRoot, "settings.json"), "old copy");
                 TorVpnForWindows.Core.PortableDataMigration.Run();
                 Check(Values(AppSettings.Load()) == Values(legacy), "Migration does not overwrite an existing portable profile");
+
+                var duplicateNames = new AppSettings
+                {
+                    ActiveProfileId = "second",
+                    Profiles =
+                    [
+                        new() { Id = "first", Name = "Work", Settings = legacy },
+                        new() { Id = "second", Name = "work", Settings = new SettingsValues { Mtu = 1310 } },
+                        new() { Id = "third", Name = "Work 2", Settings = new SettingsValues { Mtu = 1320 } }
+                    ]
+                };
+                File.WriteAllText(TorVpnForWindows.Core.AppPaths.SettingsFile, JsonSerializer.Serialize(duplicateNames, Options));
+                var normalized = AppSettings.Load();
+                Check(normalized.Profiles.Select(p => p.Name).SequenceEqual(["Work", "work 3", "Work 2"]),
+                    "Loading old duplicate names preserves occupied names and assigns the next free suffix");
+                Check(normalized.ActiveProfileId == "second" && normalized.Mtu == 1310 &&
+                    Values(normalized.Profiles[0].Settings) == Values(legacy) && normalized.Profiles[2].Settings.Mtu == 1320,
+                    "Normalizing existing names preserves IDs, selection and all independent settings");
+                normalized.Save();
+                Check(AppSettings.Load().Profiles.Select(p => p.Name).SequenceEqual(["Work", "work 3", "Work 2"]),
+                    "Unique profile names survive saving and reloading");
             }
             finally
             {

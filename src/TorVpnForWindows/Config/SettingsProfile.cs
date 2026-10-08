@@ -36,8 +36,16 @@ public sealed partial class AppSettings
             ActiveProfileId = "profile-1";
         }
 
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Default" };
         foreach (var profile in Profiles)
         {
+            var name = profile.Name?.Trim() ?? string.Empty;
+            if (name.Length == 0 || !names.Add(name))
+            {
+                name = UniqueProfileName(name.Length == 0 ? "Profile" : name, profile);
+                names.Add(name);
+            }
+            profile.Name = name;
             profile.Settings ??= new();
             profile.Settings.Normalize();
         }
@@ -101,6 +109,29 @@ public sealed partial class AppSettings
         return true;
     }
 
+    /// <summary>Selects a profile by its unique display name, without interpreting names as IDs.</summary>
+    public bool SelectProfileByName(string name)
+    {
+        var id = name.Equals("Default", StringComparison.OrdinalIgnoreCase)
+            ? DefaultProfileId
+            : Profiles.FirstOrDefault(profile => profile.Name.Equals(name, StringComparison.OrdinalIgnoreCase))?.Id;
+        return id is not null && SelectProfile(id);
+    }
+
+    /// <summary>Preserves the requested name, adding an increasing suffix only when it is occupied.</summary>
+    string UniqueProfileName(string name, SettingsProfile? except = null)
+    {
+        var used = Profiles.Where(profile => profile != except)
+            .Select(profile => profile.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        used.Add("Default");
+        var candidate = name;
+        for (var number = 2; used.Contains(candidate); number++)
+        {
+            candidate = $"{name} {number}";
+        }
+        return candidate;
+    }
+
     /// <summary>Creates and selects a new editable copy of Default, with an unused name.</summary>
     /// <returns>The newly selected profile.</returns>
     public SettingsProfile CreateProfile()
@@ -117,22 +148,21 @@ public sealed partial class AppSettings
         return profile;
     }
 
-    /// <summary>Renames an editable profile, rejecting empty, reserved and duplicate names.</summary>
+    /// <summary>Renames an editable profile, adding a numeric suffix if its name is already used.</summary>
     /// <param name="name">The requested display name.</param>
     /// <returns>Whether the name was accepted.</returns>
     public bool RenameActiveProfile(string name)
     {
         name = name.Trim();
         var active = Profiles.FirstOrDefault(profile => profile.Id == ActiveProfileId);
-        if (active is null || name.Length == 0 || name.Equals("Default", StringComparison.OrdinalIgnoreCase) ||
-            Profiles.Any(profile => profile != active && profile.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+        if (active is null || name.Length == 0)
         {
             return false;
         }
 
-        active.Name = name;
+        active.Name = UniqueProfileName(name, active);
         Save();
-        Log.App($"Renamed settings profile {ActiveProfileId} to '{name}'");
+        Log.App($"Renamed settings profile {ActiveProfileId} to '{active.Name}'");
         return true;
     }
 

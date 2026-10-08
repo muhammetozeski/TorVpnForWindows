@@ -177,7 +177,9 @@ route was before the tunnel came up.
 
 Settings and data travel with the executable. Copy the program folder to keep the same profiles.
 
-Start a profile with `TorVpnForWindows.exe --profile "Profile 1"` (a profile ID is also accepted).
+Start a profile with `TorVpnForWindows.exe --profile "Profile 1"`, using its actual name.
+Names are unique without regard to letter case. Renaming to an occupied name adds an increasing
+suffix (`Work 2`, `Work 3`) until the name is free, preserving both profiles and their settings.
 The header shows the selected profile. The shortcut button next to its name creates a `.lnk`
 in `%TEMP%` and copies the file to the clipboard; its notification closes after four seconds or a click.
 
