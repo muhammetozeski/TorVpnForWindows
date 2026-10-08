@@ -3,6 +3,9 @@
   <LanguageName>English</LanguageName>
   <s name="ErrorStartupFailed">The application could not start. Details were recorded in the log file.</s>
   <s name="SettingProfile">Settings profile</s>
+  <s name="ProfileHeading">{0} Profile</s>
+  <s name="ProfileShortcut">Get .lnk</s>
+  <s name="ProfileShortcutCopied">"{0}" copied to clipboard</s>
   <s name="ProfileName">Profile name</s>
   <s name="ProfileNew">New profile</s>
   <s name="ProfileNameInvalid">Use a nonempty name other than Default or another profile's name.</s>

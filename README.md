@@ -177,6 +177,10 @@ route was before the tunnel came up.
 
 Settings and data travel with the executable. Copy the program folder to keep the same profiles.
 
+Start a profile with `TorVpnForWindows.exe --profile "Profile 1"` (a profile ID is also accepted).
+The header shows the selected profile. The shortcut button next to its name creates a `.lnk`
+in `%TEMP%` and copies the file to the clipboard; its notification closes after four seconds or a click.
+
 The profile picker is at the top of Settings. `Default` always uses the shipped defaults and cannot
 be edited or renamed. First start selects an editable `Profile 1`; upgrading an older installation
 copies its existing settings into that profile. Additional profiles start as copies of `Default`

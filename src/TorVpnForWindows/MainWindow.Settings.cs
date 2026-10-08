@@ -22,6 +22,8 @@ public partial class MainWindow
             ProfileCombo.SelectedItem = profiles.FirstOrDefault(profile => profile.Value == _settings.ActiveProfileId);
             ProfileNameBox.Text = _settings.IsDefaultProfile ? "Default" :
                 _settings.Profiles.FirstOrDefault(profile => profile.Id == _settings.ActiveProfileId)?.Name ?? string.Empty;
+            HeaderProfile.Text = string.Format(Strings.ProfileHeading, DisplayProfileName());
+            ProfileShortcutButton.Content = Strings.ProfileShortcut;
             ProfileNameBox.IsEnabled = !_settings.IsDefaultProfile;
             SettingsEditor.IsEnabled = !_settings.IsDefaultProfile;
             ProfileNameBox.ToolTip = Strings.ProfileName;

@@ -14,6 +14,9 @@ namespace TorVpnForWindows.Localization;
 internal static class Strings
 {
     public static string SettingProfile = "Ayar profili";
+    public static string ProfileHeading = "{0} Profili";
+    public static string ProfileShortcut = ".lnk al";
+    public static string ProfileShortcutCopied = "\"{0}\" panoya kopyalandı";
     public static string ProfileName = "Profil adı";
     public static string ProfileNew = "Yeni profil";
     public static string ProfileNameInvalid = "Boş, Default veya başka bir profille aynı adı kullanamazsınız.";

@@ -22,7 +22,7 @@ public partial class App : Application
 
         try
         {
-            InitializeApplication();
+            InitializeApplication(e.Args);
         }
         catch (Exception ex)
         {
@@ -33,7 +33,7 @@ public partial class App : Application
     }
 
     /// <summary>Loads portable data and settings before starting any network service or showing the window.</summary>
-    void InitializeApplication()
+    void InitializeApplication(string[] args)
     {
         if (!IsElevated())
         {
@@ -52,6 +52,16 @@ public partial class App : Application
         PortableDataMigration.Run();
 
         var settings = AppSettings.Load();
+        if (args.Length > 0)
+        {
+            var requested = args[0] == "--profile" && args.Length > 1 ? args[1] : args[0];
+            var profile = settings.Profiles.FirstOrDefault(p => p.Id == requested ||
+                p.Name.Equals(requested, StringComparison.OrdinalIgnoreCase));
+            var id = requested.Equals("Default", StringComparison.OrdinalIgnoreCase)
+                ? AppSettings.DefaultProfileId : profile?.Id;
+            if (id is null || !settings.SelectProfile(id))
+                throw new ArgumentException($"Unknown profile: {requested}");
+        }
 
         // On a first run the language follows the Windows display language, and the resolved value
         // is written back so later changes to Windows do not move it under the user.

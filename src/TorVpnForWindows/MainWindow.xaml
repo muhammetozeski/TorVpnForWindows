@@ -19,7 +19,9 @@
 
         <!-- Header -->
         <Border Grid.Row="0" Padding="20,16,20,12">
-            <StackPanel Orientation="Horizontal">
+            <DockPanel LastChildFill="True">
+                <TextBlock x:Name="HeaderProfile" DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="12,0,0,0" FontWeight="SemiBold" MaxWidth="155" TextTrimming="CharacterEllipsis" />
+                <StackPanel Orientation="Horizontal">
                 <Border Width="34" Height="34" CornerRadius="9"
                         Background="{StaticResource AccentBrush}"
                         VerticalAlignment="Center">
@@ -35,7 +37,8 @@
                     <TextBlock x:Name="HeaderSubtitle" Style="{StaticResource Muted}"
                                Text="All traffic through Tor" Margin="0,1,0,0" />
                 </StackPanel>
-            </StackPanel>
+                </StackPanel>
+            </DockPanel>
         </Border>
 
         <!-- Tabs -->
@@ -256,8 +259,11 @@
                                     </Grid.ColumnDefinitions>
                                     <TextBlock x:Name="ProfileNameLabel" Style="{StaticResource Muted}" Width="85"
                                                VerticalAlignment="Center" />
-                                    <TextBox x:Name="ProfileNameBox" Grid.Column="1" Height="28" Padding="8,3"
+                                    <DockPanel Grid.Column="1">
+                                    <Button x:Name="ProfileShortcutButton" DockPanel.Dock="Right" Content=".lnk al" Margin="8,0,0,0" Click="OnProfileShortcutClick" />
+                                    <TextBox x:Name="ProfileNameBox" Height="28" Padding="8,3"
                                              LostFocus="OnProfileNameLostFocus" KeyDown="OnProfileNameKeyDown" />
+                                    </DockPanel>
                                 </Grid>
                         </StackPanel>
                         <StackPanel x:Name="SettingsEditor">
@@ -529,5 +535,8 @@
                 </Grid>
             </TabItem>
         </TabControl>
+        <Border x:Name="ShortcutToast" Grid.RowSpan="3" Panel.ZIndex="10" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="16,0,16,24" Padding="18,12" CornerRadius="14" Background="#CC000000" MouseLeftButtonUp="OnShortcutToastClick">
+            <TextBlock x:Name="ShortcutToastText" Foreground="White" TextWrapping="Wrap" />
+        </Border>
     </Grid>
 </Window>
