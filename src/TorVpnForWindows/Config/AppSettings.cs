@@ -290,7 +290,7 @@ public sealed partial class AppSettings : SettingsValues
             {
                 File.Move(temp, AppPaths.SettingsFile);
             }
-            Log.App($"Saved settings profile {ActiveProfileId} to {AppPaths.SettingsFile}");
+            Log.App($"Saved settings profile '{ActiveProfileName}' to {AppPaths.SettingsFile}");
         }
         catch (Exception ex)
         {

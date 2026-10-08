@@ -25,6 +25,10 @@ public sealed partial class AppSettings
     [JsonIgnore]
     public bool IsDefaultProfile => ActiveProfileId == DefaultProfileId;
 
+    [JsonIgnore]
+    public string ActiveProfileName => IsDefaultProfile ? "Default" :
+        Profiles.FirstOrDefault(profile => profile.Id == ActiveProfileId)?.Name ?? string.Empty;
+
     /// <summary>Upgrades old settings into Profile 1 and restores the selected profile.</summary>
     void InitializeProfiles()
     {
@@ -105,7 +109,7 @@ public sealed partial class AppSettings
         ActiveProfileId = id;
         CopyValues(next?.Settings ?? new SettingsValues());
         Save();
-        Log.App($"Selected settings profile {id}");
+        Log.App($"Selected settings profile '{ActiveProfileName}'");
         return true;
     }
 
@@ -160,9 +164,10 @@ public sealed partial class AppSettings
             return false;
         }
 
+        var previousName = active.Name;
         active.Name = UniqueProfileName(name, active);
         Save();
-        Log.App($"Renamed settings profile {ActiveProfileId} to '{active.Name}'");
+        Log.App($"Renamed settings profile '{previousName}' to '{active.Name}'");
         return true;
     }
 
@@ -180,7 +185,7 @@ public sealed partial class AppSettings
 
         property.SetValue(this, property.GetValue(new SettingsValues()));
         Save();
-        Log.App($"Reset setting {name} in profile {ActiveProfileId}");
+        Log.App($"Reset setting {name} in profile '{ActiveProfileName}'");
         return true;
     }
 }
