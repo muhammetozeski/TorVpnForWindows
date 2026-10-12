@@ -25,9 +25,9 @@ $ErrorActionPreference = 'Stop'
 
 # payload\ is zipped verbatim into the application executable at build time, so the download
 # cache must live outside it.
-$RepoRoot   = Split-Path -Parent $PSScriptRoot
-$PayloadDir = Join-Path $RepoRoot 'payload'
-$CacheDir   = Join-Path $RepoRoot 'build\payload-cache'
+$RepoRoot   = $PSScriptRoot
+$PayloadDir = Join-Path $RepoRoot 'AppData\Tools'
+$CacheDir   = (& NewTemp TorVpnToolPreparation | Select-Object -Last 1).Trim()
 
 # --------------------------------------------------------------------------------------
 # Pinned sources. Digests were verified against the publishers' own checksum listings:
@@ -135,8 +135,14 @@ Write-Host "  payload    : $PayloadDir"
 Write-Host ''
 
 if ($Force -and (Test-Path $PayloadDir)) {
-    Write-Step 'removing existing payload (-Force)'
-    Remove-Item $PayloadDir -Recurse -Force
+    $resolvedTools = (Resolve-Path -LiteralPath $PayloadDir).Path
+    if ($resolvedTools -ne [IO.Path]::GetFullPath((Join-Path $RepoRoot 'AppData\Tools')) -or
+        ((Get-Item -LiteralPath $resolvedTools).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected tools replacement target.'
+    }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($resolvedTools,
+        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
 }
 
 New-Item -ItemType Directory -Force $CacheDir | Out-Null
