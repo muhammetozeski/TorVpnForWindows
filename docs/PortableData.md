@@ -1,32 +1,40 @@
 # Portable data and settings recovery
 
-`AppPaths.Root` uses `AppContext.BaseDirectory`, so data follows the executable rather than
-the current working directory. `UserData` owns settings, language files, exclusions and persistent
-Tor state. `AppCache` owns logs and generated session files. `UserCache` owns fetched bridge lists.
+`AppPaths.Root` uses the executable directory (or its parent for an AppData host), not the working
+directory. `UserData` owns settings, editable languages, one recovery copy and persistent Tor state.
+`AppCache` owns logs, generated session files, shortcuts and the embedded-tools stamp. `UserCache`
+owns downloaded bridges and Tor's replaceable descriptor caches, including active `.new` journals.
 See the [configuration table](../README.md#configuration) for the paths.
 
-The embedded transport runtime remains under ProgramData. `TorRcBuilder` hands the executable
-path to Tor's `ClientTransportPlugin`, whose whitespace splitting motivated the existing path
-restriction documented in `AppPaths.Runtime`. Moving the program's user data does not remove
-that runtime constraint.
+Helpers remain inside the signed host. `Binaries.EnsureExtracted` opens the archive only beneath
+`AppData/Tools`, checks each entry against that directory boundary, replaces files atomically and
+stamps the archive digest only after all required files are present. No ProgramData extraction is
+performed. Absolute PATH entries take precedence. The transport's whitespace restriction is
+handled by `TorRcBuilder` using an available short path.
 
 `PortableDataMigration.Run` imports the former per-user layout only when portable settings are
-absent and a legacy `settings.json` exists. It copies languages, setting backups, exclusions,
+absent and a legacy `settings.json` exists. It copies current languages, one recovery document,
 Tor state, the bridge cache and child process records without overwriting existing destination
 files. Settings are committed last. The legacy settings file is retained as `.migrated`; a
 failed final copy restores its original name. Retiring the legacy primary prevents a removed
 portable profile from being silently recreated from old settings on a later fresh start.
 
-`AppSettings.Save` writes a temporary file, then atomically replaces the primary and retains its
-previous contents as `settings.json.previous`. Save failure is logged and reaches the action's
-error boundary; it is not reported as success. `Load` retains an unreadable primary as `.broken`
+`AppSettings` owns immutable profile values, unique names and a protected compiled-in Default.
+There is no second live preference copy, property-name copying or public profile ID. The file stores
+only editable profiles and `SelectedProfileName`. Old IDs are read only to migrate selection to its
+actual name. The setting definitions own typed updates, resets and effects; controls do not decide
+which edits restart the connection. Saving succeeds before a replacement value is published.
+
+`AppSettings.Save` writes a temporary file, atomically replaces the primary and retains one previous
+document under `UserData/Recovery/settings.previous.json`. Sharing violations receive bounded
+retries. Save failure reaches the action's error boundary; it is not reported as success.
+`Load` retains an unreadable primary under Recovery
 and tries the previous document. A readable backup restores all profiles and the selected profile.
 If existing settings cannot be recovered, initialization stops instead of silently replacing them
 with defaults. Only an installation without saved settings starts with fresh defaults.
 
-`tests/SettingsProfileTest` verifies profile isolation, bridge preservation, corrupt-file recovery,
-failed saves and migration of settings, custom language text, Tor state and bridge cache.
-`tests/PortablePathsTest` starts the real path resolver with a different working directory and
-from a copied folder containing spaces; both cases resolve settings and logs beside that executable.
-`tests/LogFloodTest` verifies full exception details and the independent emergency log while retaining
-the existing repeated-message suppression behavior.
+`Verification` references the real application and checks profile isolation, protected defaults,
+bridge preservation, failed-save atomicity, legacy selection, recovery, typed effects, PATH
+precedence, linked locations and real shell shortcuts. It also exercises the control protocol on
+loopback, including a 650 event between 250 reply lines. Test fixtures and host logs belong in
+NewTemp output, not an extra build/test tree inside the source project.

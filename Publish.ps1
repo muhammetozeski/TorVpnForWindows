@@ -1,0 +1,66 @@
+#Requires -Version 7.0
+<# .SYNOPSIS Builds and signs both single-executable distributions before replacing the installed copy. #>
+[CmdletBinding()]
+param([switch]$SkipLocalCopy, [switch]$SkipSigning)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (-not $SkipLocalCopy -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $arguments = @('-NoProfile','-File',('"'+$PSCommandPath+'"'))
+    if ($SkipSigning) { $arguments += '-SkipSigning' }
+    $elevated = Start-Process pwsh -Verb RunAs -WindowStyle Hidden -ArgumentList $arguments -Wait -PassThru
+    if ($elevated.ExitCode -ne 0) { throw "Elevated publishing failed: $($elevated.ExitCode)." }
+    return
+}
+$project = Join-Path $PSScriptRoot 'TorVpnForWindows.csproj'
+$publish = Join-Path $PSScriptRoot 'publish'
+$stage = (& NewTemp TorVpnPublish | Select-Object -Last 1).Trim()
+$signing = 'C:\E\kp\aaBenimProgramlarim\Imza'
+$destination = 'C:\E\kp\aaBenimProgramlarim\TorVpnForWindows\TorVpnForWindows.exe'
+if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'AppData\Tools\tor\tor.exe'))) {
+    throw 'Bundled tools are missing. Run PrepareTools.ps1 first.'
+}
+if (Test-Path -LiteralPath $publish) {
+    $resolved = (Resolve-Path -LiteralPath $publish).Path
+    if ($resolved -ne [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'publish')) -or
+        ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected publish directory.' }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($resolved,
+        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+}
+$variants = @(
+    [pscustomobject]@{ Name='portable'; SelfContained='true'; File='TorVpnForWindows.exe' },
+    [pscustomobject]@{ Name='framework-dependent'; SelfContained='false'; File='TorVpnForWindows-FrameworkDependent-RequiresNET10.exe' }
+)
+$files = @()
+foreach ($variant in $variants) {
+    $output = Join-Path $stage $variant.Name
+    dotnet publish $project -c Release -r win-x64 --self-contained $variant.SelfContained -p:PublishSingleFile=true -o $output --nologo
+    if ($LASTEXITCODE -ne 0) { throw "Publish failed: $($variant.Name)." }
+    $finalDirectory = Join-Path $publish $variant.Name
+    New-Item -ItemType Directory -Path $finalDirectory -Force | Out-Null
+    $file = Join-Path $finalDirectory $variant.File
+    Copy-Item -LiteralPath (Join-Path $output 'TorVpnForWindows.exe') -Destination $file
+    $files += $file
+}
+if (-not $SkipSigning) {
+    & (Join-Path $signing 'Imzala.ps1') $files
+    if ($LASTEXITCODE -ne 0) { throw 'Signing failed.' }
+    foreach ($file in $files) {
+        if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'Valid') { throw "Invalid signature: $file" }
+    }
+    Compress-Archive -Path (Join-Path $signing 'Dagitim\*') -DestinationPath (Join-Path $publish 'SignatureTrust.zip') -Force
+}
+if (-not $SkipLocalCopy) {
+    if ($SkipSigning) { throw 'An unsigned build will not replace the installed application.' }
+    $running = @(Get-Process | Where-Object { $_.Path -eq $destination })
+    foreach ($process in $running) {
+        Stop-Process -Id $process.Id -Force
+        if (-not $process.WaitForExit(10000)) { throw "The installed process did not exit: $($process.Id)" }
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+    $temporary = $destination + '.update'
+    Copy-Item -LiteralPath $files[0] -Destination $temporary -Force
+    [IO.File]::Move($temporary,$destination,$true)
+    if ($running.Count) { Start-Process -FilePath $destination -ArgumentList '--connect' -Verb RunAs -WindowStyle Hidden }
+}
+Get-Item -LiteralPath $files | Select-Object FullName,Length

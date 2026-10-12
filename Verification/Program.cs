@@ -1,0 +1,141 @@
+using System.Collections.Immutable;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using TorVpnForWindows.Config;
+using TorVpnForWindows.Core;
+
+namespace TorVpnForWindows.Verification;
+
+/// <summary>Exercises the real application contracts without changing its implementation for tests.</summary>
+internal static class Program
+{
+    /// <summary>Uses explicitly isolated storage supplied by the caller.</summary>
+    static int Main(string[] arguments)
+    {
+        try
+        {
+            if (arguments.Length != 1) throw new ArgumentException("Supply an empty, disposable fixture directory.");
+            string folder = Path.GetFullPath(arguments[0]);
+            if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any())
+                throw new ArgumentException("The fixture directory must already exist and be empty.");
+            Profiles(folder);
+            Routing();
+            Paths(folder);
+            Check(ControlCases.RunAsync(Path.Combine(folder, "control")).GetAwaiter().GetResult() == 0, "Control protocol and entry-address cases");
+            Console.WriteLine("All verification cases passed.");
+            return 0;
+        }
+        catch (Exception exception) { Console.Error.WriteLine(exception); return 1; }
+    }
+
+    /// <summary>Checks single-source preferences, identity, protection, migration and failure atomicity.</summary>
+    static void Profiles(string folder)
+    {
+        string file = Path.Combine(folder, "settings.json");
+        var settings = AppSettings.Load(file);
+        Check(settings.Profiles.Count == 2 && settings.ActiveProfileName == "Profile 1", "First start includes protected Default and selects Profile 1");
+        settings.Set(SettingDefinitions.Mtu, 1300);
+        Check(ReferenceEquals(settings.Values, settings.CurrentProfile.Settings), "Live preferences are the selected profile, not a second copy");
+        settings.Set(SettingDefinitions.CustomBridges, ["obfs4 192.0.2.1:443 example-cert"]);
+        settings.RenameActiveProfile("Work");
+        var work = settings.Values;
+        settings.CreateProfile();
+        settings.RenameActiveProfile("work");
+        Check(settings.ActiveProfileName == "work 2", "Names are unique without regard to case");
+        settings.Set(SettingDefinitions.Mtu, 1500);
+        settings.SelectProfile("WORK");
+        Check(settings.Values == work && settings.Values.Mtu == 1300, "Selection by actual name keeps independent values");
+        Check(!settings.SelectProfile("profile-1"), "Legacy IDs are not an alternate public identity");
+        settings.SelectProfile(AppSettings.DefaultProfileName);
+        bool rejected = false;
+        try { settings.Set(SettingDefinitions.Mtu, 1100); } catch (InvalidOperationException) { rejected = true; }
+        Check(rejected && settings.Values.Mtu == SettingDefinitions.Defaults.Mtu, "The owner rejects edits to Default");
+        settings.SelectProfile("Work");
+        settings.ResetSetting(SettingDefinitions.Mtu);
+        Check(settings.Values.Mtu == 1420 && settings.Values.CustomBridges.Length == 1, "Reset preserves unrelated personal bridge data");
+        using (var document = JsonDocument.Parse(File.ReadAllText(file)))
+        {
+            Check(document.RootElement.EnumerateObject().Select(property => property.Name).Order().SequenceEqual(new[] { "Profiles", "SelectedProfileName" }), "Stored document contains only profiles and selected name");
+            Check(!document.RootElement.GetProperty("Profiles")[0].TryGetProperty("Id", out _), "Profiles do not serialize redundant IDs");
+        }
+        var persisted = AppSettings.Load(file);
+        Check(persisted.ActiveProfileName == "Work" && JsonSerializer.Serialize(persisted.Values) == JsonSerializer.Serialize(settings.Values), "Named profile survives serialization");
+        Directory.CreateDirectory(file + ".tmp");
+        rejected = false;
+        try { settings.SelectProfile("work 2"); } catch (UnauthorizedAccessException) { rejected = true; }
+        Check(rejected && settings.ActiveProfileName == "Work" && AppSettings.Load(file).ActiveProfileName == "Work", "Failed selection preserves both memory and saved selection");
+        Directory.Delete(file + ".tmp");
+        File.WriteAllText(file, """
+            {"ActiveProfileId":"second","Mtu":999,"Profiles":[
+              {"Id":"default","Name":"Default","Settings":{"Mtu":1200}},
+              {"Id":"first","Name":"Work","Settings":{"Mtu":1300}},
+              {"Id":"second","Name":"work","Settings":{"Mtu":1310}},
+              {"Id":"third","Name":"Work 2","Settings":{"Mtu":1320}}]}
+            """);
+        var migrated = AppSettings.Load(file);
+        Check(migrated.ActiveProfileName == "work 3" && migrated.Values.Mtu == 1310, "Legacy selection migrates by name without stealing another existing name");
+        Check(migrated.Profiles.Select(profile => profile.Name).SequenceEqual(new[] { "Default", "Work", "work 3", "Work 2" }), "Migration retains every named profile and discards only the obsolete default copy");
+        migrated.Save();
+        File.WriteAllText(file, "invalid");
+        Check(AppSettings.Load(file).Values.Mtu == 1310, "Unreadable primary recovers the complete previous document");
+        SettingsEffect effect = SettingsEffect.None;
+        migrated.Changed += value => effect = value;
+        migrated.Set(SettingDefinitions.Language, "en");
+        Check(effect == SettingsEffect.Language, "Language effect is defined in the setting, not an editor");
+        migrated.Set(SettingDefinitions.KillSwitch, false);
+        Check(effect == SettingsEffect.Connection, "Connection effect follows the same typed definition");
+    }
+
+    /// <summary>Checks exact image permissions and the DNS/routing contract for all list modes.</summary>
+    static void Routing()
+    {
+        var binaries = new Binaries(new("C:\\Tools\\tor.exe", BinarySource.Bundled, null),
+            new("C:\\Tools\\lyrebird.exe", BinarySource.Bundled, null), new("C:\\Tools\\sing-box.exe", BinarySource.Bundled, null));
+        foreach (ProgramListMode mode in Enum.GetValues<ProgramListMode>())
+        {
+            var values = new SettingsValues { TunnelLists = new() { Mode = mode,
+                Whitelist = ["C:\\Programs\\browser.exe"], Blacklist = ["C:\\Programs\\direct.exe"] } };
+            var policy = new NetworkPolicy(values, binaries);
+            string json = SingBoxConfigBuilder.Build(values, new(9250, 9253, 9251), policy, ["1.1.1.1"]);
+            using var document = JsonDocument.Parse(json);
+            Check(!json.Contains("process_name") && json.Contains("process_path_regex"), $"{mode}: routing is based only on exact image locations");
+            Check(document.RootElement.GetProperty("dns").GetProperty("final").GetString() == "tor-dns", $"{mode}: default DNS resolver stays inside Tor");
+            Check(!NetworkPolicy.PathPatterns(policy.InfrastructurePaths).Any(pattern => Regex.IsMatch("C:\\Untrusted\\tor.exe", pattern)), $"{mode}: a copied tor.exe name grants no permission");
+        }
+    }
+
+    /// <summary>Fails on a false assertion instead of converting an exception into a passing result.</summary>
+    static void Check(bool condition, string message)
+    { if (!condition) throw new InvalidOperationException(message); Console.WriteLine($"PASS {message}"); }
+
+    /// <summary>Checks PATH precedence, canonical path spelling and typed Windows shortcut creation.</summary>
+    static void Paths(string folder)
+    {
+        string originalPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        string originalDirectory = Environment.CurrentDirectory;
+        string pathDirectory = Path.Combine(folder, "path");
+        string decoyDirectory = Path.Combine(folder, "decoy");
+        Directory.CreateDirectory(pathDirectory); Directory.CreateDirectory(decoyDirectory);
+        string helper = Path.Combine(pathDirectory, "helper.exe");
+        string fallback = Path.Combine(folder, "helper.exe");
+        File.WriteAllText(helper, "path candidate"); File.WriteAllText(fallback, "fallback");
+        File.WriteAllText(Path.Combine(decoyDirectory, "helper.exe"), "decoy");
+        try
+        {
+            Environment.CurrentDirectory = decoyDirectory;
+            Environment.SetEnvironmentVariable("PATH", pathDirectory);
+            var resolved = Binaries.Resolve("helper.exe", fallback);
+            Check(resolved.Path == helper && resolved.Source == BinarySource.SystemPath, "Only actual PATH entries win over the bundled fallback");
+            Environment.SetEnvironmentVariable("PATH", ".");
+            Check(Binaries.Resolve("helper.exe", fallback).Path == fallback, "Relative PATH entries and current-directory decoys are ignored");
+            Check(ExecutablePaths.SameFile(helper, helper.ToUpperInvariant()), "Case differences identify the same executable");
+            string link = Path.Combine(folder, "junction");
+            Directory.CreateSymbolicLink(link, pathDirectory);
+            Check(ExecutablePaths.SameFile(helper, Path.Combine(link, "helper.exe")), "Linked directories resolve to the real executable");
+            string shortcut = Path.Combine(folder, "typed.lnk");
+            TorVpnForWindows.Ui.WindowChromeHelper.CreateShortcut(shortcut, Environment.ProcessPath!, "--profile \"Work\"");
+            Check(new FileInfo(shortcut).Length > 0, "Typed shell interface creates a real shortcut");
+        }
+        finally { Environment.SetEnvironmentVariable("PATH", originalPath); Environment.CurrentDirectory = originalDirectory; }
+    }
+}
