@@ -17,8 +17,12 @@ namespace TorVpnForWindows.Localization;
 /// </summary>
 internal static class LocManager
 {
+    const bool IsLogEnabled = true;
     public const string SystemLanguage = "system";
     private const string EnglishResource = "TorVpnForWindows.lang.en.xml";
+    static readonly FieldInfo[] Fields = typeof(Strings).GetFields(BindingFlags.Public | BindingFlags.Static)
+        .Where(field => field.FieldType == typeof(string)).ToArray();
+    static readonly IReadOnlyDictionary<FieldInfo, string> Baseline = Fields.ToDictionary(field => field, field => (string)field.GetValue(null)!);
 
     /// <summary>Fires after the active language changes so open windows can re-apply their text.</summary>
     public static event Action? LanguageChanged;
@@ -56,7 +60,7 @@ internal static class LocManager
                         }
                         catch (Exception ex)
                         {
-                            Log.App($"Could not read the language name from {Path.GetFileName(file)}: {ex.GetType().Name}");
+                            Log($"Could not read the language name from {Path.GetFileName(file)}: {ex.GetType().Name}", isRun: IsLogEnabled);
                         }
 
                         return (Code: code, Name: name);
@@ -68,16 +72,13 @@ internal static class LocManager
             }
             catch (Exception ex)
             {
-                Log.Error("Could not list the available languages", ex);
+                Log("Could not list the available languages", ex, isRun: IsLogEnabled);
                 return [("tr", "Türkçe")];
             }
         }
     }
 
-    private static FieldInfo[] StringFields() => typeof(Strings)
-        .GetFields(BindingFlags.Public | BindingFlags.Static)
-        .Where(f => f.FieldType == typeof(string))
-        .ToArray();
+    private static FieldInfo[] StringFields() => Fields;
 
     private static string PathFor(string language) => Path.Combine(Folder, $"lang.{language}.xml");
 
@@ -104,7 +105,7 @@ internal static class LocManager
         }
         catch (Exception ex)
         {
-            Log.Error("Preparing the language files failed", ex);
+            Log("Preparing the language files failed", ex, isRun: IsLogEnabled);
         }
 
         Apply(configuredLanguage);
@@ -126,15 +127,19 @@ internal static class LocManager
                 return;
             }
 
-            var backup = path + ".previous";
-            File.Copy(path, backup, overwrite: true);
-            Log.App($"{Path.GetFileName(path)} was written by version {stamped ?? "unknown"}; refreshing it and keeping the old one as {Path.GetFileName(backup)}");
-
+            var saved = XDocument.Load(path);
             write();
+            var updated = XDocument.Load(path);
+            var existing = saved.Root?.Elements("s").ToDictionary(element => element.Attribute("name")?.Value ?? string.Empty);
+            foreach (var element in updated.Root?.Elements("s") ?? [])
+                if (existing?.TryGetValue(element.Attribute("name")?.Value ?? string.Empty, out var previous) == true)
+                    element.Value = previous.Value;
+            updated.Save(path);
+            Log($"Updated {Path.GetFileName(path)} from {stamped ?? "unknown"}; preserved existing translations and added new keys", isRun: IsLogEnabled);
         }
         catch (Exception ex)
         {
-            Log.Error($"Could not refresh {Path.GetFileName(path)}", ex);
+            Log($"Could not refresh {Path.GetFileName(path)}", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -146,7 +151,7 @@ internal static class LocManager
         }
         catch (Exception ex)
         {
-            Log.App($"Could not read the version stamp from {Path.GetFileName(path)}: {ex.GetType().Name}");
+            Log($"Could not read the version stamp from {Path.GetFileName(path)}: {ex.GetType().Name}", isRun: IsLogEnabled);
             return null;
         }
     }
@@ -158,6 +163,7 @@ internal static class LocManager
 
         try
         {
+            foreach (var (field, value) in Baseline) field.SetValue(null, value);
             if (language == "tr")
             {
                 // The fields already hold Turkish, but lang.tr.xml is editable, so it is read back
@@ -177,7 +183,7 @@ internal static class LocManager
                 }
                 else
                 {
-                    Log.App($"Language file not found: {path}; keeping the Turkish defaults.");
+                    Log($"Language file not found: {path}; keeping the Turkish defaults.", isRun: IsLogEnabled);
                     language = "tr";
                 }
             }
@@ -192,7 +198,7 @@ internal static class LocManager
         }
         catch (Exception ex)
         {
-            Log.Error($"Applying the language '{language}' failed", ex);
+            Log($"Applying the language '{language}' failed", ex, isRun: IsLogEnabled);
         }
 
         try
@@ -201,7 +207,7 @@ internal static class LocManager
         }
         catch (Exception ex)
         {
-            Log.Error("A LanguageChanged handler threw", ex);
+            Log("A LanguageChanged handler threw", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -232,7 +238,7 @@ internal static class LocManager
         }
         catch (Exception ex)
         {
-            Log.Error("Could not read the Windows display language", ex);
+            Log("Could not read the Windows display language", ex, isRun: IsLogEnabled);
         }
 
         return "en";
@@ -248,14 +254,14 @@ internal static class LocManager
                 new XElement("Version", version),
                 StringFields().Select(f => new XElement("s",
                     new XAttribute("name", f.Name),
-                    Escape((string?)f.GetValue(null) ?? string.Empty)))));
+                    Escape(Baseline[f])))));
 
             File.WriteAllText(path, doc.ToString(), new UTF8Encoding(false));
-            Log.App($"Wrote the language baseline {Path.GetFileName(path)}");
+            Log($"Wrote the language baseline {Path.GetFileName(path)}", isRun: IsLogEnabled);
         }
         catch (Exception ex)
         {
-            Log.Error("Writing the language baseline failed", ex);
+            Log("Writing the language baseline failed", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -278,11 +284,11 @@ internal static class LocManager
                 }
             }
 
-            Log.App($"Loaded {count} localized string(s) from {Path.GetFileName(path)}");
+            Log($"Loaded {count} localized string(s) from {Path.GetFileName(path)}", isRun: IsLogEnabled);
         }
         catch (Exception ex)
         {
-            Log.Error($"Reading {Path.GetFileName(path)} failed", ex);
+            Log($"Reading {Path.GetFileName(path)} failed", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -295,7 +301,7 @@ internal static class LocManager
             using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EnglishResource);
             if (stream is null)
             {
-                Log.App($"The embedded resource {EnglishResource} is missing; English is unavailable.");
+                Log($"The embedded resource {EnglishResource} is missing; English is unavailable.", isRun: IsLogEnabled);
                 return;
             }
 
@@ -307,11 +313,11 @@ internal static class LocManager
             doc.Root?.AddFirst(new XElement("Version", version));
 
             doc.Save(path);
-            Log.App("Wrote lang.en.xml");
+            Log("Wrote lang.en.xml", isRun: IsLogEnabled);
         }
         catch (Exception ex)
         {
-            Log.Error("Extracting lang.en.xml failed", ex);
+            Log("Extracting lang.en.xml failed", ex, isRun: IsLogEnabled);
         }
     }
 

@@ -10,6 +10,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public sealed partial class JobObject : IDisposable
 {
+    const bool IsLogEnabled = true;
     private const int JobObjectExtendedLimitInformationClass = 9;
     private const uint JobObjectLimitKillOnJobClose = 0x2000;
 
@@ -68,14 +69,33 @@ public sealed partial class JobObject : IDisposable
                 return true;
             }
 
-            Log.App($"AssignProcessToJobObject failed for PID {process.Id} (Win32 error {Marshal.GetLastWin32Error()}).");
+            Log($"AssignProcessToJobObject failed for PID {process.Id} (Win32 error {Marshal.GetLastWin32Error()}).", isRun: IsLogEnabled);
             return false;
         }
         catch (Exception ex)
         {
-            Log.Error($"Could not assign PID {process.Id} to the job object", ex);
+            Log($"Could not assign PID {process.Id} to the job object", ex, isRun: IsLogEnabled);
             return false;
         }
+    }
+
+    /// <summary>Terminates all owned helpers if an individual shutdown fails; the job remains reusable.</summary>
+    public void TerminateAll()
+    {
+        if (_handle == nint.Zero || !TerminateJobObject(_handle, 1))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Could not terminate the application's helper job.");
+    }
+
+    /// <summary>Checks native job membership before granting a discovered descendant permission.</summary>
+    public bool Contains(int processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            return _handle != nint.Zero && IsProcessInJob(process.Handle, _handle, out bool owned) && owned;
+        }
+        catch (ArgumentException) { return false; }
+        catch (Exception error) { Log($"Could not verify helper PID {processId}", error, isRun: IsLogEnabled); return false; }
     }
 
     public void Dispose()
@@ -144,6 +164,14 @@ public sealed partial class JobObject : IDisposable
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool AssignProcessToJobObject(nint hJob, nint hProcess);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TerminateJobObject(nint job, uint exitCode);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsProcessInJob(nint process, nint job, [MarshalAs(UnmanagedType.Bool)] out bool owned);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -32,6 +32,7 @@ public sealed record BridgeSet(IReadOnlyList<string> Lines, BridgeOrigin Origin,
 /// </summary>
 public static class BridgeProvider
 {
+    const bool IsLogEnabled = true;
     private const string BuiltinUrl = "https://bridges.torproject.org/moat/circumvention/builtin";
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromDays(3);
 
@@ -55,7 +56,7 @@ public static class BridgeProvider
     /// exists, and read from the cache here on the next run. A first run with no cache uses the
     /// compiled-in list, which is what it is for.
     /// </summary>
-    public static Task<BridgeSet> ResolveAsync(AppSettings settings, CancellationToken cancellationToken)
+    public static Task<BridgeSet> ResolveAsync(SettingsValues settings, CancellationToken cancellationToken)
     {
         if (settings.BridgeMode == BridgeMode.None)
         {
@@ -69,6 +70,8 @@ public static class BridgeProvider
                 .Where(line => line.Length > 0 && !line.StartsWith('#'))
                 .ToList();
 
+            if (lines.Count == 0) throw new InvalidOperationException("Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
+
             return Task.FromResult(new BridgeSet(lines, BridgeOrigin.User, null));
         }
 
@@ -80,16 +83,16 @@ public static class BridgeProvider
             if (cached.Count > 0)
             {
                 var age = DateTimeOffset.UtcNow - cache.FetchedAt;
-                Log.App(
+                Log(
                     $"Using cached built-in bridges from {cache.FetchedAt:yyyy-MM-dd HH:mm} UTC " +
-                    $"({age.TotalDays:0.#} day(s) old)");
+                    $"({age.TotalDays:0.#} day(s) old)", isRun: IsLogEnabled);
 
                 return Task.FromResult(
                     new BridgeSet(WithChosenFront(cached, settings), BridgeOrigin.Cached, cache.FetchedAt));
             }
         }
 
-        Log.App("No cached bridge list yet; using the built-in one until a connection can refresh it");
+        Log("No cached bridge list yet; using the built-in one until a connection can refresh it", isRun: IsLogEnabled);
 
         var embedded = BuiltInBridges.For(settings.BridgeMode).ToList();
         return Task.FromResult(new BridgeSet(WithChosenFront(embedded, settings), BridgeOrigin.Embedded, null));
@@ -104,7 +107,7 @@ public static class BridgeProvider
     /// naming the Tor Project on an unprotected connection.
     /// </summary>
     public static async Task RefreshThroughTorAsync(
-        AppSettings settings,
+        SettingsValues settings,
         int socksPort,
         CancellationToken cancellationToken)
     {
@@ -128,7 +131,7 @@ public static class BridgeProvider
         WriteCache(fetched);
 
         var total = fetched.Transports.Sum(t => t.Value.Count);
-        Log.App($"Refreshed the bridge list through Tor: {total} line(s) across {fetched.Transports.Count} transport(s)");
+        Log($"Refreshed the bridge list through Tor: {total} line(s) across {fetched.Transports.Count} transport(s)", isRun: IsLogEnabled);
     }
 
     private static async Task<BridgeCache?> FetchThroughTorAsync(int socksPort, CancellationToken cancellationToken)
@@ -177,7 +180,7 @@ public static class BridgeProvider
         }
         catch (Exception ex)
         {
-            Log.App($"Refreshing the bridge list through Tor failed: {ex.GetType().Name}: {ex.Message}");
+            Log($"Refreshing the bridge list through Tor failed: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
             return null;
         }
     }
@@ -186,7 +189,7 @@ public static class BridgeProvider
     /// Puts the user's chosen front into the meek lines. Only meek has a front, so every other mode
     /// passes through and the call costs nothing.
     /// </summary>
-    private static List<string> WithChosenFront(IReadOnlyList<string> lines, AppSettings settings) =>
+    private static List<string> WithChosenFront(IReadOnlyList<string> lines, SettingsValues settings) =>
         settings.BridgeMode == BridgeMode.Meek
             ? MeekFronts.ApplyTo(lines, settings.MeekFront)
             : [.. lines];
@@ -228,7 +231,7 @@ public static class BridgeProvider
         }
         catch (Exception ex)
         {
-            Log.Error("Could not read the bridge cache", ex);
+            Log("Could not read the bridge cache", ex, isRun: IsLogEnabled);
             return null;
         }
     }
@@ -244,7 +247,7 @@ public static class BridgeProvider
         }
         catch (Exception ex)
         {
-            Log.Error("Could not write the bridge cache", ex);
+            Log("Could not write the bridge cache", ex, isRun: IsLogEnabled);
         }
     }
 

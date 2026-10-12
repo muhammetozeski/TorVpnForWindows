@@ -20,6 +20,7 @@ public sealed record ExitInfo(string IpAddress, string? CountryCode, bool Confir
 /// </summary>
 public static class ExitIpChecker
 {
+    const bool IsLogEnabled = true;
     /// <summary>
     /// The Tor Project's endpoint is tried first because it is the only one that can confirm the
     /// request really arrived over Tor. The plain-text services after it only report an address,
@@ -61,9 +62,9 @@ public static class ExitIpChecker
                     country = await control.LookupCountryAsync(ip, cancellationToken).ConfigureAwait(false);
                 }
 
-                Log.App(
+                Log(
                     $"Exit address {ip}{(country is null ? string.Empty : $" ({country.ToUpperInvariant()})")}" +
-                    $", confirmed Tor: {(reportsTorStatus ? isTor.ToString() : "not reported by this endpoint")}");
+                    $", confirmed Tor: {(reportsTorStatus ? isTor.ToString() : "not reported by this endpoint")}", isRun: IsLogEnabled);
 
                 return new ExitInfo(ip, country, isTor, reportsTorStatus);
             }
@@ -73,11 +74,11 @@ public static class ExitIpChecker
             }
             catch (Exception ex)
             {
-                Log.App($"The exit check against {url} failed: {ex.GetType().Name}: {ex.Message}");
+                Log($"The exit check against {url} failed: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
             }
         }
 
-        Log.App("Every exit address endpoint failed");
+        Log("Every exit address endpoint failed", isRun: IsLogEnabled);
         return null;
     }
 
@@ -104,22 +105,15 @@ public static class ExitIpChecker
             return body.Length is > 0 and <= 45 ? (body, false) : null;
         }
 
-        using var document = JsonDocument.Parse(body);
-        var root = document.RootElement;
-
-        if (!root.TryGetProperty("IP", out var ipElement))
+        var reply = JsonSerializer.Deserialize<TorStatusReply>(body);
+        if (!System.Net.IPAddress.TryParse(reply?.Address, out _))
         {
-            Log.App($"{url} returned an unexpected payload: {body}");
+            Log($"{url} returned an unexpected payload: {body}", isRun: IsLogEnabled);
             return null;
         }
-
-        var ip = ipElement.GetString();
-        if (string.IsNullOrWhiteSpace(ip))
-        {
-            return null;
-        }
-
-        var isTor = root.TryGetProperty("IsTor", out var torElement) && torElement.ValueKind == JsonValueKind.True;
-        return (ip, isTor);
+        return (reply!.Address!, reply.IsTor);
     }
+
+    /// <summary>The Tor Project's response schema, mapped once at the serialization boundary.</summary>
+    sealed record TorStatusReply([property: JsonPropertyName("IP")] string? Address, bool IsTor);
 }

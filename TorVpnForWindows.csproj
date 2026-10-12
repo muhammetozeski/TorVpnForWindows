@@ -17,12 +17,15 @@
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
+    <OutputPath>bin\$(Configuration)\AppData\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
 
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
-    <Version>1.5.2</Version>
-    <AssemblyVersion>1.5.2.0</AssemblyVersion>
-    <FileVersion>1.5.2.0</FileVersion>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
     <Product>Tor VPN for Windows</Product>
     <AssemblyTitle>Tor VPN for Windows</AssemblyTitle>
     <Description>Routes all Windows traffic through the Tor network using a TUN adapter.</Description>
@@ -55,8 +58,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Remove="tests\**\*.cs;build\**\*.cs;publish\**\*.cs;src\**\*.cs" />
-    <Page Remove="tests\**\*.xaml;build\**\*.xaml;publish\**\*.xaml;src\**\*.xaml" />
+    <PackageReference Include="Polly.Core" Version="8.7.0" />
+    <Compile Remove="Verification\**\*.cs;publish\**\*.cs" />
+    <Page Remove="Verification\**\*.xaml;publish\**\*.xaml" />
     <None Remove="Localization\lang.en.xml" />
 
     <!--
@@ -69,7 +73,7 @@
                       LogicalName="TorVpnForWindows.lang.en.xml"
                       WithCulture="false" />
 
-    <!-- Land outlines for the status map, produced by tools\Build-WorldMap.ps1. -->
+    <!-- Land outlines for the status map, produced by Assets\Build-WorldMap.ps1. -->
     <EmbeddedResource Include="Assets\world-map.path"
                       LogicalName="TorVpnForWindows.world-map.path"
                       WithCulture="false" />
@@ -106,6 +110,18 @@
     <Resource Include="Assets\icon.ico" />
   </ItemGroup>
 
-  <Import Project="$(MSBuildProjectDirectory)\tools\Payload.targets" />
+  <PropertyGroup>
+    <ToolsDirectory>$(MSBuildProjectDirectory)\AppData\Tools</ToolsDirectory>
+    <ToolsArchive>$(BaseIntermediateOutputPath)payload.zip</ToolsArchive>
+  </PropertyGroup>
+  <ItemGroup><ToolFile Include="$(ToolsDirectory)\**\*" /></ItemGroup>
+  <Target Name="PackTools" Inputs="@(ToolFile)" Outputs="$(ToolsArchive)">
+    <Error Condition="'@(ToolFile)' == ''" Text="Tools are missing. Run the tools preparation script." />
+    <MakeDir Directories="$(BaseIntermediateOutputPath)" />
+    <ZipDirectory SourceDirectory="$(ToolsDirectory)" DestinationFile="$(ToolsArchive)" Overwrite="true" />
+  </Target>
+  <Target Name="EmbedTools" BeforeTargets="PrepareForBuild" DependsOnTargets="PackTools">
+    <ItemGroup><EmbeddedResource Include="$(ToolsArchive)" LogicalName="TorVpnForWindows.payload.zip" Visible="false" /></ItemGroup>
+  </Target>
 
 </Project>

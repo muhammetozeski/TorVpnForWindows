@@ -10,6 +10,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public static class NetworkProbe
 {
+    const bool IsLogEnabled = true;
     /// <summary>
     /// DNS servers configured on the interface that currently carries the default route.
     /// Used to give excluded applications working name resolution while the tunnel is up.
@@ -59,14 +60,14 @@ public static class NetworkProbe
         }
         catch (Exception ex)
         {
-            Log.Error("Could not read upstream DNS servers", ex);
+            Log("Could not read upstream DNS servers", ex, isRun: IsLogEnabled);
         }
 
         if (result.Count == 0)
         {
             // Nothing usable was found; fall back to a public resolver so excluded applications
             // are not left without name resolution.
-            Log.App("No upstream DNS server detected, falling back to 1.1.1.1");
+            Log("No upstream DNS server detected, falling back to 1.1.1.1", isRun: IsLogEnabled);
             result.Add("1.1.1.1");
         }
 
@@ -113,7 +114,7 @@ public static class NetworkProbe
         }
         catch (Exception ex)
         {
-            Log.Error("Could not determine IPv6 availability", ex);
+            Log("Could not determine IPv6 availability", ex, isRun: IsLogEnabled);
         }
 
         return false;
@@ -142,7 +143,7 @@ public static class NetworkProbe
             {
                 if (reported)
                 {
-                    Log.App($"The previous {name} adapter is gone");
+                    Log($"The previous {name} adapter is gone", isRun: IsLogEnabled);
                 }
 
                 return true;
@@ -150,7 +151,7 @@ public static class NetworkProbe
 
             if (!reported)
             {
-                Log.App($"An adapter named {name} is still present from a previous session; waiting for it to go");
+                Log($"An adapter named {name} is still present from a previous session; waiting for it to go", isRun: IsLogEnabled);
                 reported = true;
             }
 
@@ -187,7 +188,7 @@ public static class NetworkProbe
         }
         catch (Exception ex)
         {
-            Log.Error($"Could not read the interface index of {name}", ex);
+            Log($"Could not read the interface index of {name}", ex, isRun: IsLogEnabled);
         }
 
         return null;
@@ -212,7 +213,7 @@ public static class NetworkProbe
         }
         catch (Exception ex)
         {
-            Log.Error($"Could not check whether the adapter {name} exists", ex);
+            Log($"Could not check whether the adapter {name} exists", ex, isRun: IsLogEnabled);
             return false;
         }
     }
@@ -242,7 +243,7 @@ public static class NetworkProbe
         }
         catch (Exception ex)
         {
-            Log.Error("Could not determine the default interface", ex);
+            Log("Could not determine the default interface", ex, isRun: IsLogEnabled);
         }
 
         return null;

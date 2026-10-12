@@ -19,6 +19,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public static partial class BridgeNameResolver
 {
+    const bool IsLogEnabled = true;
     private const string BlockStart = "# Tor VPN for Windows - begin (removed automatically)";
     private const string BlockEnd = "# Tor VPN for Windows - end";
 
@@ -110,8 +111,7 @@ public static partial class BridgeNameResolver
 
             if (addresses.Count == 0)
             {
-                Log.App($"Could not resolve {name} over encrypted DNS; it will be looked up the usual way");
-                continue;
+                throw new IOException($"Encrypted DNS could not resolve the bridge host '{name}'. No plaintext lookup is permitted.");
             }
 
             entries.Add((name, addresses[0]));
@@ -124,12 +124,12 @@ public static partial class BridgeNameResolver
 
         if (!Write(entries))
         {
-            return 0;
+            throw new IOException("Bridge hosts could not be prepared locally; starting the transport would expose its DNS queries.");
         }
 
-        Log.App(
+        Log(
             $"Resolved {entries.Count} bridge name(s) over encrypted DNS: " +
-            string.Join(", ", entries.Select(e => $"{e.Name} -> {e.Address}")));
+            string.Join(", ", entries.Select(e => $"{e.Name} -> {e.Address}")), isRun: IsLogEnabled);
 
         return entries.Count;
     }
@@ -152,11 +152,11 @@ public static partial class BridgeNameResolver
             }
 
             File.WriteAllLines(HostsFile, kept, new UTF8Encoding(false));
-            Log.App("Removed the bridge name entries from the hosts file");
+            Log("Removed the bridge name entries from the hosts file", isRun: IsLogEnabled);
         }
         catch (Exception ex)
         {
-            Log.Error("Could not clean the hosts file", ex);
+            Log("Could not clean the hosts file", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -193,7 +193,7 @@ public static partial class BridgeNameResolver
         {
             // Security software guards this file, and the tunnel still works without the entries;
             // the lookups simply happen the ordinary way. Say so rather than failing the connection.
-            Log.Error("Could not write the bridge names to the hosts file", ex);
+            Log("Could not write the bridge names to the hosts file", ex, isRun: IsLogEnabled);
             return false;
         }
     }

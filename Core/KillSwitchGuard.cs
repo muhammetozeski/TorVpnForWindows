@@ -16,8 +16,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public sealed class KillSwitchGuard : IDisposable
 {
-    private const ushort DhcpServerPort = 67;
-    private const ushort DhcpV6ServerPort = 547;
+    const bool IsLogEnabled = true;
     private const ushort HttpsPort = 443;
 
     // Weights inside our own sublayer. The block sits at the bottom; every permit outranks it.
@@ -102,7 +101,7 @@ public sealed class KillSwitchGuard : IDisposable
                 next.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermitLoopback,
                     "permit IPv6 loopback", WfpSession.Loopback());
 
-                AddDhcpPermits(next);
+                next.PermitAddressLease(WeightPermitDhcp);
 
                 var self = Environment.ProcessPath;
 
@@ -129,10 +128,10 @@ public sealed class KillSwitchGuard : IDisposable
                 _armedConfiguration = configuration;
                 _allowDirectWithTunnel = blockOnly is not null;
 
-                Log.App(blockOnly is null
+                Log(blockOnly is null
                     ? $"Kill switch {(wasArmed ? "rebuilt" : "armed")}; {permittedExecutables.Count} executable(s) permitted"
                     : $"Kill switch {(wasArmed ? "rebuilt" : "armed")} for the tunnel white list; " +
-                      $"all normal traffic blocked until the tunnel opens, {blockOnly.Count} executable(s) kept to the tunnel");
+                      $"all normal traffic blocked until the tunnel opens, {blockOnly.Count} executable(s) kept to the tunnel", isRun: IsLogEnabled);
 
                 return true;
             }
@@ -140,8 +139,8 @@ public sealed class KillSwitchGuard : IDisposable
             {
                 // A previous set that was blocking stays exactly as it was: failing to change the
                 // lists must not take the protection down.
-                Log.Error("Arming the kill switch failed", ex);
-                return wasArmed;
+                Log("Arming the kill switch failed", ex, isRun: IsLogEnabled);
+                return false;
             }
             finally
             {
@@ -184,19 +183,19 @@ public sealed class KillSwitchGuard : IDisposable
                         WeightPermitDirectWhenConnected, "permit other IPv6 applications while Tor is connected"));
                 }
 
-                Log.App($"Kill switch: traffic allowed on interface {interfaceIndex}");
+                Log($"Kill switch: traffic allowed on interface {interfaceIndex}", isRun: IsLogEnabled);
                 return true;
             }
             catch (Exception ex)
             {
-                Log.Error("Permitting the tunnel adapter failed", ex);
+                Log("Permitting the tunnel adapter failed", ex, isRun: IsLogEnabled);
                 try
                 {
                     CloseTunnelCore();
                 }
                 catch (Exception cleanupEx)
                 {
-                    Log.Error("Removing partially installed tunnel permits failed", cleanupEx);
+                    Log("Removing partially installed tunnel permits failed", cleanupEx, isRun: IsLogEnabled);
                 }
                 return false;
             }
@@ -216,7 +215,7 @@ public sealed class KillSwitchGuard : IDisposable
         {
             if (_session is null) return;
             AddApplicationPermit(_session, executablePath);
-            Log.App($"Kill switch: also permitting {executablePath}");
+            Log($"Kill switch: also permitting {executablePath}", isRun: IsLogEnabled);
         }
     }
 
@@ -229,12 +228,12 @@ public sealed class KillSwitchGuard : IDisposable
             {
                 if (CloseTunnelCore())
                 {
-                    Log.App("Kill switch: the tunnel permit was revoked, traffic is blocked again");
+                    Log("Kill switch: the tunnel permit was revoked, traffic is blocked again", isRun: IsLogEnabled);
                 }
             }
             catch (Exception ex)
             {
-                Log.Error("Revoking the tunnel permit failed", ex);
+                Log("Revoking the tunnel permit failed", ex, isRun: IsLogEnabled);
             }
         }
     }
@@ -249,7 +248,7 @@ public sealed class KillSwitchGuard : IDisposable
             }
             catch (Exception ex)
             {
-                Log.Error("Disarming the kill switch failed", ex);
+                Log("Disarming the kill switch failed", ex, isRun: IsLogEnabled);
             }
         }
     }
@@ -263,28 +262,6 @@ public sealed class KillSwitchGuard : IDisposable
             : string.Join("|", blockOnly.Select(p => p.ToUpperInvariant()).Order(StringComparer.Ordinal)));
 
     /// <summary>
-    /// Lets the machine renew its address lease while everything else stays blocked.
-    ///
-    /// The DHCP client runs inside svchost.exe, which is not on the permit list, so the block caught
-    /// its renewal. A lease is not forever: a phone hotspot hands out an hour. The renewal at the
-    /// half hour was dropped, the lease then expired, Windows released the address, the default
-    /// route went with it and every connection failed with "no route to internet" while the adapter
-    /// still showed as connected. Closing the application fixed it, which is what made it look like
-    /// the tunnel had died rather than the address.
-    ///
-    /// The permit is written as narrowly as the layer allows: outbound UDP to the DHCP server port
-    /// and nothing else. It does not name svchost.exe, because that would open every other thing
-    /// that process does, the resolver included.
-    /// </summary>
-    private static void AddDhcpPermits(WfpSession session)
-    {
-        session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionPermit, WeightPermitDhcp, "permit IPv4 DHCP",
-            WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(DhcpServerPort));
-        session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermitDhcp, "permit IPv6 DHCP",
-            WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(DhcpV6ServerPort));
-    }
-
-    /// <summary>
     /// Lets one named program reach one numeric address on the HTTPS port, and nothing else.
     ///
     /// This is what carries the encrypted name lookups a bridge needs before Tor exists. It is
@@ -296,7 +273,7 @@ public sealed class KillSwitchGuard : IDisposable
         if (!IPAddress.TryParse(resolverAddress, out var parsed) ||
             parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
         {
-            Log.App($"Kill switch: '{resolverAddress}' is not an IPv4 address, no permit added");
+            Log($"Kill switch: '{resolverAddress}' is not an IPv4 address, no permit added", isRun: IsLogEnabled);
             return;
         }
 
@@ -339,7 +316,7 @@ public sealed class KillSwitchGuard : IDisposable
     {
         if (!File.Exists(executablePath))
         {
-            Log.App($"Kill switch: not permitting {executablePath}, the file does not exist");
+            Log($"Kill switch: not permitting {executablePath}, the file does not exist", isRun: IsLogEnabled);
             return;
         }
 
@@ -388,7 +365,7 @@ public sealed class KillSwitchGuard : IDisposable
 
         // Closing a dynamic session removes every filter and the sublayer with it.
         session.Dispose();
-        Log.App("Kill switch disarmed; normal networking restored");
+        Log("Kill switch disarmed; normal networking restored", isRun: IsLogEnabled);
     }
 
     public void Dispose()

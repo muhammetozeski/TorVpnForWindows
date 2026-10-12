@@ -12,6 +12,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public static partial class ProcessTree
 {
+    const bool IsLogEnabled = true;
     private const uint Th32csSnapProcess = 0x00000002;
     private const int MaxExeFile = 260;
 
@@ -19,17 +20,17 @@ public static partial class ProcessTree
     /// Image paths of a process and all of its descendants. Paths that cannot be read, which
     /// happens for processes that exit while being enumerated, are skipped.
     /// </summary>
-    public static IReadOnlyList<string> GetImagePaths(int rootProcessId)
+    public static IReadOnlyList<string> GetImagePaths(int rootProcessId, Func<int, bool>? includeProcess = null)
     {
         var paths = new List<string>();
         var pids = CollectTree(rootProcessId);
 
         foreach (var pid in pids)
         {
+            if (includeProcess is not null && !includeProcess(pid)) continue;
             try
             {
-                using var process = Process.GetProcessById(pid);
-                var path = process.MainModule?.FileName;
+                var path = ExecutablePaths.ImagePathOfProcess(pid);
 
                 if (path is not null && !paths.Contains(path, StringComparer.OrdinalIgnoreCase))
                 {
@@ -42,7 +43,7 @@ public static partial class ProcessTree
             }
             catch (Exception ex)
             {
-                Log.App($"Could not read the image path of PID {pid}: {ex.GetType().Name}");
+                Log($"Could not read the image path of PID {pid}: {ex.GetType().Name}", isRun: IsLogEnabled);
             }
         }
 
@@ -61,7 +62,7 @@ public static partial class ProcessTree
         }
         catch (Exception ex)
         {
-            Log.Error("Could not enumerate the process table", ex);
+            Log("Could not enumerate the process table", ex, isRun: IsLogEnabled);
             return result;
         }
 

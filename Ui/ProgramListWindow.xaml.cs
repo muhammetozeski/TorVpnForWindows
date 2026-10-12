@@ -18,6 +18,7 @@ namespace TorVpnForWindows.Ui;
 /// </summary>
 public partial class ProgramListWindow : Window
 {
+    const bool IsLogEnabled = true;
     private readonly List<string> _entries;
     private readonly ObservableCollection<ProgramRow> _listed = [];
     private readonly ObservableCollection<ProgramRow> _running = [];
@@ -102,7 +103,7 @@ public partial class ProgramListWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Error("Listing the running programs failed", ex);
+            Log("Listing the running programs failed", ex, isRun: IsLogEnabled);
             _allRunning = [];
         }
         finally
@@ -172,7 +173,7 @@ public partial class ProgramListWindow : Window
 
         _entries.Add(canonical);
         Changed = true;
-        Log.App($"{Title}: added {canonical}");
+        Log($"{Title}: added {canonical}", isRun: IsLogEnabled);
         RebuildListed();
     }
 
@@ -186,7 +187,7 @@ public partial class ProgramListWindow : Window
         }
 
         Changed = true;
-        Log.App($"{Title}: removed {path}");
+        Log($"{Title}: removed {path}", isRun: IsLogEnabled);
         RebuildListed();
     }
 

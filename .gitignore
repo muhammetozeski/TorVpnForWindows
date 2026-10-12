@@ -1,17 +1,16 @@
 # Build output
 bin/
 obj/
-build/
 publish/
 *.user
 *.suo
 *.userosscache
 *.sln.docstates
 
-# Third-party binaries fetched by tools/Fetch-Payload.ps1.
+# Third-party binaries prepared by PrepareTools.ps1 and embedded in the application.
 # They are downloaded from their official distribution points and verified against pinned
 # SHA-256 digests, so there is no reason to store ~136 MB of them in the repository.
-payload/
+AppData/Tools/
 
 # Code signing material. Private keys never belong in a repository or a release.
 Imzalama.pfx

@@ -16,6 +16,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public static partial class ExecutablePaths
 {
+    const bool IsLogEnabled = true;
     private const uint FileNameNormalized = 0x0;
     private const uint VolumeNameDos = 0x0;
     private const uint ProcessQueryLimitedInformation = 0x1000;
@@ -64,7 +65,7 @@ public static partial class ExecutablePaths
         {
             // Some protected folders refuse even that. The long form below still resolves the case
             // and the short names; only a link inside such a folder would stay unfollowed.
-            Log.App($"Could not open {full} to resolve its final path ({ex.GetType().Name}); using its long form");
+            Log($"Could not open {full} to resolve its final path ({ex.GetType().Name}); using its long form", isRun: IsLogEnabled);
         }
 
         return LongFormOf(full) ?? full;

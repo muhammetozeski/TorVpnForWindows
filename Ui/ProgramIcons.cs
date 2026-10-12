@@ -9,6 +9,7 @@ namespace TorVpnForWindows.Ui;
 /// <summary>The icon Windows shows for an executable, cached per path.</summary>
 public static class ProgramIcons
 {
+    const bool IsLogEnabled = true;
     private static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Null when the file is gone or carries no icon. Call on the UI thread.</summary>
@@ -37,7 +38,7 @@ public static class ProgramIcons
         }
         catch (Exception ex)
         {
-            Log.App($"Could not read the icon of {path}: {ex.GetType().Name}");
+            Log($"Could not read the icon of {path}: {ex.GetType().Name}", isRun: IsLogEnabled);
         }
 
         Cache[path] = image;

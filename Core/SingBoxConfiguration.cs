@@ -165,8 +165,14 @@ public static class SingBoxConfigBuilder
         if (settings.AllowLan)
             rules.Add(new() { Action = RouteAction.Route, IpIsPrivate = true, Outbound = OutboundTag.Direct });
         if (policy.DefaultUsesTor || tunneled.Length > 0)
-            rules.Add(new() { Action = RouteAction.Reject, Network = TransportType.Udp,
-                ProcessPathRegex = policy.DefaultUsesTor ? null : tunneled, Method = "default", NoDrop = true });
+            rules.Add(new()
+            {
+                Action = RouteAction.Reject,
+                Network = TransportType.Udp,
+                ProcessPathRegex = policy.DefaultUsesTor ? null : tunneled,
+                Method = "default",
+                NoDrop = true
+            });
         if (!policy.DefaultUsesTor && tunneled.Length > 0)
             rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = tunneled, Outbound = OutboundTag.Tor });
 

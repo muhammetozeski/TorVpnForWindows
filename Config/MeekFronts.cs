@@ -29,6 +29,7 @@ public sealed record MeekFront(string Domain, string Description);
 /// </summary>
 public static partial class MeekFronts
 {
+    const bool IsLogEnabled = true;
     /// <summary>Value that means "use all of them and let the transport shuffle".</summary>
     public const string Mixed = "mixed";
 
@@ -84,7 +85,7 @@ public static partial class MeekFronts
 
         if (fronts.Count == 0)
         {
-            Log.App($"Unknown meek front '{selection}'; leaving the bridge line as published");
+            Log($"Unknown meek front '{selection}'; leaving the bridge line as published", isRun: IsLogEnabled);
             return [.. bridgeLines];
         }
 
@@ -128,7 +129,7 @@ public static partial class MeekFronts
 
         var result = string.Join(' ', rebuilt);
 
-        Log.App($"meek is using {fronts.Count} front(s): {string.Join(", ", fronts)}");
+        Log($"meek is using {fronts.Count} front(s): {string.Join(", ", fronts)}", isRun: IsLogEnabled);
 
         return result;
     }

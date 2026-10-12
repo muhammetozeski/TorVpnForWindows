@@ -20,8 +20,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public sealed class InternetFirewall : IDisposable
 {
-    private const ushort DhcpServerPort = 67;
-    private const ushort DhcpV6ServerPort = 547;
+    const bool IsLogEnabled = true;
     private const ushort DnsPort = 53;
 
     // Inside the firewall's own sublayer. Every permit outranks the blocks.
@@ -34,7 +33,6 @@ public sealed class InternetFirewall : IDisposable
     /// Executables discovered at run time that belong to the tunnel, such as the real tor.exe behind
     /// a launcher on PATH. Kept so that rebuilding the rules for a changed list permits them again.
     /// </summary>
-    private readonly HashSet<string> _runtimePermits = new(StringComparer.OrdinalIgnoreCase);
 
     private WfpSession? _session;
     private ProgramLists? _lists;
@@ -71,7 +69,7 @@ public sealed class InternetFirewall : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed || !_runtimePermits.Add(executablePath)) return;
+            if (_disposed) return;
             if (_session is not null && _lists?.Mode == ProgramListMode.Whitelist)
                 AddPermit(_session, executablePath, "tunnel process");
         }
@@ -87,8 +85,9 @@ public sealed class InternetFirewall : IDisposable
             return;
         }
 
-        var entries = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries).InternetPaths;
-        var configuration = $"{lists.Mode}#" + string.Join("|", entries.Select(e => e.ToUpperInvariant()).Order(StringComparer.Ordinal));
+        var policy = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries);
+        var entries = policy.InternetPaths;
+        var configuration = $"{lists.Mode}#" + string.Join("|", entries.Concat(policy.InfrastructurePaths).Select(e => e.ToUpperInvariant()).Order(StringComparer.Ordinal));
 
         if (configuration == _appliedConfiguration)
         {
@@ -122,11 +121,12 @@ public sealed class InternetFirewall : IDisposable
             previous?.Dispose();
 
             _appliedConfiguration = configuration;
-            Log.App(ProgramListRules.Describe("Internet lists in force", lists));
+            Log(ProgramListRules.Describe("Internet lists in force", lists), isRun: IsLogEnabled);
         }
         catch (Exception ex)
         {
-            Log.Error("Applying the internet lists failed; the previous rules stay in force", ex);
+            Log("Applying the internet lists failed; the previous rules stay in force", ex, isRun: IsLogEnabled);
+            throw;
         }
         finally
         {
@@ -165,14 +165,11 @@ public sealed class InternetFirewall : IDisposable
 
         AddLoopbackPermits(session);
 
-        session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionPermit, WeightPermit, "permit IPv4 DHCP",
-            WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(DhcpServerPort));
-        session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermit, "permit IPv6 DHCP",
-            WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(DhcpV6ServerPort));
+        session.PermitAddressLease(WeightPermit);
 
         // The Windows resolver asks on behalf of every program. Only its queries are let out, and
         // only to the name server port.
-        var svchost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "svchost.exe");
+        var svchost = WfpSession.WindowsServiceHost;
         using (var resolver = WfpSession.AppId.For(svchost))
         {
             if (resolver is not null)
@@ -184,9 +181,7 @@ public sealed class InternetFirewall : IDisposable
             }
         }
 
-        var always = binaries.InfrastructurePaths.Concat(new[] { Environment.ProcessPath }
-            .OfType<string>())
-            .Concat(_runtimePermits);
+        var always = binaries.InfrastructurePaths.Concat(new[] { Environment.ProcessPath }.OfType<string>());
 
         foreach (var path in ProgramListRules.SpellingsOf(always))
         {
@@ -235,7 +230,7 @@ public sealed class InternetFirewall : IDisposable
             if (session is not null)
             {
                 session.Dispose();
-                Log.App("Internet lists removed");
+                Log("Internet lists removed", isRun: IsLogEnabled);
             }
         }
     }

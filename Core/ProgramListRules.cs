@@ -9,6 +9,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public static class ProgramListRules
 {
+    const bool IsLogEnabled = true;
     /// <summary>
     /// Every spelling of the entries: each as stored, as the file system resolves it now, and the
     /// short form of that. The stored path is kept even when the file is gone, so a program that is
@@ -54,7 +55,7 @@ public static class ProgramListRules
         {
             if (infrastructure.Contains(spelling))
             {
-                Log.App($"{spelling} is part of the tunnel itself and is always allowed; its list entry is ignored");
+                Log($"{spelling} is part of the tunnel itself and is always allowed; its list entry is ignored", isRun: IsLogEnabled);
                 continue;
             }
 
@@ -67,8 +68,8 @@ public static class ProgramListRules
     /// <summary>A short description of a list for the log.</summary>
     public static string Describe(string name, ProgramLists lists) => lists.Mode switch
     {
-        ProgramListMode.Whitelist => $"{name}: white list, {lists.Whitelist.Count} program(s)",
-        ProgramListMode.Blacklist => $"{name}: black list, {lists.Blacklist.Count} program(s)",
+        ProgramListMode.Whitelist => $"{name}: white list, {lists.Whitelist.Length} program(s)",
+        ProgramListMode.Blacklist => $"{name}: black list, {lists.Blacklist.Length} program(s)",
         _ => $"{name}: off"
     };
 

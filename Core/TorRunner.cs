@@ -14,6 +14,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public sealed partial class TorRunner : IAsyncDisposable
 {
+    const bool IsLogEnabled = true;
     private readonly JobObject _job;
     private Process? _process;
     private TorControlClient? _control;
@@ -43,7 +44,7 @@ public sealed partial class TorRunner : IAsyncDisposable
     private bool _stopRequested;
     private int _lastReportedProgress = -1;
 
-    public async Task StartAsync(AppSettings settings, Binaries binaries, CancellationToken cancellationToken)
+    public async Task StartAsync(SettingsValues settings, Binaries binaries, CancellationToken cancellationToken)
     {
         var torExe = binaries.Tor.Path;
 
@@ -53,9 +54,11 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
 
         Endpoints = ResolveEndpoints(settings);
-        Log.App($"Tor ports: socks={Endpoints.SocksPort} dns={Endpoints.DnsPort} control={Endpoints.ControlPort}");
+        Log($"Tor ports: socks={Endpoints.SocksPort} dns={Endpoints.DnsPort} control={Endpoints.ControlPort}", isRun: IsLogEnabled);
 
         AppPaths.EnsureDirectories();
+        foreach (string directory in new[] { AppPaths.TorData, AppPaths.TorCache, AppPaths.SessionDir })
+            Directory.CreateDirectory(directory);
 
         // A cookie from a previous run would be read before the new Tor overwrites it, and the
         // authentication would then fail with a confusing message.
@@ -67,7 +70,7 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         if (bridges.Lines.Count > 0)
         {
-            Log.App($"Using {bridges.Lines.Count} bridge line(s), source: {bridges.Origin}");
+            Log($"Using {bridges.Lines.Count} bridge line(s), source: {bridges.Origin}", isRun: IsLogEnabled);
 
             // The names in these lines are looked up before Tor exists, so the lookup cannot go
             // through Tor and would otherwise be a plaintext question naming something from the
@@ -97,22 +100,9 @@ public sealed partial class TorRunner : IAsyncDisposable
         _stopRequested = false;
         _lastReportedProgress = -1;
 
-        _process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-        _process.OutputDataReceived += OnOutput;
-        _process.ErrorDataReceived += OnOutput;
-        _process.Exited += OnExited;
+        _process = ChildProcess.Start(_job, startInfo, OnOutput, OnExited);
 
-        if (!_process.Start())
-        {
-            throw new InvalidOperationException("tor.exe could not be started.");
-        }
-
-        _job.Assign(_process);
-        ChildProcessRegistry.Track(_process);
-        _process.BeginOutputReadLine();
-        _process.BeginErrorReadLine();
-
-        Log.App($"tor.exe started, PID {_process.Id}");
+        Log($"tor.exe started, PID {_process.Id}", isRun: IsLogEnabled);
 
         // Give the caller a chance to permit whatever this actually launched before Tor needs the
         // network. A launcher on PATH starts the real binary as a separate process, and only that
@@ -126,7 +116,7 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         _control = new TorControlClient();
         _control.BootstrapChanged += status => ReportBootstrap(status);
-        _control.NoticeReceived += line => Log.Tor(line);
+        _control.NoticeReceived += line => Log(line, source: LogSource.Tor, isRun: IsLogEnabled);
 
         await _control.ConnectAsync(Endpoints.ControlPort, cookiePath, cancellationToken).ConfigureAwait(false);
     }
@@ -236,13 +226,13 @@ public sealed partial class TorRunner : IAsyncDisposable
         {
             if (!process.HasExited)
             {
-                Log.App("Killing tor.exe immediately");
+                Log("Killing tor.exe immediately", isRun: IsLogEnabled);
                 process.Kill(entireProcessTree: true);
             }
         }
         catch (Exception ex)
         {
-            Log.Error("Killing tor.exe immediately failed", ex);
+            Log("Killing tor.exe immediately failed", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -269,7 +259,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Log.App($"SIGNAL HALT did not go through ({ex.GetType().Name}), terminating instead");
+                Log($"SIGNAL HALT did not go through ({ex.GetType().Name}), terminating instead", isRun: IsLogEnabled);
             }
 
             try
@@ -278,59 +268,14 @@ public sealed partial class TorRunner : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Log.Error("Closing the control connection failed", ex);
+                Log("Closing the control connection failed", ex, isRun: IsLogEnabled);
             }
         }
 
-        if (process is null)
-        {
-            return;
-        }
-
-        try
-        {
-            if (!process.HasExited)
-            {
-                // Waiting only makes sense for a Tor that was asked to stop. One stopped before its
-                // control connection existed, which is what a restart during startup does, was never
-                // asked, and the three seconds used to be spent waiting for nothing.
-                if (!halted)
-                {
-                    Log.App("Killing tor.exe, it could not be asked to stop");
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(3000);
-                }
-                else if (!process.WaitForExit(3000))
-                {
-                    Log.App("tor.exe did not stop on request, killing it");
-                    process.Kill(entireProcessTree: true);
-                    process.WaitForExit(3000);
-                }
-            }
-
-            ChildProcessRegistry.Forget(process.Id);
-            Log.App("tor.exe stopped");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("Stopping tor.exe failed", ex);
-
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (Exception killEx)
-            {
-                Log.Error("Terminating tor.exe also failed", killEx);
-            }
-        }
-        finally
-        {
-            process.Dispose();
-        }
+        await ChildProcess.StopAsync(_job, process, halted).ConfigureAwait(false);
     }
 
-    private static SessionEndpoints ResolveEndpoints(AppSettings settings)
+    private static SessionEndpoints ResolveEndpoints(SettingsValues settings)
     {
         var socks = NetworkProbe.FindFreeTcpPort(settings.TorSocksPort);
         var control = NetworkProbe.FindFreeTcpPort(settings.TorControlPort == socks ? 0 : settings.TorControlPort);
@@ -352,7 +297,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         catch (Exception ex)
         {
             // Tor rewrites it on startup anyway; the retry loop in the control client copes.
-            Log.App($"Could not remove the previous control cookie ({ex.GetType().Name})");
+            Log($"Could not remove the previous control cookie ({ex.GetType().Name})", isRun: IsLogEnabled);
         }
     }
 
@@ -394,7 +339,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("A BootstrapChanged handler threw", ex);
+            Log("A BootstrapChanged handler threw", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -405,7 +350,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             return;
         }
 
-        Log.Tor(e.Data);
+        Log(e.Data, source: LogSource.Tor, isRun: IsLogEnabled);
 
         // The control connection is the primary source of progress, but stdout still carries it
         // during the window before the control port is authenticated.
@@ -423,14 +368,14 @@ public sealed partial class TorRunner : IAsyncDisposable
         var code = -1;
         try
         {
-            code = _process?.ExitCode ?? -1;
+            code = (sender as Process)?.ExitCode ?? -1;
         }
         catch (Exception ex)
         {
-            Log.Error("Could not read the tor.exe exit code", ex);
+            Log("Could not read the tor.exe exit code", ex, isRun: IsLogEnabled);
         }
 
-        Log.App($"tor.exe exited with code {code}");
+        Log($"tor.exe exited with code {code}", isRun: IsLogEnabled);
 
         if (_stopRequested)
         {
@@ -443,7 +388,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("An Exited handler threw", ex);
+            Log("An Exited handler threw", ex, isRun: IsLogEnabled);
         }
     }
 

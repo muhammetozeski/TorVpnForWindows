@@ -22,8 +22,9 @@ public sealed record SessionEndpoints(int SocksPort, int DnsPort, int ControlPor
 
 public static class TorRcBuilder
 {
+    const bool IsLogEnabled = true;
     public static string Build(
-        AppSettings settings,
+        SettingsValues settings,
         SessionEndpoints endpoints,
         IReadOnlyList<string> bridges,
         string lyrebirdPath)
@@ -34,6 +35,7 @@ public static class TorRcBuilder
         sb.AppendLine();
 
         sb.AppendLine($"DataDirectory {Quote(AppPaths.TorData)}");
+        sb.AppendLine($"CacheDirectory {Quote(AppPaths.TorCache)}");
         sb.AppendLine($"GeoIPFile {Quote(AppPaths.GeoIpFile)}");
         sb.AppendLine($"GeoIPv6File {Quote(AppPaths.GeoIpV6File)}");
         sb.AppendLine();
@@ -117,17 +119,17 @@ public static class TorRcBuilder
             var shortPath = buffer.ToString();
             if (!shortPath.Contains(' '))
             {
-                Log.App($"Using the short path '{shortPath}' for the pluggable transport");
+                Log($"Using the short path '{shortPath}' for the pluggable transport", isRun: IsLogEnabled);
                 return shortPath;
             }
         }
 
         // 8.3 name generation can be disabled on a volume. Nothing can be done about it here, so
         // say so plainly rather than writing a line that will fail in a confusing way.
-        Log.App(
+        Log(
             $"The pluggable transport path '{path}' contains a space and no 8.3 short name is available. " +
             "Bridges will not start. Move the tool to a path without spaces, or clear the PATH entry " +
-            "so the bundled copy is used.");
+            "so the bundled copy is used.", isRun: IsLogEnabled);
 
         return path;
     }

@@ -16,6 +16,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 internal sealed class WfpSession : IDisposable
 {
+    const bool IsLogEnabled = true;
     // Layers. Outbound connections are authorised here, before any routing decision is applied.
     public static readonly Guid LayerAleAuthConnectV4 = new("c38d57d1-05a7-4c33-904f-7fbceee60e82");
     public static readonly Guid LayerAleAuthConnectV6 = new("4a72393b-319f-44bc-84c3-ba54dcb3b6b4");
@@ -31,6 +32,18 @@ internal sealed class WfpSession : IDisposable
     private const uint ConditionFlagIsLoopback = 0x00000001;
 
     public const byte ProtocolUdp = 17;
+    public static string WindowsServiceHost => Path.Combine(Environment.SystemDirectory, "svchost.exe");
+
+    /// <summary>Permits lease renewal only from the exact Windows service host, not arbitrary traffic on lease ports.</summary>
+    public void PermitAddressLease(byte weight)
+    {
+        using var client = AppId.For(WindowsServiceHost)
+            ?? throw new IOException("The Windows address-lease client could not be identified.");
+        AddFilter(LayerAleAuthConnectV4, ActionPermit, weight, "permit Windows IPv4 address lease",
+            client.Condition, Protocol(ProtocolUdp), RemotePort(67));
+        AddFilter(LayerAleAuthConnectV6, ActionPermit, weight, "permit Windows IPv6 address lease",
+            client.Condition, Protocol(ProtocolUdp), RemotePort(547));
+    }
 
     private const uint SessionFlagDynamic = 0x00000001;
     public const uint ActionBlock = 0x00001001;
@@ -146,7 +159,7 @@ internal sealed class WfpSession : IDisposable
         var result = FwpmFilterDeleteById0(_engine, filterId);
         if (result != ErrorSuccess)
         {
-            Log.App($"Removing WFP filter {filterId} returned 0x{result:X8}");
+            Log($"Removing WFP filter {filterId} returned 0x{result:X8}", isRun: IsLogEnabled);
             return false;
         }
 
@@ -166,7 +179,7 @@ internal sealed class WfpSession : IDisposable
         var result = FwpmEngineClose0(engine);
         if (result != ErrorSuccess)
         {
-            Log.App($"FwpmEngineClose0 returned 0x{result:X8}");
+            Log($"FwpmEngineClose0 returned 0x{result:X8}", isRun: IsLogEnabled);
         }
     }
 
@@ -238,6 +251,7 @@ internal sealed class WfpSession : IDisposable
     /// </summary>
     public sealed class AppId : IDisposable
     {
+        const bool IsLogEnabled = true;
         private nint _blob;
 
         private AppId(nint blob) => _blob = blob;
@@ -253,7 +267,7 @@ internal sealed class WfpSession : IDisposable
             var result = FwpmGetAppIdFromFileName0(executablePath, out var blob);
             if (result != ErrorSuccess || blob == nint.Zero)
             {
-                Log.App($"Could not build a WFP application identifier for {executablePath} (0x{result:X8})");
+                Log($"Could not build a WFP application identifier for {executablePath} (0x{result:X8})", isRun: IsLogEnabled);
                 return null;
             }
 

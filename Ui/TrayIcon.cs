@@ -11,6 +11,7 @@ namespace TorVpnForWindows.Ui;
 /// </summary>
 public sealed class TrayIcon : IDisposable
 {
+    const bool IsLogEnabled = true;
     private readonly NotifyIcon _icon;
     private readonly ToolStripMenuItem _showItem;
     private readonly ToolStripMenuItem _connectItem;
@@ -75,7 +76,7 @@ public sealed class TrayIcon : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("Could not change the notification area icon", ex);
+            Log("Could not change the notification area icon", ex, isRun: IsLogEnabled);
         }
 
         // While reconnecting or waiting for a network the connection is already being worked on, so
@@ -94,7 +95,7 @@ public sealed class TrayIcon : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("Disposing the notification area icon failed", ex);
+            Log("Disposing the notification area icon failed", ex, isRun: IsLogEnabled);
         }
     }
 }

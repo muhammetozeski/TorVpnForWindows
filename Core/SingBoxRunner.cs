@@ -10,6 +10,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public sealed class SingBoxRunner : IAsyncDisposable
 {
+    const bool IsLogEnabled = true;
     private readonly JobObject _job;
     private Process? _process;
     private bool _stopRequested;
@@ -36,7 +37,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
     public event Action<int>? Exited;
 
     public async Task StartAsync(
-        AppSettings settings,
+        SettingsValues settings,
         Binaries binaries,
         SessionEndpoints endpoints,
         IReadOnlyList<string> tunnelPaths,
@@ -55,9 +56,9 @@ public sealed class SingBoxRunner : IAsyncDisposable
         if (!await NetworkProbe.WaitForAdapterGoneAsync(
                 settings.TunInterfaceName, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false))
         {
-            Log.App(
+            Log(
                 $"An adapter named {settings.TunInterfaceName} is still present after 15 s. " +
-                "Starting anyway; if this fails, the previous adapter has to be removed first.");
+                "Starting anyway; if this fails, the previous adapter has to be removed first.", isRun: IsLogEnabled);
         }
 
         // Some machines refuse an IPv6 address on a freshly created adapter, and that aborts the
@@ -70,7 +71,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         }
         catch (Exception ex) when (_ipv6ConfigurationFailed && !cancellationToken.IsCancellationRequested)
         {
-            Log.App($"The adapter refused an IPv6 address ({ex.GetType().Name}); retrying without it");
+            Log($"The adapter refused an IPv6 address ({ex.GetType().Name}); retrying without it", isRun: IsLogEnabled);
 
             await StopAsync().ConfigureAwait(false);
             _ipv6ConfigurationFailed = false;
@@ -84,7 +85,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
     }
 
     private async Task StartOnceAsync(
-        AppSettings settings,
+        SettingsValues settings,
         Binaries binaries,
         SessionEndpoints endpoints,
         IReadOnlyList<string> tunnelPaths,
@@ -99,7 +100,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         await File.WriteAllTextAsync(AppPaths.SingBoxConfigFile, config, new UTF8Encoding(false), cancellationToken)
             .ConfigureAwait(false);
 
-        Log.App($"Tunnel configuration written to {AppPaths.SingBoxConfigFile}");
+        Log($"Tunnel configuration written to {AppPaths.SingBoxConfigFile}", isRun: IsLogEnabled);
 
         var startInfo = new ProcessStartInfo
         {
@@ -123,22 +124,9 @@ public sealed class SingBoxRunner : IAsyncDisposable
         _stopRequested = false;
         _started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        _process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-        _process.OutputDataReceived += OnOutput;
-        _process.ErrorDataReceived += OnOutput;
-        _process.Exited += OnExited;
+        _process = ChildProcess.Start(_job, startInfo, OnOutput, OnExited);
 
-        if (!_process.Start())
-        {
-            throw new InvalidOperationException("sing-box.exe could not be started.");
-        }
-
-        _job.Assign(_process);
-        ChildProcessRegistry.Track(_process);
-        _process.BeginOutputReadLine();
-        _process.BeginErrorReadLine();
-
-        Log.App($"sing-box.exe started, PID {_process.Id}");
+        Log($"sing-box.exe started, PID {_process.Id}", isRun: IsLogEnabled);
 
         await WaitUntilServingAsync(settings.TunInterfaceName, cancellationToken).ConfigureAwait(false);
     }
@@ -175,7 +163,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
             {
                 // The adapter can report up a fraction before its addresses are usable.
                 await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-                Log.App($"The tunnel adapter {adapterName} is up");
+                Log($"The tunnel adapter {adapterName} is up", isRun: IsLogEnabled);
                 return;
             }
 
@@ -206,13 +194,13 @@ public sealed class SingBoxRunner : IAsyncDisposable
         {
             if (!process.HasExited)
             {
-                Log.App("Killing sing-box.exe immediately");
+                Log("Killing sing-box.exe immediately", isRun: IsLogEnabled);
                 process.Kill(entireProcessTree: true);
             }
         }
         catch (Exception ex)
         {
-            Log.Error("Killing sing-box.exe immediately failed", ex);
+            Log("Killing sing-box.exe immediately failed", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -226,46 +214,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
 
         var process = Interlocked.Exchange(ref _process, null);
 
-        if (process is null)
-        {
-            return;
-        }
-
-        try
-        {
-            if (!process.HasExited)
-            {
-                // A GUI process has no console, so there is no way to deliver the Ctrl+Break that
-                // sing-box treats as a shutdown request. Terminating it is safe: the Wintun adapter
-                // is bound to the process and disappears with it, taking its routes along, and the
-                // WFP filters live in a dynamic session that the kernel tears down when the handle
-                // closes. The smoke test checks that the routes and the adapter really do go.
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit(5000);
-            }
-
-            ChildProcessRegistry.Forget(process.Id);
-            Log.App("sing-box.exe stopped");
-        }
-        catch (Exception ex)
-        {
-            Log.Error("Stopping sing-box.exe failed", ex);
-
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (Exception killEx)
-            {
-                Log.Error("Terminating sing-box.exe also failed", killEx);
-            }
-        }
-        finally
-        {
-            process.Dispose();
-        }
-
-        await Task.CompletedTask.ConfigureAwait(false);
+        await ChildProcess.StopAsync(_job, process).ConfigureAwait(false);
     }
 
     private void OnOutput(object sender, DataReceivedEventArgs e)
@@ -275,7 +224,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
             return;
         }
 
-        Log.SingBox(e.Data);
+        Log(e.Data, source: LogSource.SingBox, isRun: IsLogEnabled);
 
         if (e.Data.Contains("no route to internet", StringComparison.OrdinalIgnoreCase))
         {
@@ -298,14 +247,14 @@ public sealed class SingBoxRunner : IAsyncDisposable
         var code = -1;
         try
         {
-            code = _process?.ExitCode ?? -1;
+            code = (sender as Process)?.ExitCode ?? -1;
         }
         catch (Exception ex)
         {
-            Log.Error("Could not read the sing-box exit code", ex);
+            Log("Could not read the sing-box exit code", ex, isRun: IsLogEnabled);
         }
 
-        Log.App($"sing-box.exe exited with code {code}");
+        Log($"sing-box.exe exited with code {code}", isRun: IsLogEnabled);
 
         if (_started is { } started &&
             started.TrySetException(new InvalidOperationException($"sing-box.exe exited with code {code}.")))
@@ -327,7 +276,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("An Exited handler threw", ex);
+            Log("An Exited handler threw", ex, isRun: IsLogEnabled);
         }
     }
 

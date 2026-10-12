@@ -15,6 +15,7 @@ namespace TorVpnForWindows.Ui;
 /// </summary>
 public static class StateIcons
 {
+    const bool IsLogEnabled = true;
     private static readonly Dictionary<VpnState, Icon> IconCache = [];
     private static readonly Dictionary<VpnState, BitmapImage> ImageCache = [];
     private static readonly Lock Gate = new();
@@ -54,7 +55,7 @@ public static class StateIcons
             }
             catch (Exception ex)
             {
-                Log.Error($"Could not load the icon for {state}", ex);
+                Log($"Could not load the icon for {state}", ex, isRun: IsLogEnabled);
                 return SystemIcons.Shield;
             }
         }
@@ -89,7 +90,7 @@ public static class StateIcons
             }
             catch (Exception ex)
             {
-                Log.Error($"Could not load the window icon for {state}", ex);
+                Log($"Could not load the window icon for {state}", ex, isRun: IsLogEnabled);
                 return null;
             }
         }

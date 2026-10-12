@@ -22,6 +22,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public static class EncryptedDns
 {
+    const bool IsLogEnabled = true;
     /// <summary>
     /// Public resolvers, addressed numerically. Cloudflare answers the simple query form directly on
     /// its addresses; Quad9 serves the same thing but refuses anything below HTTP/2, so the request
@@ -55,14 +56,18 @@ public static class EncryptedDns
         {
             try
             {
-                var addresses = await QueryAsync(resolver, hostname, cancellationToken).ConfigureAwait(false);
+                var addresses = await ExecuteResilientlyAsync(
+                    token => QueryAsync(resolver, hostname, token),
+                    static exception => exception is HttpRequestException or IOException or Polly.Timeout.TimeoutRejectedException,
+                    cancellationToken, retryCount: 1, attemptTimeout: Timeout,
+                    totalTimeout: TimeSpan.FromSeconds(21)).ConfigureAwait(false);
 
                 if (addresses.Count > 0)
                 {
                     return addresses;
                 }
 
-                Log.App($"Encrypted DNS: {resolver} returned no address for {hostname}");
+                Log($"Encrypted DNS: {resolver} returned no address for {hostname}", isRun: IsLogEnabled);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -70,7 +75,7 @@ public static class EncryptedDns
             }
             catch (Exception ex)
             {
-                Log.App($"Encrypted DNS: {resolver} failed for {hostname}: {ex.GetType().Name}: {ex.Message}");
+                Log($"Encrypted DNS: {resolver} failed for {hostname}: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
             }
         }
 

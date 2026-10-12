@@ -9,6 +9,7 @@ namespace TorVpnForWindows;
 
 public partial class App : Application
 {
+    const bool IsLogEnabled = true;
     private Mutex? _singleInstance;
     private VpnService? _vpn;
 
@@ -26,7 +27,7 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Log.Error("Application initialization failed", ex);
+            Log("Application initialization failed", ex, isRun: IsLogEnabled);
             MessageBox.Show(Strings.ErrorStartupFailed, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
@@ -52,31 +53,22 @@ public partial class App : Application
         PortableDataMigration.Run();
 
         var settings = AppSettings.Load();
-        if (args.Length > 0)
+        var request = ParseStartup(args);
+        if (request.Profile is string requested)
         {
-            var requested = args[0] == "--profile" && args.Length > 1 ? args[1] : args[0];
-            if (!settings.SelectProfileByName(requested))
+            if (!settings.SelectProfile(requested))
                 throw new ArgumentException($"Unknown profile: {requested}");
         }
 
-        // On a first run the language follows the Windows display language, and the resolved value
-        // is written back so later changes to Windows do not move it under the user.
-        LocManager.Init(settings.Language);
+        // A first run follows the system language without changing the protected defaults.
+        LocManager.Init(settings.Values.Language);
+        if (settings.IsFirstRun) settings.Save();
 
-        if (settings.IsFirstRun)
-        {
-            settings.Language = LocManager.Current;
-            settings.Save();
-        }
-
-        Log.App($"Tor VPN for Windows {AppPaths.PayloadVersion} starting, language {LocManager.Current}");
+        Log($"Tor VPN for Windows {AppPaths.PayloadVersion} starting, language {LocManager.Current}", isRun: IsLogEnabled);
 
         // A run that was killed rather than closed leaves its bridge names behind in the hosts
         // file. They are stale addresses for somebody else's site, so they go before anything else.
         BridgeNameResolver.Clear();
-
-        // Before anything reads the lists: the names of the old exclusion file become exact paths.
-        ExclusionMigration.Run(settings);
 
         _vpn = new VpnService(settings);
 
@@ -86,11 +78,31 @@ public partial class App : Application
         // Before the window is even shown. The point of the kill switch is that there is no moment
         // between the application starting and Tor carrying the traffic during which something can
         // reach the network.
-        _vpn.ArmStandbyBlock();
+        if (settings.Values.KillSwitch && !_vpn.ArmStandbyBlock())
+            throw new IOException("Traffic protection could not be installed. The VPN was not started.");
 
         var window = new MainWindow(settings, _vpn);
         MainWindow = window;
         window.Show();
+        if (request.Connect) _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+    }
+
+    /// <summary>Reads profile identity and explicit connection intent without altering saved preferences.</summary>
+    static (string? Profile, bool Connect) ParseStartup(string[] arguments)
+    {
+        string? profile = null;
+        bool connect = false;
+        for (int index = 0; index < arguments.Length; index++)
+            switch (arguments[index])
+            {
+                case "--connect": connect = true; break;
+                case "--profile" when index + 1 < arguments.Length: profile = arguments[++index]; break;
+                default:
+                    if (profile is not null || arguments[index].StartsWith("--", StringComparison.Ordinal))
+                        throw new ArgumentException($"Unknown startup argument: {arguments[index]}");
+                    profile = arguments[index]; break;
+            }
+        return (profile, connect);
     }
 
     private bool ClaimSingleInstance()
@@ -111,7 +123,7 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Log.Error("Could not claim the single instance mutex", ex);
+            Log("Could not claim the single instance mutex", ex, isRun: IsLogEnabled);
             throw;
         }
     }
@@ -125,7 +137,7 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Log.Error("Could not determine the privilege level", ex);
+            Log("Could not determine the privilege level", ex, isRun: IsLogEnabled);
             return false;
         }
     }
@@ -139,7 +151,7 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Log.Error("Shutting the session down failed", ex);
+            Log("Shutting the session down failed", ex, isRun: IsLogEnabled);
         }
 
         try
@@ -149,17 +161,17 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
-            Log.Error("Releasing the single instance mutex failed", ex);
+            Log("Releasing the single instance mutex failed", ex, isRun: IsLogEnabled);
         }
 
-        Log.App("Tor VPN for Windows stopped");
-        Log.Flush();
+        Log("Tor VPN for Windows stopped", isRun: IsLogEnabled);
+        Logger.Flush();
         base.OnExit(e);
     }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        Log.Error("Unhandled exception on the UI thread", e.Exception);
+        Log("Unhandled exception on the UI thread", e.Exception, isRun: IsLogEnabled);
 
         MessageBox.Show(
             e.Exception.Message,
@@ -175,17 +187,17 @@ public partial class App : Application
     {
         if (e.ExceptionObject is Exception exception)
         {
-            Log.Error("Unhandled exception", exception);
+            Log("Unhandled exception", exception, isRun: IsLogEnabled);
         }
         else
         {
-            Log.App($"Unhandled non-exception error: {e.ExceptionObject}");
+            Log($"Unhandled non-exception error: {e.ExceptionObject}", isRun: IsLogEnabled);
         }
     }
 
     private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
     {
-        Log.Error("Unobserved task exception", e.Exception);
+        Log("Unobserved task exception", e.Exception, isRun: IsLogEnabled);
         e.SetObserved();
     }
 }

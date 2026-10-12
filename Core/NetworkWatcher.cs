@@ -26,6 +26,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public sealed class NetworkWatcher : IDisposable
 {
+    const bool IsLogEnabled = true;
     /// <summary>
     /// How long the network has to stay quiet before a change is reported. Joining a Wi-Fi network
     /// produces a burst of address events over a second or two; acting on the first one would start
@@ -88,7 +89,7 @@ public sealed class NetworkWatcher : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("Handling a network change event failed", ex);
+            Log("Handling a network change event failed", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -117,7 +118,7 @@ public sealed class NetworkWatcher : IDisposable
 
                 if (changed)
                 {
-                    Log.App($"The network changed: [{Describe(_baseline)}] -> [{Describe(now)}]");
+                    Log($"The network changed: [{Describe(_baseline)}] -> [{Describe(now)}]", isRun: IsLogEnabled);
                 }
 
                 _baseline = now;
@@ -126,7 +127,7 @@ public sealed class NetworkWatcher : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("Reading the network after a change failed", ex);
+            Log("Reading the network after a change failed", ex, isRun: IsLogEnabled);
             return;
         }
 
@@ -141,7 +142,7 @@ public sealed class NetworkWatcher : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("A network change handler threw", ex);
+            Log("A network change handler threw", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -162,7 +163,7 @@ public sealed class NetworkWatcher : IDisposable
         }
         catch (NetworkInformationException ex)
         {
-            Log.Error("Listing the network adapters failed", ex);
+            Log("Listing the network adapters failed", ex, isRun: IsLogEnabled);
             return atoms;
         }
 

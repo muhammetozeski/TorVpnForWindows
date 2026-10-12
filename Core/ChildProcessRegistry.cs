@@ -14,6 +14,7 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public static class ChildProcessRegistry
 {
+    const bool IsLogEnabled = true;
     private sealed record Entry(int Id, string Name, long StartTicks);
 
     private static readonly Lock Gate = new();
@@ -36,7 +37,7 @@ public static class ChildProcessRegistry
         }
         catch (Exception ex)
         {
-            Log.Error("Could not record a child process", ex);
+            Log("Could not record a child process", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -52,7 +53,7 @@ public static class ChildProcessRegistry
         }
         catch (Exception ex)
         {
-            Log.Error("Could not remove a child process record", ex);
+            Log("Could not remove a child process record", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -68,7 +69,7 @@ public static class ChildProcessRegistry
         }
         catch (Exception ex)
         {
-            Log.Error("Could not clear the child process records", ex);
+            Log("Could not clear the child process records", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -92,7 +93,7 @@ public static class ChildProcessRegistry
         }
         catch (Exception ex)
         {
-            Log.Error("Could not read the child process records", ex);
+            Log("Could not read the child process records", ex, isRun: IsLogEnabled);
             return;
         }
 
@@ -112,7 +113,7 @@ public static class ChildProcessRegistry
                     continue; // Same name, different process.
                 }
 
-                Log.App($"Stopping {entry.Name} (PID {entry.Id}) left behind by a previous run");
+                Log($"Stopping {entry.Name} (PID {entry.Id}) left behind by a previous run", isRun: IsLogEnabled);
                 process.Kill(entireProcessTree: true);
                 process.WaitForExit(3000);
             }
@@ -122,7 +123,7 @@ public static class ChildProcessRegistry
             }
             catch (Exception ex)
             {
-                Log.Error($"Could not stop the leftover process {entry.Id}", ex);
+                Log($"Could not stop the leftover process {entry.Id}", ex, isRun: IsLogEnabled);
             }
         }
 
@@ -140,7 +141,7 @@ public static class ChildProcessRegistry
         }
         catch (Exception ex)
         {
-            Log.Error("Could not persist the child process records", ex);
+            Log("Could not persist the child process records", ex, isRun: IsLogEnabled);
         }
     }
 }

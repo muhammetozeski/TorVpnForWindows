@@ -17,6 +17,7 @@ public sealed record ConflictReport(string Product, string Explanation);
 /// </summary>
 public static class ConflictDetector
 {
+    const bool IsLogEnabled = true;
     private sealed record KnownClient(string ProcessName, string Product);
 
     private static readonly KnownClient[] KnownClients =
@@ -75,7 +76,7 @@ public static class ConflictDetector
             }
             catch (Exception ex)
             {
-                Log.Error($"Could not check for {client.Product}", ex);
+                Log($"Could not check for {client.Product}", ex, isRun: IsLogEnabled);
             }
         }
 
@@ -96,7 +97,7 @@ public static class ConflictDetector
         }
         catch (Exception ex)
         {
-            Log.Error("Could not list active adapters", ex);
+            Log("Could not list active adapters", ex, isRun: IsLogEnabled);
             return [];
         }
     }
@@ -135,7 +136,7 @@ public static class ConflictDetector
         }
         catch (Exception ex)
         {
-            Log.Error("Could not enumerate tunnel adapters", ex);
+            Log("Could not enumerate tunnel adapters", ex, isRun: IsLogEnabled);
         }
 
         return adapters;

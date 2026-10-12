@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections;
 using System.Text;
 
 namespace TorVpnForWindows.Core;
@@ -19,8 +20,9 @@ public sealed record LogEntry(DateTime Timestamp, LogSource Source, string Messa
 /// Single log sink for the application and both child processes. Keeps a bounded in-memory ring
 /// for the UI and appends everything to a rolling file on disk.
 /// </summary>
-public static partial class Log
+public static partial class Logger
 {
+    const bool IsLogEnabled = true;
     private const int MaxInMemory = 2000;
     private const long MaxFileBytes = 4 * 1024 * 1024;
 
@@ -35,14 +37,23 @@ public static partial class Log
 
     public static IReadOnlyList<LogEntry> Snapshot() => Buffer.ToArray();
 
-    public static void App(string message) => Write(LogSource.App, message);
-
-    public static void Tor(string message) => Write(LogSource.Tor, message);
-
-    public static void SingBox(string message) => Write(LogSource.SingBox, message);
-
-    public static void Error(string message, Exception ex) =>
-        Write(LogSource.App, $"{message}: {ex}");
+    /// <summary>Formats a record or collection once, retaining complete exception details.</summary>
+    /// <param name="message">Text, a data object, or a collection to record.</param>
+    /// <param name="exception">The failure associated with the operation, including inner exceptions.</param>
+    /// <param name="source">The application or child process producing the record.</param>
+    /// <param name="isRun">The originating component's logging switch.</param>
+    public static void Log(object? message, Exception? exception = null, LogSource source = LogSource.App, bool isRun = true)
+    {
+        if (!isRun || !IsLogEnabled) return;
+        string text = message switch
+        {
+            null => string.Empty,
+            string value => value,
+            IEnumerable values => string.Join(Environment.NewLine, values.Cast<object?>().Select(value => value?.ToString() ?? "null")),
+            _ => message.ToString() ?? string.Empty
+        };
+        Write(source, exception is null ? text : $"{text}: {exception}");
+    }
 
     public static void Write(LogSource source, string message)
     {
@@ -105,7 +116,7 @@ public static partial class Log
     private static readonly Lock RepeatGate = new();
 
     private static string RepeatSummary(string text, int count, DateTime from, DateTime to) =>
-        $"{text}   [bu log {from:yyyy.MM.dd HH.mm.ss} tarihinden {to:yyyy.MM.dd HH.mm.ss} tarihine kadar {count} adet atildi]";
+        $"{text}   [repeated {count} times from {from:yyyy.MM.dd HH.mm.ss} to {to:yyyy.MM.dd HH.mm.ss}]";
 
     private static bool ShouldSuppressAsRepeat(LogSource source, string text, out string? summary)
     {

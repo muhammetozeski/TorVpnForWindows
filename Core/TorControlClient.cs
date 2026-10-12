@@ -21,6 +21,7 @@ public sealed record BootstrapStatus(int Progress, string Tag, string Summary);
 /// </summary>
 public sealed partial class TorControlClient : IAsyncDisposable
 {
+    const bool IsLogEnabled = true;
     private readonly SemaphoreSlim _commandGate = new(1, 1);
     private readonly Queue<TaskCompletionSource<TorReply>> _pending = new();
     private readonly Lock _pendingGate = new();
@@ -65,10 +66,10 @@ public sealed partial class TorControlClient : IAsyncDisposable
         var events = await SendAsync("SETEVENTS STATUS_CLIENT NOTICE WARN ERR", cancellationToken).ConfigureAwait(false);
         if (!events.IsOk)
         {
-            Log.App($"SETEVENTS was refused: {events.Code} {events.Text}");
+            Log($"SETEVENTS was refused: {events.Code} {events.Text}", isRun: IsLogEnabled);
         }
 
-        Log.App($"Control port authenticated on 127.0.0.1:{controlPort}");
+        Log($"Control port authenticated on 127.0.0.1:{controlPort}", isRun: IsLogEnabled);
     }
 
     private static async Task<byte[]> ReadCookieAsync(string path, CancellationToken cancellationToken)
@@ -83,7 +84,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 if (File.Exists(path))
                 {
                     var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-                    if (bytes.Length > 0)
+                    if (bytes.Length == 32)
                     {
                         return bytes;
                     }
@@ -161,7 +162,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Log.Error($"GETINFO {key} failed", ex);
+            Log($"GETINFO {key} failed", ex, isRun: IsLogEnabled);
             return null;
         }
     }
@@ -216,7 +217,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Log.Error($"GETINFO {key} failed", ex);
+            Log($"GETINFO {key} failed", ex, isRun: IsLogEnabled);
             return [];
         }
     }
@@ -249,7 +250,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Log.Error("SIGNAL NEWNYM failed", ex);
+            Log("SIGNAL NEWNYM failed", ex, isRun: IsLogEnabled);
             return false;
         }
     }
@@ -262,7 +263,9 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
 
         using var reader = new StreamReader(_stream, new UTF8Encoding(false));
-        var buffer = new List<string>();
+        var responseBuffer = new List<string>();
+        var eventBuffer = new List<string>();
+        var buffer = responseBuffer;
         var code = 0;
         var inData = false;
 
@@ -302,6 +305,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 }
 
                 code = lineCode;
+                buffer = code == 650 ? eventBuffer : responseBuffer;
                 var separator = line[3];
                 var payload = line.Length > 4 ? line[4..] : string.Empty;
 
@@ -339,7 +343,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("The control connection read loop stopped", ex);
+            Log("The control connection read loop stopped", ex, isRun: IsLogEnabled);
         }
         finally
         {
@@ -351,7 +355,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Log.Error("A Disconnected handler threw", ex);
+                Log("A Disconnected handler threw", ex, isRun: IsLogEnabled);
             }
         }
     }
@@ -375,7 +379,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
                     }
                     catch (Exception ex)
                     {
-                        Log.Error("A BootstrapChanged handler threw", ex);
+                        Log("A BootstrapChanged handler threw", ex, isRun: IsLogEnabled);
                     }
                 }
             }
@@ -386,7 +390,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Log.Error("A NoticeReceived handler threw", ex);
+                Log("A NoticeReceived handler threw", ex, isRun: IsLogEnabled);
             }
         }
     }
@@ -437,7 +441,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("Cancelling the control reader failed", ex);
+            Log("Cancelling the control reader failed", ex, isRun: IsLogEnabled);
         }
 
         try
@@ -453,7 +457,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log.Error("Waiting for the control reader failed", ex);
+            Log("Waiting for the control reader failed", ex, isRun: IsLogEnabled);
         }
 
         _writer?.Dispose();

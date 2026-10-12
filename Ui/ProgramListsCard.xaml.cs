@@ -18,7 +18,7 @@ public partial class ProgramListsCard : UserControl
     public ProgramListsCard() => InitializeComponent();
 
     /// <summary>Raised after the mode or the entries changed. The lists object already holds the change.</summary>
-    public event Action? ListsChanged;
+    public event Action<ProgramLists>? ListsChanged;
 
     /// <summary>The words this card shows. Kept apart from the lists so a language change can reapply them.</summary>
     public sealed record CardTexts(
@@ -61,8 +61,8 @@ public partial class ProgramListsCard : UserControl
 
         WhiteToggle.IsChecked = _lists.Mode == ProgramListMode.Whitelist;
         BlackToggle.IsChecked = _lists.Mode == ProgramListMode.Blacklist;
-        WhiteCount.Text = CountText(_lists.Whitelist.Count);
-        BlackCount.Text = CountText(_lists.Blacklist.Count);
+        WhiteCount.Text = CountText(_lists.Whitelist.Length);
+        BlackCount.Text = CountText(_lists.Blacklist.Length);
     }
 
     private static string CountText(int count) => count == 0
@@ -90,9 +90,9 @@ public partial class ProgramListsCard : UserControl
             return;
         }
 
-        _lists.Mode = next;
+        _lists = _lists with { Mode = next };
         Render();
-        ListsChanged?.Invoke();
+        ListsChanged?.Invoke(_lists);
     }
 
     private void OnWhiteEditClick(object sender, RoutedEventArgs e)
@@ -105,9 +105,9 @@ public partial class ProgramListsCard : UserControl
         var edited = Edit(_texts.WhiteWindowTitle, _texts.WhiteWindowHint, _lists.Whitelist);
         if (edited is not null)
         {
-            _lists.Whitelist = edited;
+            _lists = _lists with { Whitelist = [.. edited] };
             Render();
-            ListsChanged?.Invoke();
+            ListsChanged?.Invoke(_lists);
         }
     }
 
@@ -121,9 +121,9 @@ public partial class ProgramListsCard : UserControl
         var edited = Edit(_texts.BlackWindowTitle, _texts.BlackWindowHint, _lists.Blacklist);
         if (edited is not null)
         {
-            _lists.Blacklist = edited;
+            _lists = _lists with { Blacklist = [.. edited] };
             Render();
-            ListsChanged?.Invoke();
+            ListsChanged?.Invoke(_lists);
         }
     }
 
@@ -137,15 +137,15 @@ public partial class ProgramListsCard : UserControl
 
         if (ReferenceEquals(sender, WhiteResetButton))
         {
-            _lists.Whitelist.Clear();
+            _lists = _lists with { Whitelist = [] };
         }
         else
         {
-            _lists.Blacklist.Clear();
+            _lists = _lists with { Blacklist = [] };
         }
 
         Render();
-        ListsChanged?.Invoke();
+        ListsChanged?.Invoke(_lists);
     }
 
     /// <summary>Turns both list switches off without removing any saved program paths.</summary>
@@ -156,9 +156,9 @@ public partial class ProgramListsCard : UserControl
             return;
         }
 
-        _lists.Mode = ProgramListMode.Off;
+        _lists = _lists with { Mode = ProgramListMode.Off };
         Render();
-        ListsChanged?.Invoke();
+        ListsChanged?.Invoke(_lists);
     }
 
     /// <summary>Opens the list editor and returns the new entries, or null when nothing changed.</summary>

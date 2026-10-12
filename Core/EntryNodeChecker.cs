@@ -21,6 +21,7 @@ public sealed record EntryInfo(string Address, string? CountryCode);
 /// </summary>
 public static class EntryNodeChecker
 {
+    const bool IsLogEnabled = true;
     /// <summary>
     /// Transports whose bridge line carries a documentation address instead of a real one. The
     /// traffic goes to a front, a broker or a volunteer, not to that address.
@@ -57,7 +58,7 @@ public static class EntryNodeChecker
 
         if (address is null)
         {
-            Log.App($"The first hop ${fingerprint} has no address Tor could report");
+            Log($"The first hop ${fingerprint} has no address Tor could report", isRun: IsLogEnabled);
             return null;
         }
 

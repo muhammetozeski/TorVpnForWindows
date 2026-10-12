@@ -7,11 +7,17 @@ using TorVpnForWindows.Config;
 using TorVpnForWindows.Core;
 using TorVpnForWindows.Localization;
 using TorVpnForWindows.Ui;
+using System.Windows.Input;
+using System.Collections.Specialized;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Windows.Threading;
 
 namespace TorVpnForWindows;
 
 public partial class MainWindow : Window
 {
+    const bool IsLogEnabled = true;
     private readonly AppSettings _settings;
     private readonly VpnService _vpn;
     private readonly ObservableCollection<LogEntry> _logEntries = [];
@@ -26,20 +32,21 @@ public partial class MainWindow : Window
     {
         _settings = settings;
         _vpn = vpn;
+        _settings.Changed += OnSettingsChanged;
 
         InitializeComponent();
 
         LogList.ItemsSource = _logEntries;
 
-        InternetListsCard.ListsChanged += OnInternetListsChanged;
-        TunnelListsCard.ListsChanged += OnTunnelListsChanged;
+        InternetListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.InternetLists, lists));
+        TunnelListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunnelLists, lists));
 
-        foreach (var entry in Log.Snapshot())
+        foreach (var entry in Logger.Snapshot())
         {
             _logEntries.Add(entry);
         }
 
-        Log.Entry += OnLogEntry;
+        Logger.Entry += OnLogEntry;
         LocManager.LanguageChanged += ApplyStrings;
         _vpn.StatusChanged += OnStatusChanged;
         _vpn.TrafficChanged += OnTrafficChanged;
@@ -62,9 +69,9 @@ public partial class MainWindow : Window
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (_settings.StartMinimized)
+        if (_settings.Values.StartMinimized)
         {
-            if (_settings.MinimizeToTray)
+            if (_settings.Values.MinimizeToTray)
             {
                 Hide();
             }
@@ -74,7 +81,7 @@ public partial class MainWindow : Window
             }
         }
 
-        if (_settings.AutoConnect)
+        if (_settings.Values.AutoConnect)
         {
             await ConnectAsync();
         }
@@ -167,58 +174,58 @@ public partial class MainWindow : Window
         try
         {
             // Language picker: "follow Windows" plus every lang.<code>.xml that exists.
-            var languages = new List<ComboItem>
+            var languages = new List<ComboItem<string>>
             {
                 new(LocManager.SystemLanguage, Strings.LanguageSystem)
             };
 
             foreach (var (code, name) in LocManager.Available)
             {
-                languages.Add(new ComboItem(code, name));
+                languages.Add(new ComboItem<string>(code, name));
             }
 
             LanguageCombo.ItemsSource = languages;
-            LanguageCombo.DisplayMemberPath = nameof(ComboItem.Label);
+            LanguageCombo.DisplayMemberPath = nameof(ComboItem<string>.Label);
             LanguageCombo.SelectedItem =
-                languages.FirstOrDefault(l => string.Equals(l.Value, _settings.Language, StringComparison.OrdinalIgnoreCase))
+                languages.FirstOrDefault(l => string.Equals(l.Value, _settings.Values.Language, StringComparison.OrdinalIgnoreCase))
                 ?? languages[0];
 
             var countries = ExitCountries.Build(Strings.ExitCountryAny)
-                .Select(c => new ComboItem(c.Code ?? string.Empty, c.DisplayName))
+                .Select(c => new ComboItem<string>(c.Code ?? string.Empty, c.DisplayName))
                 .ToList();
 
             ExitCountryCombo.ItemsSource = countries;
-            ExitCountryCombo.DisplayMemberPath = nameof(ComboItem.Label);
+            ExitCountryCombo.DisplayMemberPath = nameof(ComboItem<string>.Label);
             ExitCountryCombo.SelectedItem =
-                countries.FirstOrDefault(c => string.Equals(c.Value, _settings.ExitCountry ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                countries.FirstOrDefault(c => string.Equals(c.Value, _settings.Values.ExitCountry ?? string.Empty, StringComparison.OrdinalIgnoreCase))
                 ?? countries[0];
 
-            var bridgeModes = new List<ComboItem>
+            var bridgeModes = new List<ComboItem<BridgeMode>>
             {
-                new(nameof(BridgeMode.None), Strings.BridgeNone),
-                new(nameof(BridgeMode.Obfs4), Strings.BridgeObfs4),
-                new(nameof(BridgeMode.Snowflake), Strings.BridgeSnowflake),
-                new(nameof(BridgeMode.Meek), Strings.BridgeMeek),
-                new(nameof(BridgeMode.Custom), Strings.BridgeCustom)
+                new(BridgeMode.None, Strings.BridgeNone),
+                new(BridgeMode.Obfs4, Strings.BridgeObfs4),
+                new(BridgeMode.Snowflake, Strings.BridgeSnowflake),
+                new(BridgeMode.Meek, Strings.BridgeMeek),
+                new(BridgeMode.Custom, Strings.BridgeCustom)
             };
 
             BridgeCombo.ItemsSource = bridgeModes;
-            BridgeCombo.DisplayMemberPath = nameof(ComboItem.Label);
+            BridgeCombo.DisplayMemberPath = nameof(ComboItem<BridgeMode>.Label);
             BridgeCombo.SelectedItem =
-                bridgeModes.FirstOrDefault(b => b.Value == _settings.BridgeMode.ToString())
+                bridgeModes.FirstOrDefault(b => b.Value == _settings.Values.BridgeMode)
                 ?? bridgeModes[0];
 
             // The published line first, then everything at once, then the individual names. Each
             // one says what the site is, because a bare domain gives no idea what it would look
             // like to somebody reading the network logs.
-            var fronts = new List<ComboItem> { new(string.Empty, Strings.MeekFrontDefault) };
-            fronts.Add(new ComboItem(MeekFronts.Mixed, Strings.MeekFrontMixed));
-            fronts.AddRange(MeekFronts.All.Select(f => new ComboItem(f.Domain, $"{f.Domain} ({f.Description})")));
+            var fronts = new List<ComboItem<string>> { new(string.Empty, Strings.MeekFrontDefault) };
+            fronts.Add(new ComboItem<string>(MeekFronts.Mixed, Strings.MeekFrontMixed));
+            fronts.AddRange(MeekFronts.All.Select(f => new ComboItem<string>(f.Domain, $"{f.Domain} ({f.Description})")));
 
             MeekFrontCombo.ItemsSource = fronts;
-            MeekFrontCombo.DisplayMemberPath = nameof(ComboItem.Label);
+            MeekFrontCombo.DisplayMemberPath = nameof(ComboItem<string>.Label);
             MeekFrontCombo.SelectedItem =
-                fronts.FirstOrDefault(f => string.Equals(f.Value, _settings.MeekFront ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                fronts.FirstOrDefault(f => string.Equals(f.Value, _settings.Values.MeekFront ?? string.Empty, StringComparison.OrdinalIgnoreCase))
                 ?? fronts[0];
         }
         finally
@@ -233,25 +240,25 @@ public partial class MainWindow : Window
 
         try
         {
-            KillSwitchToggle.IsChecked = _settings.KillSwitch;
-            StrictRouteToggle.IsChecked = _settings.StrictRoute;
-            AllowLanToggle.IsChecked = _settings.AllowLan;
-            AutoConnectToggle.IsChecked = _settings.AutoConnect;
-            MinimizeToTrayToggle.IsChecked = _settings.MinimizeToTray;
-            StartMinimizedToggle.IsChecked = _settings.StartMinimized;
+            KillSwitchToggle.IsChecked = _settings.Values.KillSwitch;
+            StrictRouteToggle.IsChecked = _settings.Values.StrictRoute;
+            AllowLanToggle.IsChecked = _settings.Values.AllowLan;
+            AutoConnectToggle.IsChecked = _settings.Values.AutoConnect;
+            MinimizeToTrayToggle.IsChecked = _settings.Values.MinimizeToTray;
+            StartMinimizedToggle.IsChecked = _settings.Values.StartMinimized;
 
-            TunNameBox.Text = _settings.TunInterfaceName;
-            MtuBox.Text = _settings.Mtu.ToString(CultureInfo.InvariantCulture);
-            CustomBridgeBox.Text = string.Join(Environment.NewLine, _settings.CustomBridges);
+            TunNameBox.Text = _settings.Values.TunInterfaceName;
+            MtuBox.Text = _settings.Values.Mtu.ToString(CultureInfo.InvariantCulture);
+            CustomBridgeBox.Text = string.Join(Environment.NewLine, _settings.Values.CustomBridges);
 
             CustomBridgePanel.Visibility =
-                _settings.BridgeMode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
+                _settings.Values.BridgeMode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
 
             MeekFrontPanel.Visibility =
-                _settings.BridgeMode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
+                _settings.Values.BridgeMode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
 
-            InternetListsCard.Bind(_settings.InternetLists);
-            TunnelListsCard.Bind(_settings.TunnelLists);
+            InternetListsCard.Bind(_settings.Values.InternetLists);
+            TunnelListsCard.Bind(_settings.Values.TunnelLists);
         }
         finally
         {
@@ -259,31 +266,11 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>
-    /// The internet lists take effect at once, whether or not a connection is up. Applied off the UI
-    /// thread because resolving the tunnel's executables starts each of them once to ask its version.
-    /// </summary>
-    private void OnInternetListsChanged()
-    {
-        _settings.Save();
-        _ = Task.Run(_vpn.ApplyInternetLists);
-    }
-
-    /// <summary>
-    /// The routes and the kill switch are built from the tunnel lists, so a running or connecting
-    /// session starts over with the new ones straight away.
-    /// </summary>
-    private void OnTunnelListsChanged()
-    {
-        _settings.Save();
-        _vpn.RequestRestart("The tunnel lists changed.");
-    }
-
     // ---------------------------------------------------------------- rendering
 
-    private void OnStatusChanged(VpnStatus status) => Dispatcher.Invoke(() => Render(status));
+    private void OnStatusChanged(VpnStatus status) => Dispatcher.BeginInvoke(() => Render(status));
 
-    private void OnTrafficChanged(TrafficSnapshot traffic) => Dispatcher.Invoke(() => RenderTraffic(traffic));
+    private void OnTrafficChanged(TrafficSnapshot traffic) => Dispatcher.BeginInvoke(() => RenderTraffic(traffic));
 
     private void RenderTraffic(TrafficSnapshot traffic)
     {
@@ -304,7 +291,7 @@ public partial class MainWindow : Window
 
             if (stream is null)
             {
-                Log.App("The world map outlines are missing from the assembly; the map is hidden.");
+                Log("The world map outlines are missing from the assembly; the map is hidden.", isRun: IsLogEnabled);
                 return;
             }
 
@@ -318,7 +305,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Error("Could not load the world map", ex);
+            Log("Could not load the world map", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -531,7 +518,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Error("Connect threw", ex);
+            Log("Connect threw", ex, isRun: IsLogEnabled);
             MessageBox.Show(this, ex.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -550,7 +537,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Error("Retry threw", ex);
+            Log("Retry threw", ex, isRun: IsLogEnabled);
             MessageBox.Show(this, ex.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -565,7 +552,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Error("Requesting a new circuit threw", ex);
+            Log("Requesting a new circuit threw", ex, isRun: IsLogEnabled);
         }
         finally
         {
@@ -575,87 +562,56 @@ public partial class MainWindow : Window
 
     private void OnLanguageChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading || _settings.IsDefaultProfile || LanguageCombo.SelectedItem is not ComboItem item)
+        if (_loading || _settings.IsDefaultProfile || LanguageCombo.SelectedItem is not ComboItem<string> item)
         {
             return;
         }
 
-        _settings.Language = item.Value;
-        _settings.Save();
-        LocManager.Apply(item.Value);
+        _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.Language, item.Value));
     }
 
     private void OnExitCountryChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading || _settings.IsDefaultProfile || ExitCountryCombo.SelectedItem is not ComboItem item)
+        if (_loading || _settings.IsDefaultProfile || ExitCountryCombo.SelectedItem is not ComboItem<string> item)
         {
             return;
         }
 
-        _settings.ExitCountry = string.IsNullOrEmpty(item.Value) ? null : item.Value;
-        _settings.Save();
+        _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.ExitCountry, string.IsNullOrEmpty(item.Value) ? null : item.Value));
     }
 
     private void OnBridgeModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading || _settings.IsDefaultProfile || BridgeCombo.SelectedItem is not ComboItem item)
+        if (_loading || _settings.IsDefaultProfile || BridgeCombo.SelectedItem is not ComboItem<BridgeMode> item)
         {
             return;
         }
 
-        if (Enum.TryParse<BridgeMode>(item.Value, out var mode) && mode != _settings.BridgeMode)
+        var mode = item.Value;
+        if (mode != _settings.Values.BridgeMode)
         {
-            _settings.BridgeMode = mode;
-            _settings.Save();
+            _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeMode, mode));
             CustomBridgePanel.Visibility = mode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
             MeekFrontPanel.Visibility = mode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
 
-            // An empty custom list would start Tor with no bridges at all, in plain view of the
-            // network, while the user is still on the way to pasting their lines. The restart comes
-            // when the list is filled in instead.
-            if (mode != BridgeMode.Custom || _settings.CustomBridges.Count > 0)
-            {
-                ApplyBridgeChange("The bridge setting changed.");
-            }
         }
-    }
-
-    /// <summary>
-    /// Starts a running or connecting session over, so a bridge change takes effect now rather than
-    /// on the next connect. Retry, new circuit and reconnecting all build on the saved settings, so
-    /// after this every one of them continues with the new bridges.
-    /// </summary>
-    private void ApplyBridgeChange(string reason)
-    {
-        if (!_vpn.WantsConnection)
-        {
-            return;
-        }
-
-        _vpn.RequestRestart(reason);
     }
 
     private void OnMeekFrontChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_loading || _settings.IsDefaultProfile || MeekFrontCombo.SelectedItem is not ComboItem item)
+        if (_loading || _settings.IsDefaultProfile || MeekFrontCombo.SelectedItem is not ComboItem<string> item)
         {
             return;
         }
 
         var front = string.IsNullOrEmpty(item.Value) ? null : item.Value;
 
-        if (string.Equals(front, _settings.MeekFront, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(front, _settings.Values.MeekFront, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
 
-        _settings.MeekFront = front;
-        _settings.Save();
-
-        if (_settings.BridgeMode == BridgeMode.Meek)
-        {
-            ApplyBridgeChange("The meek front changed.");
-        }
+        _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.MeekFront, front));
     }
 
     private void OnCustomBridgesLostFocus(object sender, RoutedEventArgs e)
@@ -672,18 +628,12 @@ public partial class MainWindow : Window
             .ToList();
 
         // Leaving the box without editing it must not restart a working session.
-        if (lines.SequenceEqual(_settings.CustomBridges, StringComparer.Ordinal))
+        if (lines.SequenceEqual(_settings.Values.CustomBridges, StringComparer.Ordinal))
         {
             return;
         }
 
-        _settings.CustomBridges = lines;
-        _settings.Save();
-
-        if (_settings.BridgeMode == BridgeMode.Custom && lines.Count > 0)
-        {
-            ApplyBridgeChange("The custom bridge list changed.");
-        }
+        _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.CustomBridges, [.. lines]));
     }
 
     private void OnSettingToggled(object sender, RoutedEventArgs e)
@@ -693,13 +643,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        _settings.KillSwitch = KillSwitchToggle.IsChecked == true;
-        _settings.StrictRoute = StrictRouteToggle.IsChecked == true;
-        _settings.AllowLan = AllowLanToggle.IsChecked == true;
-        _settings.AutoConnect = AutoConnectToggle.IsChecked == true;
-        _settings.MinimizeToTray = MinimizeToTrayToggle.IsChecked == true;
-        _settings.StartMinimized = StartMinimizedToggle.IsChecked == true;
-        _settings.Save();
+        if (sender is CheckBox { Tag: SettingDefinition<bool> setting } control)
+            _ = RunUserActionAsync(() => _settings.Set(setting, control.IsChecked == true));
     }
 
     private void OnAdvancedLostFocus(object sender, RoutedEventArgs e)
@@ -710,17 +655,16 @@ public partial class MainWindow : Window
         }
 
         var name = TunNameBox.Text.Trim();
-        _settings.TunInterfaceName = name.Length > 0 ? name : "TorVPN";
-        TunNameBox.Text = _settings.TunInterfaceName;
+        if (ReferenceEquals(sender, TunNameBox))
+            _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunInterfaceName, name));
 
-        if (int.TryParse(MtuBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu)
-            && mtu is >= 576 and <= 9000)
+        if (int.TryParse(MtuBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu))
         {
-            _settings.Mtu = mtu;
+            if (ReferenceEquals(sender, MtuBox))
+                _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.Mtu, mtu));
         }
 
-        MtuBox.Text = _settings.Mtu.ToString(CultureInfo.InvariantCulture);
-        _settings.Save();
+        MtuBox.Text = _settings.Values.Mtu.ToString(CultureInfo.InvariantCulture);
     }
 
     private void OnLogCopyClick(object sender, RoutedEventArgs e)
@@ -731,7 +675,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Error("Copying the log failed", ex);
+            Log("Copying the log failed", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -750,7 +694,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Error("Opening the log folder failed", ex);
+            Log("Opening the log folder failed", ex, isRun: IsLogEnabled);
         }
     }
 
@@ -765,7 +709,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (!_reallyClosing && _settings.MinimizeToTray)
+        if (!_reallyClosing && _settings.Values.MinimizeToTray)
         {
             e.Cancel = true;
             Hide();
@@ -788,10 +732,11 @@ public partial class MainWindow : Window
             }
         }
 
-        Log.Entry -= OnLogEntry;
+        Logger.Entry -= OnLogEntry;
         LocManager.LanguageChanged -= ApplyStrings;
         _vpn.StatusChanged -= OnStatusChanged;
         _vpn.TrafficChanged -= OnTrafficChanged;
+        _settings.Changed -= OnSettingsChanged;
         _tray.Dispose();
 
         base.OnClosing(e);
@@ -805,8 +750,191 @@ public partial class MainWindow : Window
     /// template renders the closed state through a ContentPresenter, and without a string of its own
     /// the record printed its compiler generated form into the box.
     /// </summary>
-    private sealed record ComboItem(string Value, string Label)
+    private sealed record ComboItem<T>(T Value, string Label)
     {
         public override string ToString() => Label;
     }
+
+    /// <summary>Rebuilds the profile picker and protects every editor while Default is selected.</summary>
+    void RefreshProfileControls()
+    {
+        var wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            var profiles = _settings.Profiles.Select(profile => new ComboItem<string>(profile.Name, profile.Name)).ToList();
+            ProfileCombo.ItemsSource = profiles;
+            ProfileCombo.DisplayMemberPath = nameof(ComboItem<string>.Label);
+            ProfileCombo.SelectedItem = profiles.FirstOrDefault(profile => profile.Value == _settings.ActiveProfileName);
+            ProfileNameBox.Text = _settings.ActiveProfileName;
+            HeaderProfile.Text = string.Format(Strings.ProfileHeading, DisplayProfileName());
+            ProfileShortcutButton.Content = Strings.ProfileShortcut;
+            ProfileNameBox.IsEnabled = !_settings.IsDefaultProfile;
+            SettingsEditor.IsEnabled = !_settings.IsDefaultProfile;
+            ProfileNameBox.ToolTip = Strings.ProfileName;
+        }
+        finally
+        {
+            _loading = wasLoading;
+        }
+    }
+
+    /// <summary>Applies profile texts using the existing language change notification.</summary>
+    void ApplyProfileStrings()
+    {
+        ProfileLabel.Text = Strings.SettingProfile;
+        ProfileNameLabel.Text = Strings.ProfileName;
+        NewProfileButton.ToolTip = Strings.ProfileNew;
+        System.Windows.Automation.AutomationProperties.SetName(NewProfileButton, Strings.ProfileNew);
+        Application.Current.Resources["SettingResetText"] = Strings.SettingReset;
+        RefreshProfileControls();
+    }
+
+    /// <summary>Switches the complete profile and refreshes the running connection when needed.</summary>
+    async void OnProfileChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || ProfileCombo.SelectedItem is not ComboItem<string> item || item.Value == _settings.ActiveProfileName)
+        {
+            return;
+        }
+
+        await RunUserActionAsync(() => _settings.SelectProfile(item.Value));
+    }
+
+    /// <summary>Creates an editable copy of Default and selects its name for editing.</summary>
+    async void OnNewProfileClick(object sender, RoutedEventArgs e)
+    {
+        await RunUserActionAsync(() => _settings.CreateProfile());
+        ProfileNameBox.Focus();
+        ProfileNameBox.SelectAll();
+    }
+
+    /// <summary>Rebinds mutable lists and controls after changing or resetting profile values.</summary>
+    void ReloadProfileSettings()
+    {
+        LoadSettingsIntoControls();
+        RebuildLocalizedCombos();
+        RefreshProfileControls();
+    }
+
+    /// <summary>Saves the edited name when focus leaves the name field.</summary>
+    async void OnProfileNameLostFocus(object sender, RoutedEventArgs e) => await SaveProfileNameAsync();
+
+    /// <summary>Accepts a profile name with Enter without requiring a separate save button.</summary>
+    async void OnProfileNameKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            await SaveProfileNameAsync();
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>Persists a valid name or keeps the existing name and explains the rejected value.</summary>
+    async Task SaveProfileNameAsync()
+    {
+        if (_loading || _settings.IsDefaultProfile)
+        {
+            return;
+        }
+
+        var active = _settings.CurrentProfile;
+        if (ProfileNameBox.Text.Trim() == active.Name)
+        {
+            return;
+        }
+
+        await RunUserActionAsync(() =>
+        {
+            if (!_settings.RenameActiveProfile(ProfileNameBox.Text))
+            {
+                ProfileNameBox.ToolTip = Strings.ProfileNameInvalid;
+                ProfileNameBox.Text = active.Name;
+            }
+            RefreshProfileControls();
+        });
+    }
+
+    /// <summary>Resets the single setting identified by the clicked button, then updates its controls.</summary>
+    async void OnResetSettingClick(object sender, RoutedEventArgs e)
+    {
+        if (_loading || sender is not Button { Tag: SettingDefinition setting })
+        {
+            return;
+        }
+
+        await RunUserActionAsync(() => _settings.ResetSetting(setting));
+    }
+
+    /// <summary>Refreshes editors after the common owner commits a profile or preference.</summary>
+    /// <param name="effect">The effects declared alongside that preference.</param>
+    void OnSettingsChanged(SettingsEffect effect) => Dispatcher.BeginInvoke(() =>
+    {
+        if (effect.HasFlag(SettingsEffect.Language)) LocManager.Apply(_settings.Values.Language);
+        ReloadProfileSettings();
+    });
+
+    /// <summary>Runs an edit through the shared final boundary and restores editors after an error.</summary>
+    /// <param name="action">The requested profile or setting transaction.</param>
+    /// <param name="operationName">The requesting UI operation for diagnostics.</param>
+    /// <returns>Completion after persistence and outcome presentation.</returns>
+    async Task RunUserActionAsync(Action action, [CallerMemberName] string operationName = "")
+    {
+        var result = await RunSafelyAsync(_ => { action(); return Task.CompletedTask; }, operationName: operationName);
+        if (!result.Succeeded)
+        {
+            ReloadProfileSettings();
+            MessageBox.Show(this, Strings.ErrorActionFailed, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private DispatcherTimer? _shortcutToastTimer;
+
+    string DisplayProfileName()
+    {
+        var name = ProfileNameBox.Text;
+        return string.IsNullOrEmpty(name) ? name :
+            StringInfo.GetNextTextElement(name).ToUpper(CultureInfo.CurrentCulture) +
+            name[StringInfo.GetNextTextElement(name).Length..];
+    }
+
+    async void OnProfileShortcutClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await SaveProfileNameAsync();
+            var name = DisplayProfileName();
+            var safeName = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+            var path = Path.Combine(AppPaths.AppCache, "shortcuts", safeName + ".lnk");
+            var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Executable path unavailable.");
+            WindowChromeHelper.CreateShortcut(path, executable, "--profile " + QuoteProfileArgument(ProfileNameBox.Text));
+            Clipboard.SetFileDropList(new StringCollection { path });
+            ShortcutToastText.Text = string.Format(Strings.ProfileShortcutCopied, Path.GetFileName(path));
+            ShortcutToast.Visibility = Visibility.Visible;
+            _shortcutToastTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+            _shortcutToastTimer.Stop();
+            _shortcutToastTimer.Tick -= HideShortcutToast;
+            _shortcutToastTimer.Tick += HideShortcutToast;
+            _shortcutToastTimer.Start();
+        }
+        catch (Exception ex)
+        {
+            Log("Could not create or copy the profile shortcut", ex, isRun: IsLogEnabled);
+            MessageBox.Show(ex.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    void HideShortcutToast(object? sender, EventArgs e)
+    {
+        _shortcutToastTimer?.Stop();
+        ShortcutToast.Visibility = Visibility.Collapsed;
+    }
+
+    void OnShortcutToastClick(object sender, MouseButtonEventArgs e) => HideShortcutToast(sender, e);
+
+    /// <summary>Quotes the actual profile name using Windows command-line escaping rules.</summary>
+    static string QuoteProfileArgument(string name) => "\"" +
+        Regex.Replace(name, @"(\\*)(""|$)", match =>
+            new string('\\', match.Groups[1].Length * 2 + (match.Groups[2].Value == "\"" ? 1 : 0)) +
+            match.Groups[2].Value) + "\"";
 }

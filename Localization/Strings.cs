@@ -26,6 +26,7 @@ internal static class Strings
     // ---- window ----
     public static string AppTitle = AppConstants.DisplayName;
     public static string ErrorStartupFailed = "Uygulama başlatılamadı. Ayrıntılar log dosyasına kaydedildi.";
+    public static string ErrorActionFailed = "İşlem tamamlanamadı. Ayrıntılar günlükte; mevcut ayarlar korundu.";
     public static string AppSubtitle = "Tüm trafik Tor üzerinden";
 
     // ---- tabs ----

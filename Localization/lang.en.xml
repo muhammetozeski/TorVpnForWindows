@@ -2,6 +2,7 @@
 <strings>
   <LanguageName>English</LanguageName>
   <s name="ErrorStartupFailed">The application could not start. Details were recorded in the log file.</s>
+  <s name="ErrorActionFailed">The operation could not complete. Details are in the log; existing settings were preserved.</s>
   <s name="SettingProfile">Settings profile</s>
   <s name="ProfileHeading">{0} Profile</s>
   <s name="ProfileShortcut">Get .lnk</s>
