@@ -95,7 +95,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         var singBoxExe = binaries.SingBox.Path;
 
         var config = SingBoxConfigBuilder.Build(
-            settings, endpoints, tunnelPaths, upstreamDnsServers, binaries.ProcessNames(), forceIpv4Only);
+            settings, endpoints, new NetworkPolicy(settings, binaries), upstreamDnsServers, forceIpv4Only);
         await File.WriteAllTextAsync(AppPaths.SingBoxConfigFile, config, new UTF8Encoding(false), cancellationToken)
             .ConfigureAwait(false);
 

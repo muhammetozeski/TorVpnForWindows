@@ -67,39 +67,13 @@ public sealed class InternetFirewall : IDisposable
     /// program a moment after itself. Only a white list needs it, but the paths are remembered either
     /// way so switching to a white list later keeps Tor working.
     /// </summary>
-    public async Task PermitProcessTreeAsync(int rootProcessId, TimeSpan window, CancellationToken cancellationToken)
+    public void PermitProgram(string executablePath)
     {
-        var deadline = DateTime.UtcNow + window;
-
-        while (DateTime.UtcNow < deadline)
+        lock (_gate)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            foreach (var path in ProcessTree.GetImagePaths(rootProcessId))
-            {
-                lock (_gate)
-                {
-                    if (_disposed || !_runtimePermits.Add(path))
-                    {
-                        continue;
-                    }
-
-                    if (_session is not null && _lists?.Mode == ProgramListMode.Whitelist)
-                    {
-                        try
-                        {
-                            AddPermit(_session, path, "tunnel process");
-                            Log.App($"Internet lists: also permitting {Path.GetFileName(path)} ({path})");
-                        }
-                        catch (Exception ex)
-                        {
-                            Log.Error($"Internet lists: could not permit {path}", ex);
-                        }
-                    }
-                }
-            }
-
-            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            if (_disposed || !_runtimePermits.Add(executablePath)) return;
+            if (_session is not null && _lists?.Mode == ProgramListMode.Whitelist)
+                AddPermit(_session, executablePath, "tunnel process");
         }
     }
 
@@ -113,7 +87,7 @@ public sealed class InternetFirewall : IDisposable
             return;
         }
 
-        var entries = ProgramListRules.WithoutInfrastructure(ProgramListRules.SpellingsOf(lists.ActiveEntries), binaries);
+        var entries = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries).InternetPaths;
         var configuration = $"{lists.Mode}#" + string.Join("|", entries.Select(e => e.ToUpperInvariant()).Order(StringComparer.Ordinal));
 
         if (configuration == _appliedConfiguration)
@@ -210,9 +184,8 @@ public sealed class InternetFirewall : IDisposable
             }
         }
 
-        var always = new[] { binaries.Tor.Path, binaries.Lyrebird.Path, binaries.SingBox.Path, Environment.ProcessPath }
-            .Where(path => !string.IsNullOrEmpty(path))
-            .Select(path => path!)
+        var always = binaries.InfrastructurePaths.Concat(new[] { Environment.ProcessPath }
+            .OfType<string>())
             .Concat(_runtimePermits);
 
         foreach (var path in ProgramListRules.SpellingsOf(always))

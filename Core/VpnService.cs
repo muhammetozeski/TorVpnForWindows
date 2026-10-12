@@ -634,9 +634,7 @@ public sealed class VpnService : IAsyncDisposable
         _tor.BootstrapChanged += OnBootstrapChanged;
         _tor.Exited += OnTorExited;
         // Both need the real executables a launcher on PATH starts, not just the launcher itself.
-        _tor.ProcessStarted = pid => Task.WhenAll(
-            _killSwitch.PermitProcessTreeAsync(pid, TimeSpan.FromSeconds(6), token),
-            _firewall.PermitProcessTreeAsync(pid, TimeSpan.FromSeconds(6), token));
+        _tor.ProcessStarted = pid => DiscoverInfrastructureAsync(binaries, pid, token);
 
         SetState(VpnState.Bootstrapping, null);
         await _tor.StartAsync(Settings, binaries, token).ConfigureAwait(false);
@@ -941,15 +939,28 @@ public sealed class VpnService : IAsyncDisposable
 
     private static TunnelPaths TunnelListPaths(AppSettings settings, Binaries binaries)
     {
-        var lists = settings.TunnelLists;
-        var paths = ProgramListRules.WithoutInfrastructure(ProgramListRules.SpellingsOf(lists.ActiveEntries), binaries);
+        var policy = new NetworkPolicy(settings, binaries);
+        return new(policy.TunnelPaths, policy.DirectPaths, policy.TunnelOnlyPaths);
+    }
 
-        return lists.Mode switch
+    /// <summary>Discovers launcher children once and publishes the same exact images to every consumer.</summary>
+    /// <param name="binaries">The authority associated with this session's verified tools.</param>
+    /// <param name="rootProcessId">The process started in this session's Windows job.</param>
+    /// <param name="cancellationToken">Cancellation of this connection attempt.</param>
+    /// <returns>Completion after launcher children have had time to register.</returns>
+    async Task DiscoverInfrastructureAsync(Binaries binaries, int rootProcessId, CancellationToken cancellationToken)
+    {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        while (timer.Elapsed < TimeSpan.FromSeconds(6))
         {
-            ProgramListMode.Blacklist => new TunnelPaths(paths, paths, null),
-            ProgramListMode.Whitelist => new TunnelPaths(paths, [], paths),
-            _ => new TunnelPaths([], [], null)
-        };
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var path in binaries.DiscoverProcessImages(rootProcessId))
+            {
+                _killSwitch.PermitProgram(path);
+                _firewall.PermitProgram(path);
+            }
+            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

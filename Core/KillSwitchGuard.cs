@@ -210,47 +210,13 @@ public sealed class KillSwitchGuard : IDisposable
     /// Without this a shim on PATH is permitted while the executable it launches is not, and Tor
     /// sits at zero per cent forever with no indication why.
     /// </summary>
-    public async Task PermitProcessTreeAsync(int rootProcessId, TimeSpan window, CancellationToken cancellationToken)
+    public void PermitProgram(string executablePath)
     {
-        if (!IsArmed)
+        lock (_gate)
         {
-            return;
-        }
-
-        var permitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var deadline = DateTime.UtcNow + window;
-
-        while (DateTime.UtcNow < deadline)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            foreach (var path in ProcessTree.GetImagePaths(rootProcessId))
-            {
-                if (!permitted.Add(path))
-                {
-                    continue;
-                }
-
-                lock (_gate)
-                {
-                    if (_session is null)
-                    {
-                        return;
-                    }
-
-                    try
-                    {
-                        AddApplicationPermit(_session, path);
-                        Log.App($"Kill switch: also permitting {Path.GetFileName(path)} ({path})");
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error($"Could not permit {path}", ex);
-                    }
-                }
-            }
-
-            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            if (_session is null) return;
+            AddApplicationPermit(_session, executablePath);
+            Log.App($"Kill switch: also permitting {executablePath}");
         }
     }
 
@@ -454,7 +420,7 @@ public sealed class KillSwitchGuard : IDisposable
         // the tunnel rule covers once it is up. Leaving the permit in place would keep open a hole
         // through which the application could reach the network directly, and a hole that nothing
         // uses is a hole waiting for the next feature to walk through it.
-        var list = new List<string> { binaries.Tor.Path, binaries.Lyrebird.Path, binaries.SingBox.Path };
+        var list = new List<string>(binaries.InfrastructurePaths);
 
         // Paths, not names: the permit applies to that file and nothing else, whether or not the
         // program is running yet.

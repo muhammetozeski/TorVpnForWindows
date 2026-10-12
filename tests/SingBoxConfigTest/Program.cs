@@ -60,10 +60,11 @@ internal static class Program
         Console.WriteLine();
         Console.WriteLine($"=== {name}");
 
-        var settings = new AppSettings { TunnelLists = new ProgramLists { Mode = mode } };
+        var settings = new AppSettings { TunnelLists = new ProgramLists
+            { Mode = mode, Whitelist = paths.ToList(), Blacklist = paths.ToList() } };
         var endpoints = new SessionEndpoints(9250, 9253, 9251);
 
-        var json = SingBoxConfigBuilder.Build(settings, endpoints, paths, ["192.168.1.1"], ["tor.exe", "lyrebird.exe", "sing-box.exe"]);
+        var json = SingBoxConfigBuilder.Build(settings, endpoints, new NetworkPolicy(settings, Binaries.Resolve()), ["192.168.1.1"]);
         var file = Path.Combine(folder, $"{name.Replace(' ', '-')}.json");
         File.WriteAllText(file, json);
 
@@ -118,10 +119,23 @@ internal static class Program
 
             default:
                 Check("with the lists off everything goes through Tor", final == "tor-out", final);
-                Check("with the lists off no path rule is written",
-                    !rules.Any(r => r.Contains("process_path_regex")), string.Join(" ", rules));
+                Check("with the lists off only the exact infrastructure path rule remains",
+                    rules.Count(r => r.Contains("process_path_regex")) == 1 &&
+                    !rules.Any(r => r.Contains("process_name")), string.Join(" ", rules));
                 break;
         }
+
+        var typed = System.Text.Json.JsonSerializer.Deserialize<SingBoxConfiguration>(json, SingBoxConfigBuilder.SerializerOptions)
+            ?? throw new InvalidDataException("The configuration did not round-trip.");
+        Check("the default DNS resolver stays inside Tor", typed.Dns.Final == ResolverTag.Tor, typed.Dns.Final.ToString());
+        Check("infrastructure does not receive a plaintext DNS exception",
+            typed.Dns.Rules.All(rule => rule.ProcessPathRegex is not null &&
+                rule.ProcessPathRegex.All(pattern => !pattern.Contains("tor\\.exe", StringComparison.Ordinal))), json);
+        var infrastructureRule = typed.Route.Rules.First(rule => rule.ProcessPathRegex is not null);
+        var impostor = Path.Combine(folder, "tor.exe");
+        Check("a different executable named tor.exe cannot match the infrastructure",
+            infrastructureRule.ProcessPathRegex!.All(pattern => !System.Text.RegularExpressions.Regex.IsMatch(
+                impostor, pattern, System.Text.RegularExpressions.RegexOptions.CultureInvariant)), impostor);
     }
 
     private static void Check(string name, bool passed, string detail)

@@ -1,0 +1,198 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using TorVpnForWindows.Config;
+
+namespace TorVpnForWindows.Core;
+
+/// <summary>Routing actions with wire spellings defined only at the JSON boundary.</summary>
+public enum RouteAction
+{
+    Route, Sniff,
+    [JsonStringEnumMemberName("hijack-dns")] HijackDns,
+    Reject
+}
+
+/// <summary>Outbound identities used by every generated routing rule.</summary>
+public enum OutboundTag
+{
+    [JsonStringEnumMemberName("tor-out")] Tor,
+    [JsonStringEnumMemberName("direct-out")] Direct
+}
+
+/// <summary>Resolver identities shared by explicit rules and dialers.</summary>
+public enum ResolverTag
+{
+    [JsonStringEnumMemberName("tor-dns")] Tor,
+    [JsonStringEnumMemberName("direct-dns")] Direct
+}
+
+/// <summary>Supported inbound, outbound and transport kinds.</summary>
+public enum TransportType { Tun, Udp, Tcp, Socks, Direct, System }
+
+/// <summary>The sing-box wire document; field access is checked by the C# compiler.</summary>
+public sealed class SingBoxConfiguration
+{
+    public LogConfiguration Log { get; init; } = new();
+    public DnsConfiguration Dns { get; init; } = new();
+    public TunConfiguration[] Inbounds { get; init; } = [];
+    public OutboundConfiguration[] Outbounds { get; init; } = [];
+    public RoutingConfiguration Route { get; init; } = new();
+}
+
+/// <summary>Child-process log options.</summary>
+public sealed class LogConfiguration
+{
+    public string Level { get; init; } = "warn";
+    public bool Timestamp { get; init; }
+}
+
+/// <summary>Tor DNS and the resolver reserved for intentionally exempt programs.</summary>
+public sealed class DnsConfiguration
+{
+    public DnsServer[] Servers { get; init; } = [];
+    public DnsRule[] Rules { get; init; } = [];
+    public ResolverTag Final { get; init; } = ResolverTag.Tor;
+    public string Strategy { get; init; } = "ipv4_only";
+}
+
+/// <summary>A numerically addressed DNS endpoint requiring no bootstrap lookup.</summary>
+public sealed class DnsServer
+{
+    public TransportType Type { get; init; } = TransportType.Udp;
+    public ResolverTag Tag { get; init; }
+    public string Server { get; init; } = string.Empty;
+    public int? ServerPort { get; init; }
+}
+
+/// <summary>A resolver selection bound to exact executable locations.</summary>
+public sealed class DnsRule
+{
+    public string[]? ProcessPathRegex { get; init; }
+    public RouteAction Action { get; init; } = RouteAction.Route;
+    public ResolverTag Server { get; init; }
+}
+
+/// <summary>Operating-system tunnel addresses and local-route exclusions.</summary>
+public sealed class TunConfiguration
+{
+    public TransportType Type { get; init; } = TransportType.Tun;
+    public string Tag { get; init; } = SingBoxConfigBuilder.TunTag;
+    public string InterfaceName { get; init; } = string.Empty;
+    public string[] Address { get; init; } = [];
+    public int Mtu { get; init; }
+    public bool AutoRoute { get; init; } = true;
+    public bool StrictRoute { get; init; }
+    public TransportType Stack { get; init; } = TransportType.System;
+    public string[]? RouteExcludeAddress { get; init; }
+}
+
+/// <summary>A Tor SOCKS connection or an explicitly direct connection.</summary>
+public sealed class OutboundConfiguration
+{
+    public TransportType Type { get; init; }
+    public OutboundTag Tag { get; init; }
+    public string? Server { get; init; }
+    public int? ServerPort { get; init; }
+    public string? Version { get; init; }
+    public TransportType? Network { get; init; }
+    public ResolverTag? DomainResolver { get; init; }
+}
+
+/// <summary>Ordered predicates generated from the shared network policy.</summary>
+public sealed class RoutingConfiguration
+{
+    public RouteRule[] Rules { get; init; } = [];
+    public OutboundTag Final { get; init; }
+    public bool AutoDetectInterface { get; init; } = true;
+    public ResolverTag DefaultDomainResolver { get; init; } = ResolverTag.Tor;
+    public bool FindProcess { get; init; } = true;
+}
+
+/// <summary>One packet predicate/action, omitting unused fields from JSON.</summary>
+public sealed class RouteRule
+{
+    public RouteAction Action { get; init; }
+    public string? Protocol { get; init; }
+    public TransportType? Network { get; init; }
+    public string[]? ProcessPathRegex { get; init; }
+    public string[]? IpCidr { get; init; }
+    public bool? IpIsPrivate { get; init; }
+    public OutboundTag? Outbound { get; init; }
+    public string? Method { get; init; }
+    public bool? NoDrop { get; init; }
+}
+
+/// <summary>Converts the shared executable policy into sing-box's wire schema.</summary>
+public static class SingBoxConfigBuilder
+{
+    public const string TunTag = "tun-in";
+    public const string TunIpv4 = "172.19.0.1/30";
+    public const string TunIpv6 = "fdfe:dcba:9876::1/126";
+    static readonly string[] PrivateRanges =
+    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10"];
+    public static readonly JsonSerializerOptions SerializerOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower) }
+    };
+
+    /// <summary>Builds DNS and packet routes from the same verified executable identities.</summary>
+    /// <param name="settings">Network-interface preferences captured for this session.</param>
+    /// <param name="endpoints">The local Tor listeners.</param>
+    /// <param name="policy">Infrastructure identity and program-list precedence.</param>
+    /// <param name="upstreamDnsServers">Resolvers used only for explicitly exempt applications.</param>
+    /// <param name="forceIpv4Only">Whether the platform rejected an IPv6 tunnel address.</param>
+    /// <returns>A complete sing-box JSON document.</returns>
+    public static string Build(SettingsValues settings, SessionEndpoints endpoints, NetworkPolicy policy,
+        IReadOnlyList<string> upstreamDnsServers, bool forceIpv4Only = false)
+    {
+        string[] addresses = !forceIpv4Only && NetworkProbe.HasUsableIpv6() ? [TunIpv4, TunIpv6] : [TunIpv4];
+        string[] infrastructure = NetworkPolicy.PathPatterns(policy.InfrastructurePaths);
+        string[] direct = NetworkPolicy.PathPatterns(policy.DirectPaths);
+        string[] tunneled = NetworkPolicy.PathPatterns(policy.TunnelOnlyPaths ?? []);
+        var rules = new List<RouteRule>
+        {
+            new() { Action = RouteAction.Sniff },
+            new() { Action = RouteAction.HijackDns, Protocol = "dns" }
+        };
+        if (infrastructure.Length > 0)
+            rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = infrastructure, Outbound = OutboundTag.Direct });
+        if (direct.Length > 0)
+            rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = direct, Outbound = OutboundTag.Direct });
+        rules.Add(new() { Action = RouteAction.Route, IpCidr = [SessionEndpoints.OnionMapRange], Outbound = OutboundTag.Tor });
+        if (settings.AllowLan)
+            rules.Add(new() { Action = RouteAction.Route, IpIsPrivate = true, Outbound = OutboundTag.Direct });
+        if (policy.DefaultUsesTor || tunneled.Length > 0)
+            rules.Add(new() { Action = RouteAction.Reject, Network = TransportType.Udp,
+                ProcessPathRegex = policy.DefaultUsesTor ? null : tunneled, Method = "default", NoDrop = true });
+        if (!policy.DefaultUsesTor && tunneled.Length > 0)
+            rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = tunneled, Outbound = OutboundTag.Tor });
+
+        var document = new SingBoxConfiguration
+        {
+            Dns = new()
+            {
+                Servers =
+                [
+                    new() { Tag = ResolverTag.Tor, Server = "127.0.0.1", ServerPort = endpoints.DnsPort },
+                    new() { Tag = ResolverTag.Direct, Server = upstreamDnsServers.FirstOrDefault() ?? "1.1.1.1" }
+                ],
+                // Bootstrap names are prepared over encrypted DNS before Tor starts. Infrastructure
+                // executables do not receive a blanket permission to emit plaintext DNS queries.
+                Rules = direct.Length == 0 ? [] : [new() { ProcessPathRegex = direct, Server = ResolverTag.Direct }]
+            },
+            Inbounds = [new() { InterfaceName = settings.TunInterfaceName, Address = addresses, Mtu = settings.Mtu,
+                StrictRoute = settings.StrictRoute, RouteExcludeAddress = settings.AllowLan ? PrivateRanges : null }],
+            Outbounds =
+            [
+                new() { Type = TransportType.Socks, Tag = OutboundTag.Tor, Server = "127.0.0.1",
+                    ServerPort = endpoints.SocksPort, Version = "5", Network = TransportType.Tcp },
+                new() { Type = TransportType.Direct, Tag = OutboundTag.Direct, DomainResolver = ResolverTag.Direct }
+            ],
+            Route = new() { Rules = [.. rules], Final = policy.DefaultUsesTor ? OutboundTag.Tor : OutboundTag.Direct }
+        };
+        return JsonSerializer.Serialize(document, SerializerOptions);
+    }
+}
