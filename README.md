@@ -181,7 +181,7 @@ Start a profile with `TorVpnForWindows.exe --profile "Profile 1"`, using its act
 Names are unique without regard to letter case. Renaming to an occupied name adds an increasing
 suffix (`Work 2`, `Work 3`) until the name is free, preserving both profiles and their settings.
 The header shows the selected profile. The shortcut button next to its name creates a `.lnk`
-in `%TEMP%` and copies the file to the clipboard; its notification closes after four seconds or a click.
+in `AppCache\shortcuts` and copies the file to the clipboard; its notification closes after four seconds or a click.
 
 The profile picker is at the top of Settings. `Default` always uses the shipped defaults and cannot
 be edited or renamed. First start selects an editable `Profile 1`; upgrading an older installation
@@ -192,22 +192,24 @@ have separate reset buttons.
 
 | File | Purpose |
 |---|---|
-| `UserData\settings.json` | All profiles and the selected profile. The previous save is kept in `settings.json.previous` for recovery. |
-| `UserData\exclusions.txt` | The old list of process names. Read once and moved into the tunnel black list as the paths of the matching running programs. |
+| `UserData\settings.json` | Each named profile's preferences, stored once, and the selected profile name. |
+| `UserData\Recovery\settings.previous.json` | One replaced recovery copy, without accumulating dated backups. |
 | `UserData\lang.en.xml`, `UserData\lang.tr.xml` | Interface text. Edit to change wording, or copy to `lang.<code>.xml` to add a language. |
 | `UserData\tor-data\` | Persistent Tor state, including guard selection. |
 | `AppCache\logs\app.log` | The application's log plus everything Tor and sing-box print. Error records retain inner exceptions and stack traces. |
 | `AppCache\session\` | The generated `torrc`, `sing-box.json` and child process records. |
 | `UserCache\bridges-cache.json` | Downloaded built-in bridges, recreated when needed. |
+| `UserCache\tor\` | Tor's replaceable descriptor caches and active `.new` journals. |
+| `AppData\Tools\` | Helper binaries opened from the signed application's embedded archive. |
 
 Older data in `%LOCALAPPDATA%\TorVpnForWindows` is imported once without overwriting existing
 portable settings. The original settings file is retained as `settings.json.migrated` in that
 folder. See [portable data and recovery](docs/PortableData.md) for the storage and migration contract.
 
-The extracted helper binaries live in `%ProgramData%\TorVpnForWindows\runtime`. They are there
-rather than under the user profile because Tor's `ClientTransportPlugin` directive splits its
-argument on whitespace, so the path to the bridge transport must not contain a space, and a user
-account named "John Smith" would produce one.
+Helpers remain embedded in the single executable. They are opened only into `AppData\Tools`
+beside that executable. An absolute `PATH` directory takes precedence over the bundled copy;
+the current working directory is not searched. Exact executable locations and verified descendants
+in the application's Windows job feed one network policy.
 
 For maintenance, start with the [documentation index](docs/README.md).
 
@@ -216,11 +218,11 @@ For maintenance, start with the [documentation index](docs/README.md).
 ```powershell
 git clone https://github.com/muhammetozeski/TorVpnForWindows.git
 cd TorVpnForWindows
-pwsh tools\Fetch-Payload.ps1
+pwsh PrepareTools.ps1
 dotnet build TorVpnForWindows.csproj -c Release
 ```
 
-`Fetch-Payload.ps1` downloads Tor, sing-box and Wintun from their official distribution points and
+`PrepareTools.ps1` downloads Tor, sing-box and Wintun from their official distribution points and
 verifies each archive against a pinned SHA-256 digest before staging it. The build zips that folder
 and embeds it, which is what makes the result a single executable. The binaries are not stored in
 the repository.
@@ -228,34 +230,24 @@ the repository.
 To publish both executables:
 
 ```powershell
-dotnet publish TorVpnForWindows.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
-dotnet publish TorVpnForWindows.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish-fd
+pwsh Publish.ps1
 ```
 
 ## Tests
 
 ```powershell
-dotnet build tests\TunnelSmokeTest\TunnelSmokeTest.csproj -c Release -o build\smoketest
-# then, from an elevated prompt:
-build\smoketest\TunnelSmokeTest.exe report.txt 15
+$temporary = NewTemp TorVpnVerification
+dotnet publish Verification\Verification.csproj -o "$temporary\AppData"
+# From an elevated prompt, supply another empty fixture directory:
+dotnet "$temporary\AppData\Verification.dll" (NewTemp TorVpnFixtures)
 ```
 
-The smoke test compiles the engine straight from the application sources, brings a real session up
-against the live Tor network, and checks that a request which was never told about a proxy comes
-back reporting a Tor exit address. It then tears everything down and checks the routes, the
-adapter and ordinary connectivity are back. A watchdog forces the session down after five minutes
-no matter what, because losing the default route to a tunnel that never came up would otherwise
-leave the machine without networking.
-
-`tests\PathResolutionTest` covers the `PATH`-first binary lookup, including the case that motivated
-writing it by hand: a decoy executable in the working directory that `where.exe` returns and the
-resolver must not. It needs no privileges.
-
-`tests\KillSwitchTest` arms the filters on their own, without Tor or the tunnel, and checks that a
-permitted process still reaches the network while an unpermitted copy of itself does not, then that
-disarming leaves nothing behind. Keeping it separate from the tunnel test means a mistake in the
-filters shows up in fifteen seconds rather than after a bootstrap, and the blocking window stays
-short. It needs administrator rights.
+One verification project references the actual application instead of compiling services into
+separate copies. It covers immutable profiles, failed-save atomicity, legacy migration, protected
+defaults, typed routing/DNS rules, PATH precedence, linked executable locations, shell shortcuts
+and Tor control replies with interleaved asynchronous events. Fixtures and logs stay in the supplied
+temporary directories. Live verification additionally observes the computer's own DNS packets
+and exercises ordinary and forced-interface connections.
 
 ## What this does not do
 
@@ -279,7 +271,7 @@ per-connection record is made, and there is nowhere for one to be sent.
 ## About the map
 
 The outlines are Natural Earth's public domain 110m land layer, projected equirectangularly at
-build time by `tools\Build-WorldMap.ps1` and embedded as vector path data. The marker is placed from
+build time by `Assets\Build-WorldMap.ps1` and embedded as vector path data. The marker is placed from
 a table of country centres in `CountryLocations.cs`; the country itself comes from Tor's own GeoIP
 database, looked up locally over the control port rather than from a geolocation service.
 

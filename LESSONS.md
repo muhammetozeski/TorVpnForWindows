@@ -51,7 +51,7 @@ letters. Go's regexp, which sing-box uses, ignores culture.
 ## WFP application identifiers and 8.3 short paths
 
 A block on an executable's long path also held when the same executable was started through its
-8.3 short path (checked with tests/FirewallTest). The lists still store both spellings for sing-box,
+8.3 short path. The lists still store both spellings for sing-box,
 which matches the path string the process reports.
 
 ## Rendering WPF screens in a test tool

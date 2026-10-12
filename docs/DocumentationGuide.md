@@ -19,8 +19,8 @@ changes, update that explanation and its index entry instead of creating a confl
 When adding a subject, add a short link saying when to read it. Use English consistently with
 the source and existing project documentation; interface language strings retain their languages.
 
-Generated probes, logs, screenshots and release preparation belong under ignored `build/` or
-the established publish output. Do not commit user settings, personal bridges, signing keys or
+Generated probes, logs, screenshots and staging belong in NewTemp-created directories; only
+final distributable files belong in ignored `publish/`. Do not commit user settings, personal bridges, signing keys or
 credentials. A small illustrative artifact may be kept only when it explains a durable lesson.
 
 Before finishing a documentation edit, check that its links exist, that the claims match their

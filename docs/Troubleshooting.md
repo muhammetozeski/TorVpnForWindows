@@ -1,5 +1,21 @@
 # Troubleshooting
 
+## Tor reports DANGEROUS_SOCKS
+
+This warns that the SOCKS request carries an IP rather than a hostname. This tunnel first handles
+DNS and then forwards the resulting connection, so the warning is not itself a packet-leak report.
+`SingBoxConfiguration` defaults DNS to Tor's loopback DNS port. Only explicitly direct user-list
+traffic uses direct DNS. Infrastructure never receives a plaintext DNS exception.
+
+Older versions trusted infrastructure process names; renaming an unrelated program to `tor.exe`
+therefore bypassed DNS routing. The current configuration uses anchored exact executable paths,
+derived from `NetworkPolicy`. Discovered helpers must belong to the application-owned Windows job.
+`Verification` checks that the same name in an unrelated directory gets no infrastructure match.
+
+For a live check, correlate a newly generated domain and its reply on the tunnel with a capture
+on the computer's physical interface. Use IP-level capture of this computer's own traffic rather
+than promiscuous capture or a scan of the surrounding network.
+
 ## It says connected, but nothing loads
 
 Almost always another VPN client's kill switch. ProtonVPN, Mullvad, Windscribe and similar products
