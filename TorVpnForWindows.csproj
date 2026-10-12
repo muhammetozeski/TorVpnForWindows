@@ -55,6 +55,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="tests\**\*.cs;build\**\*.cs;publish\**\*.cs;src\**\*.cs" />
+    <Page Remove="tests\**\*.xaml;build\**\*.xaml;publish\**\*.xaml;src\**\*.xaml" />
     <None Remove="Localization\lang.en.xml" />
 
     <!--
@@ -104,6 +106,6 @@
     <Resource Include="Assets\icon.ico" />
   </ItemGroup>
 
-  <Import Project="$(MSBuildProjectDirectory)\..\..\tools\Payload.targets" />
+  <Import Project="$(MSBuildProjectDirectory)\tools\Payload.targets" />
 
 </Project>

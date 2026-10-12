@@ -25,7 +25,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Output   = Join-Path $RepoRoot 'src\TorVpnForWindows\Assets\world-map.path'
+$Output   = Join-Path $RepoRoot 'Assets\world-map.path'
 
 Write-Host "  downloading $Source" -ForegroundColor Cyan
 $json = (Invoke-WebRequest -Uri $Source -UseBasicParsing -TimeoutSec 60).Content

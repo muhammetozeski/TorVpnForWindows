@@ -14,7 +14,7 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <AppDir>$(MSBuildProjectDirectory)\..\..\src\TorVpnForWindows</AppDir>
+    <AppDir>$(MSBuildProjectDirectory)\..\..</AppDir>
   </PropertyGroup>
 
   <ItemGroup>

@@ -24,8 +24,8 @@
       class is never created: its OnStartup would run as soon as the dispatcher does. The styles come
       from App.xaml, embedded here and parsed on its own.
     -->
-    <ProjectReference Include="..\..\src\TorVpnForWindows\TorVpnForWindows.csproj" />
-    <EmbeddedResource Include="..\..\src\TorVpnForWindows\App.xaml" LogicalName="UiSnapshot.App.xaml" />
+    <ProjectReference Include="..\..\TorVpnForWindows.csproj" />
+    <EmbeddedResource Include="..\..\App.xaml" LogicalName="UiSnapshot.App.xaml" />
   </ItemGroup>
 
 </Project>

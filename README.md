@@ -217,7 +217,7 @@ For maintenance, start with the [documentation index](docs/README.md).
 git clone https://github.com/muhammetozeski/TorVpnForWindows.git
 cd TorVpnForWindows
 pwsh tools\Fetch-Payload.ps1
-dotnet build src\TorVpnForWindows\TorVpnForWindows.csproj -c Release
+dotnet build TorVpnForWindows.csproj -c Release
 ```
 
 `Fetch-Payload.ps1` downloads Tor, sing-box and Wintun from their official distribution points and
@@ -228,8 +228,8 @@ the repository.
 To publish both executables:
 
 ```powershell
-dotnet publish src\TorVpnForWindows\TorVpnForWindows.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
-dotnet publish src\TorVpnForWindows\TorVpnForWindows.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish-fd
+dotnet publish TorVpnForWindows.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
+dotnet publish TorVpnForWindows.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish-fd
 ```
 
 ## Tests

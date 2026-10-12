@@ -1,5 +1,3 @@
 <Solution>
-  <Folder Name="/src/">
-    <Project Path="src/TorVpnForWindows/TorVpnForWindows.csproj" />
-  </Folder>
+  <Project Path="TorVpnForWindows.csproj" />
 </Solution>

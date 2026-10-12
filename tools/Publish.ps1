@@ -28,7 +28,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot   = Split-Path -Parent $PSScriptRoot
-$Project    = Join-Path $RepoRoot 'src\TorVpnForWindows\TorVpnForWindows.csproj'
+$Project    = Join-Path $RepoRoot 'TorVpnForWindows.csproj'
 $PublishDir = Join-Path $RepoRoot 'publish'
 $SigningDir = 'C:\E\kp\aaBenimProgramlarim\Imza'
 

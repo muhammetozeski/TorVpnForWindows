@@ -19,7 +19,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot  = Split-Path -Parent $PSScriptRoot
-$AssetsDir = Join-Path $RepoRoot 'src\TorVpnForWindows\Assets'
+$AssetsDir = Join-Path $RepoRoot 'Assets'
 
 $magick = (Get-Command magick -ErrorAction SilentlyContinue)?.Source
 if (-not $magick) {

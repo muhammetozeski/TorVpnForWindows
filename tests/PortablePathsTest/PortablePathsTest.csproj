@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\src\TorVpnForWindows\Core\AppPaths.cs" />
-    <Compile Include="..\..\src\TorVpnForWindows\Core\AppConstants.cs" />
+    <Compile Include="..\..\Core\AppPaths.cs" />
+    <Compile Include="..\..\Core\AppConstants.cs" />
   </ItemGroup>
 </Project>

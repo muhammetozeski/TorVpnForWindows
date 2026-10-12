@@ -6,9 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\src\TorVpnForWindows\Config\AppSettings.cs" />
-    <Compile Include="..\..\src\TorVpnForWindows\Config\SettingsProfile.cs" />
-    <Compile Include="..\..\src\TorVpnForWindows\Config\MeekFronts.cs" />
-    <Compile Include="..\..\src\TorVpnForWindows\Core\PortableDataMigration.cs" />
+    <Compile Include="..\..\Config\AppSettings.cs" />
+    <Compile Include="..\..\Config\SettingsProfile.cs" />
+    <Compile Include="..\..\Config\MeekFronts.cs" />
+    <Compile Include="..\..\Core\PortableDataMigration.cs" />
   </ItemGroup>
 </Project>
