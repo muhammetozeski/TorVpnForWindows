@@ -79,6 +79,18 @@ internal static class ControlCases
 
             Check("an internal directory circuit is not taken as the entry",
                 EntryNodeChecker.FirstHopOf([$"9 BUILT ${Relay}~dir BUILD_FLAGS=ONEHOP_TUNNEL,IS_INTERNAL PURPOSE=CONFLUX_UNLINKED"]) is null);
+
+            await control.DisposeAsync();
+            var disposedCleanly = false;
+            try
+            {
+                await control.SendAsync("SIGNAL HALT");
+            }
+            catch (IOException)
+            {
+                disposedCleanly = true;
+            }
+            Check("sending after disposal throws IOException instead of ObjectDisposedException", disposedCleanly && !control.IsConnected);
         }
         catch (Exception ex)
         {
@@ -124,7 +136,7 @@ internal static class ControlCases
             var reply = command switch
             {
                 _ when command.StartsWith("AUTHENTICATE", StringComparison.Ordinal) => "250 OK",
-                _ when command.StartsWith("SETEVENTS", StringComparison.Ordinal) => "250 OK",
+                "SETEVENTS STATUS_CLIENT" => "250 OK",
 
                 "GETINFO circuit-status" =>
                     "250+circuit-status=\r\n" +

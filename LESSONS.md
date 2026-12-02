@@ -62,3 +62,52 @@ which matches the path string the process reports.
   from App.xaml instead.
 - A window at `Left = -32000` is treated as minimised and is never laid out; use another off-screen
   position.
+
+## Package-manager `.shim` launchers on `PATH` corrupt Tor startup and crash sessions
+
+**Symptom:** `tor.exe` logged `Duplicate -f options on command line`, ran an external Scoop build
+(`0.4.9.17`) via a wrapper process, and crashed repeatedly with `0xC0000005` (`-1073741819`) every
+minute whenever a dead bridge reset its pluggable-transport socket.
+
+**Fix:** `Binaries` skips `PATH` candidates accompanied by a `.shim` sidecar and records any
+`SystemPath` helper that exits abnormally so immediate retries switch to the verified bundled copy.
+
+## Mixed reachable/blocked custom bridges stall Tor when Conflux is enabled
+
+**Symptom:** with one working WebTunnel bridge and one blocked bridge, Tor continuously attempted
+`PURPOSE=CONFLUX_UNLINKED` circuits through the unreachable bridge, logging `NOT_ENOUGH_DIR_INFO`
+every few seconds and stalling client streams.
+
+**Fix:** emit `ConfluxEnabled 0` in `torrc` so Tor maintains single-leg circuits over reachable
+bridges without repeatedly stalling on unreachable Conflux legs.
+
+## Tor's UDP `DNSPort` drops modern record types and floods libevent with WinSock 10054
+
+**Symptom:** routing `hijack-dns` to Tor's UDP `DNSPort` failed `HTTPS`/SVCB queries and produced
+bursts of `libevent` error `10054` (`WSAECONNRESET`) whenever `sing-box` timed out a UDP socket,
+stalling Windows `Dnscache` (`svchost.exe`) even for tunnel-blacklisted applications. Meanwhile,
+configuring `direct-dns` as plaintext UDP 53 exposed excluded-process lookups to hotspot/corporate
+gateways.
+
+**Fix:** route general DNS (`tor-dns`) over RFC 8484 DNS-over-HTTPS (`https://1.1.1.1/dns-query`)
+detoured through `tor-out` (`SocksPort`), route `.onion` and `.exit` suffixes to `onion-dns`
+(`127.0.0.1:DNSPort`), and configure `direct-dns` as DNS-over-HTTPS as well.
+
+## IP-addressed tunnel verification redirected to a hostname
+
+**Symptom:** `ReachableWithoutProxyAsync` requested `https://1.1.1.1/` without disabling HTTP
+redirects, followed `301 Moved Permanently` to `https://one.one.one.one/`, and failed on DNS when
+the resolver was slow.
+
+**Fix:** set `AllowAutoRedirect = false` on `SocketsHttpHandler`; any HTTP status `< 500` from
+`1.1.1.1` proves end-to-end TCP and TLS reachability through the TUN route without DNS.
+
+## StreamReader disposal and control-port NOTICE subscriptions
+
+**Cause:** `StreamReader` without `leaveOpen: true` disposed the shared `NetworkStream` as soon as
+`ReadLoopAsync` ended, causing `ObjectDisposedException` on `SIGNAL HALT` and `GETINFO`. Separately,
+`SETEVENTS STATUS_CLIENT NOTICE WARN ERR` duplicated `Log notice stdout` lines and defeated
+consecutive-line repeat suppression.
+
+**Fix:** pass `leaveOpen: true` to both stream wrappers, guard `SendAsync` with closed/disposed
+state converting races to `IOException`, and subscribe only to `SETEVENTS STATUS_CLIENT`.

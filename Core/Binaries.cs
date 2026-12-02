@@ -31,7 +31,27 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     readonly Lock RuntimeGate = new();
     readonly HashSet<string> RuntimePaths = new(StringComparer.OrdinalIgnoreCase);
     static readonly Lock ExtractionGate = new();
+    static readonly Lock FaultyGate = new();
+    static readonly HashSet<string> FaultyPathBinaries = new(StringComparer.OrdinalIgnoreCase);
     static bool Extracted;
+
+    /// <summary>Excludes a PATH executable that crashed at runtime so retries fall back to the bundled binary.</summary>
+    public static void MarkFaulty(ResolvedBinary binary)
+    {
+        if (binary.Source != BinarySource.SystemPath) return;
+        lock (FaultyGate)
+        {
+            if (FaultyPathBinaries.Add(binary.Path))
+                Log($"Marked PATH binary as faulty for this process; falling back to bundled copy: {binary.Path}", isRun: IsLogEnabled);
+        }
+    }
+
+    /// <summary>Clears runtime PATH exclusions.</summary>
+    public static void ClearFaulty()
+    {
+        lock (FaultyGate) FaultyPathBinaries.Clear();
+    }
+
     public static Binaries Resolve()
     {
         EnsureExtracted();
@@ -151,6 +171,18 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 continue; // Already covered by the fallback.
             }
 
+            bool faulty;
+            lock (FaultyGate)
+            {
+                faulty = FaultyPathBinaries.Contains(candidate);
+            }
+
+            if (faulty)
+            {
+                Log($"Skipping {candidate}: it failed earlier in this process", isRun: IsLogEnabled);
+                continue;
+            }
+
             if (versionProbe is null)
             {
                 Log($"Using {fileName} from PATH: {candidate}", isRun: IsLogEnabled);
@@ -242,6 +274,22 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
 
             if (exists)
             {
+                bool isShim = false;
+                try
+                {
+                    isShim = File.Exists(Path.ChangeExtension(full, ".shim"));
+                }
+                catch
+                {
+                    // Ignore unreadable sidecar checks and inspect the candidate normally.
+                }
+
+                if (isShim)
+                {
+                    Log($"Skipping the PATH shim '{full}'; package-manager shims inject arguments and spawn wrapper processes", isRun: IsLogEnabled);
+                    continue;
+                }
+
                 yield return full;
             }
         }

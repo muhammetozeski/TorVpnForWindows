@@ -31,8 +31,9 @@ public sealed partial class TorControlClient : IAsyncDisposable
     private StreamWriter? _writer;
     private CancellationTokenSource? _readerCts;
     private Task? _readerTask;
+    private volatile bool _closed;
 
-    public bool IsConnected => _client?.Connected == true;
+    public bool IsConnected => Volatile.Read(ref _disposed) == 0 && !_closed && _client?.Connected == true;
 
     public event Action<BootstrapStatus>? BootstrapChanged;
     public event Action<string>? NoticeReceived;
@@ -42,11 +43,12 @@ public sealed partial class TorControlClient : IAsyncDisposable
     {
         var cookie = await ReadCookieAsync(cookieFilePath, cancellationToken).ConfigureAwait(false);
 
+        _closed = false;
         _client = new TcpClient();
         await _client.ConnectAsync(IPAddress.Loopback, controlPort, cancellationToken).ConfigureAwait(false);
 
         _stream = _client.GetStream();
-        _writer = new StreamWriter(_stream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" };
+        _writer = new StreamWriter(_stream, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true) { AutoFlush = true, NewLine = "\r\n" };
 
         // The reader lives as long as this client, not as long as the connect call. It used to be
         // tied to the session's token, so ending a session stopped the reader first; its StreamReader
@@ -63,7 +65,9 @@ public sealed partial class TorControlClient : IAsyncDisposable
             throw new InvalidOperationException($"Tor rejected the control cookie: {auth.Code} {auth.Text}");
         }
 
-        var events = await SendAsync("SETEVENTS STATUS_CLIENT NOTICE WARN ERR", cancellationToken).ConfigureAwait(false);
+        // Standard output already receives notice/warn/err once via torrc; subscribing only to
+        // STATUS_CLIENT here avoids interleaving duplicate log lines and breaking repeat collapsing.
+        var events = await SendAsync("SETEVENTS STATUS_CLIENT", cancellationToken).ConfigureAwait(false);
         if (!events.IsOk)
         {
             Log($"SETEVENTS was refused: {events.Code} {events.Text}", isRun: IsLogEnabled);
@@ -103,15 +107,30 @@ public sealed partial class TorControlClient : IAsyncDisposable
 
     public async Task<TorReply> SendAsync(string command, CancellationToken cancellationToken = default)
     {
-        if (_writer is null)
+        if (Volatile.Read(ref _disposed) != 0 || _closed || _writer is null)
         {
-            throw new InvalidOperationException("The control connection is not open.");
+            throw new IOException("The control connection is not open.");
         }
 
-        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var gateAcquired = false;
+        try
+        {
+            await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            gateAcquired = true;
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new IOException("The control connection is closed.");
+        }
 
         try
         {
+            var writer = _writer;
+            if (Volatile.Read(ref _disposed) != 0 || _closed || writer is null)
+            {
+                throw new IOException("The control connection is closed.");
+            }
+
             var tcs = new TaskCompletionSource<TorReply>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             lock (_pendingGate)
@@ -119,7 +138,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 _pending.Enqueue(tcs);
             }
 
-            await _writer.WriteLineAsync(command).ConfigureAwait(false);
+            await writer.WriteLineAsync(command).ConfigureAwait(false);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(20));
@@ -132,9 +151,23 @@ public sealed partial class TorControlClient : IAsyncDisposable
 
             return await tcs.Task.ConfigureAwait(false);
         }
+        catch (ObjectDisposedException)
+        {
+            throw new IOException("The control connection is closed.");
+        }
         finally
         {
-            _commandGate.Release();
+            if (gateAcquired)
+            {
+                try
+                {
+                    _commandGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Disposed during concurrent shutdown.
+                }
+            }
         }
     }
 
@@ -262,7 +295,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
             return;
         }
 
-        using var reader = new StreamReader(_stream, new UTF8Encoding(false));
+        using var reader = new StreamReader(_stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
         var responseBuffer = new List<string>();
         var eventBuffer = new List<string>();
         var buffer = responseBuffer;
@@ -347,6 +380,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         finally
         {
+            _closed = true;
             FailAllPending(new IOException("The control connection closed."));
 
             try
@@ -431,6 +465,8 @@ public sealed partial class TorControlClient : IAsyncDisposable
         {
             return;
         }
+
+        _closed = true;
 
         try
         {

@@ -23,11 +23,12 @@ public enum OutboundTag
 public enum ResolverTag
 {
     [JsonStringEnumMemberName("tor-dns")] Tor,
+    [JsonStringEnumMemberName("onion-dns")] Onion,
     [JsonStringEnumMemberName("direct-dns")] Direct
 }
 
 /// <summary>Supported inbound, outbound and transport kinds.</summary>
-public enum TransportType { Tun, Udp, Tcp, Socks, Direct, System }
+public enum TransportType { Tun, Udp, Tcp, Https, Socks, Direct, System }
 
 /// <summary>The sing-box wire document; field access is checked by the C# compiler.</summary>
 public sealed class SingBoxConfiguration
@@ -62,11 +63,14 @@ public sealed class DnsServer
     public ResolverTag Tag { get; init; }
     public string Server { get; init; } = string.Empty;
     public int? ServerPort { get; init; }
+    public string? Path { get; init; }
+    public OutboundTag? Detour { get; init; }
 }
 
-/// <summary>A resolver selection bound to exact executable locations.</summary>
+/// <summary>A resolver selection bound to special suffixes or exact executable locations.</summary>
 public sealed class DnsRule
 {
+    public string[]? DomainSuffix { get; init; }
     public string[]? ProcessPathRegex { get; init; }
     public RouteAction Action { get; init; } = RouteAction.Route;
     public ResolverTag Server { get; init; }
@@ -104,6 +108,7 @@ public sealed class RoutingConfiguration
     public RouteRule[] Rules { get; init; } = [];
     public OutboundTag Final { get; init; }
     public bool AutoDetectInterface { get; init; } = true;
+    public string? DefaultInterface { get; init; }
     public ResolverTag DefaultDomainResolver { get; init; } = ResolverTag.Tor;
     public bool FindProcess { get; init; } = true;
 }
@@ -142,11 +147,12 @@ public static class SingBoxConfigBuilder
     /// <param name="settings">Network-interface preferences captured for this session.</param>
     /// <param name="endpoints">The local Tor listeners.</param>
     /// <param name="policy">Infrastructure identity and program-list precedence.</param>
-    /// <param name="upstreamDnsServers">Resolvers used only for explicitly exempt applications.</param>
+    /// <param name="upstreamDnsServers">Resolvers inspected when selecting an encrypted direct resolver.</param>
     /// <param name="forceIpv4Only">Whether the platform rejected an IPv6 tunnel address.</param>
+    /// <param name="defaultInterface">Physical egress adapter captured before creating the tunnel.</param>
     /// <returns>A complete sing-box JSON document.</returns>
     public static string Build(SettingsValues settings, SessionEndpoints endpoints, NetworkPolicy policy,
-        IReadOnlyList<string> upstreamDnsServers, bool forceIpv4Only = false)
+        IReadOnlyList<string> upstreamDnsServers, bool forceIpv4Only = false, string? defaultInterface = null)
     {
         string[] addresses = !forceIpv4Only && NetworkProbe.HasUsableIpv6() ? [TunIpv4, TunIpv6] : [TunIpv4];
         string[] infrastructure = NetworkPolicy.PathPatterns(policy.InfrastructurePaths);
@@ -176,18 +182,51 @@ public static class SingBoxConfigBuilder
         if (!policy.DefaultUsesTor && tunneled.Length > 0)
             rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = tunneled, Outbound = OutboundTag.Tor });
 
+        var dnsRules = new List<DnsRule>
+        {
+            new() { DomainSuffix = [".onion", ".exit"], Server = ResolverTag.Onion }
+        };
+        if (direct.Length > 0)
+            dnsRules.Add(new() { ProcessPathRegex = direct, Server = ResolverTag.Direct });
+
         var document = new SingBoxConfiguration
         {
             Dns = new()
             {
                 Servers =
                 [
-                    new() { Tag = ResolverTag.Tor, Server = "127.0.0.1", ServerPort = endpoints.DnsPort },
-                    new() { Tag = ResolverTag.Direct, Server = upstreamDnsServers.FirstOrDefault() ?? "1.1.1.1" }
+                    // Standard DNS travels as RFC 8484 DNS-over-HTTPS over TCP inside Tor, avoiding
+                    // Tor's limited UDP DNSPort and preventing plaintext DNS visibility on local networks.
+                    new()
+                    {
+                        Type = TransportType.Https,
+                        Tag = ResolverTag.Tor,
+                        Server = EncryptedDns.ResolverAddresses[0],
+                        ServerPort = 443,
+                        Path = "/dns-query",
+                        Detour = OutboundTag.Tor
+                    },
+                    // Hidden-service names stay inside Tor's local mapper so 198.18.0.0/15 synthetic
+                    // addresses are handed back without leaving the machine.
+                    new()
+                    {
+                        Type = TransportType.Udp,
+                        Tag = ResolverTag.Onion,
+                        Server = "127.0.0.1",
+                        ServerPort = endpoints.DnsPort
+                    },
+                    // Explicitly excluded applications also use encrypted DNS-over-HTTPS rather than
+                    // plaintext UDP 53 to a hotspot or corporate gateway.
+                    new()
+                    {
+                        Type = TransportType.Https,
+                        Tag = ResolverTag.Direct,
+                        Server = SelectDirectResolverAddress(upstreamDnsServers),
+                        ServerPort = 443,
+                        Path = "/dns-query"
+                    }
                 ],
-                // Bootstrap names are prepared over encrypted DNS before Tor starts. Infrastructure
-                // executables do not receive a blanket permission to emit plaintext DNS queries.
-                Rules = direct.Length == 0 ? [] : [new() { ProcessPathRegex = direct, Server = ResolverTag.Direct }]
+                Rules = [.. dnsRules]
             },
             Inbounds = [new() { InterfaceName = settings.TunInterfaceName, Address = addresses, Mtu = settings.Mtu,
                 StrictRoute = settings.StrictRoute, RouteExcludeAddress = settings.AllowLan ? PrivateRanges : null }],
@@ -197,8 +236,27 @@ public static class SingBoxConfigBuilder
                     ServerPort = endpoints.SocksPort, Version = "5", Network = TransportType.Tcp },
                 new() { Type = TransportType.Direct, Tag = OutboundTag.Direct, DomainResolver = ResolverTag.Direct }
             ],
-            Route = new() { Rules = [.. rules], Final = policy.DefaultUsesTor ? OutboundTag.Tor : OutboundTag.Direct }
+            Route = new()
+            {
+                Rules = [.. rules],
+                Final = policy.DefaultUsesTor ? OutboundTag.Tor : OutboundTag.Direct,
+                DefaultInterface = string.IsNullOrWhiteSpace(defaultInterface) ? null : defaultInterface
+            }
         };
         return JsonSerializer.Serialize(document, SerializerOptions);
+    }
+
+    private static string SelectDirectResolverAddress(IReadOnlyList<string> upstreamDnsServers)
+    {
+        foreach (var candidate in upstreamDnsServers)
+        {
+            if (string.Equals(candidate, "1.1.1.1", StringComparison.Ordinal) ||
+                string.Equals(candidate, "1.0.0.1", StringComparison.Ordinal))
+            {
+                return candidate;
+            }
+        }
+
+        return EncryptedDns.ResolverAddresses[0];
     }
 }

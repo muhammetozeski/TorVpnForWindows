@@ -42,6 +42,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         SessionEndpoints endpoints,
         IReadOnlyList<string> tunnelPaths,
         IReadOnlyList<string> upstreamDnsServers,
+        string? defaultInterface,
         CancellationToken cancellationToken)
     {
         var singBoxExe = binaries.SingBox.Path;
@@ -66,7 +67,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         // IPv4-only one is used only when that specific step is what failed.
         try
         {
-            await StartOnceAsync(settings, binaries, endpoints, tunnelPaths, upstreamDnsServers,
+            await StartOnceAsync(settings, binaries, endpoints, tunnelPaths, upstreamDnsServers, defaultInterface,
                 forceIpv4Only: false, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (_ipv6ConfigurationFailed && !cancellationToken.IsCancellationRequested)
@@ -79,7 +80,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
             await NetworkProbe.WaitForAdapterGoneAsync(
                 settings.TunInterfaceName, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
 
-            await StartOnceAsync(settings, binaries, endpoints, tunnelPaths, upstreamDnsServers,
+            await StartOnceAsync(settings, binaries, endpoints, tunnelPaths, upstreamDnsServers, defaultInterface,
                 forceIpv4Only: true, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -90,13 +91,14 @@ public sealed class SingBoxRunner : IAsyncDisposable
         SessionEndpoints endpoints,
         IReadOnlyList<string> tunnelPaths,
         IReadOnlyList<string> upstreamDnsServers,
+        string? defaultInterface,
         bool forceIpv4Only,
         CancellationToken cancellationToken)
     {
         var singBoxExe = binaries.SingBox.Path;
 
         var config = SingBoxConfigBuilder.Build(
-            settings, endpoints, new NetworkPolicy(settings, binaries), upstreamDnsServers, forceIpv4Only);
+            settings, endpoints, new NetworkPolicy(settings, binaries), upstreamDnsServers, forceIpv4Only, defaultInterface);
         await File.WriteAllTextAsync(AppPaths.SingBoxConfigFile, config, new UTF8Encoding(false), cancellationToken)
             .ConfigureAwait(false);
 

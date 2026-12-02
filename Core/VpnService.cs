@@ -638,7 +638,10 @@ public sealed class VpnService : IAsyncDisposable
         // Both need the real executables a launcher on PATH starts, not just the launcher itself.
         _tor.ProcessStarted = pid =>
         {
-            InfrastructureTask = RunSafelyAsync(inner => DiscoverInfrastructureAsync(binaries, pid, inner), token);
+            InfrastructureTask = RunSafelyAsync(
+                inner => DiscoverInfrastructureAsync(binaries, pid, inner),
+                token,
+                operationName: nameof(DiscoverInfrastructureAsync));
             return Task.CompletedTask;
         };
 
@@ -653,15 +656,16 @@ public sealed class VpnService : IAsyncDisposable
 
         SetState(VpnState.EstablishingTunnel, null);
 
-        // Read the machine's resolvers before the TUN takes over, otherwise the answer is the
-        // tunnel's own address.
+        // Read the machine's resolvers and physical route before the TUN takes over, otherwise the
+        // answer is the tunnel's own address.
         var upstreamDns = NetworkProbe.GetUpstreamDnsServers();
+        var defaultInterface = NetworkProbe.GetDefaultInterfaceName();
         Log($"Upstream DNS for excluded traffic: {string.Join(", ", upstreamDns)}", isRun: IsLogEnabled);
-        Log($"Default interface before the tunnel: {NetworkProbe.GetDefaultInterfaceName() ?? "unknown"}", isRun: IsLogEnabled);
+        Log($"Default interface before the tunnel: {defaultInterface ?? "unknown"}", isRun: IsLogEnabled);
 
         _singBox = new SingBoxRunner(_job);
         _singBox.Exited += OnSingBoxExited;
-        await _singBox.StartAsync(options, binaries, endpoints, tunnel.Paths, upstreamDns, token).ConfigureAwait(false);
+        await _singBox.StartAsync(options, binaries, endpoints, tunnel.Paths, upstreamDns, defaultInterface, token).ConfigureAwait(false);
 
         // Let traffic out again, but only through the tunnel adapter.
         if (_killSwitch.IsArmed)
@@ -683,12 +687,18 @@ public sealed class VpnService : IAsyncDisposable
         SetState(VpnState.Connected, null);
 
         StartStatsLoop(token);
-        _verificationTask = RunSafelyAsync(inner => VerifyTunnelAsync(endpoints, inner), token);
+        _verificationTask = RunSafelyAsync(
+            inner => VerifyTunnelAsync(endpoints, inner),
+            token,
+            operationName: nameof(VerifyTunnelAsync));
 
         // Now that there is a connection, the bridge list can be refreshed from inside it. It
         // is never fetched before this point, because doing so would name the Tor Project on an
         // unprotected connection, which is what a bridge exists to avoid.
-        _bridgeRefreshTask = RunSafelyAsync(inner => BridgeProvider.RefreshThroughTorAsync(options, endpoints.SocksPort, inner), token);
+        _bridgeRefreshTask = RunSafelyAsync(
+            inner => BridgeProvider.RefreshThroughTorAsync(options, endpoints.SocksPort, inner),
+            token,
+            operationName: nameof(BridgeProvider.RefreshThroughTorAsync));
 
         await MonitorHealthAsync(token).ConfigureAwait(false);
     }
@@ -1119,12 +1129,17 @@ public sealed class VpnService : IAsyncDisposable
 
             try
             {
-                using var handler = new System.Net.Http.HttpClientHandler { UseProxy = false, Proxy = null };
-                using var http = new System.Net.Http.HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/1.0");
+                using var handler = new SocketsHttpHandler
+                {
+                    UseProxy = false,
+                    AllowAutoRedirect = false,
+                    ConnectTimeout = TimeSpan.FromSeconds(15)
+                };
+                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
 
                 using var response = await http.GetAsync("https://1.1.1.1/", cancellationToken).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode || (int)response.StatusCode < 500)
+                if ((int)response.StatusCode < 500)
                 {
                     return true;
                 }
@@ -1291,12 +1306,22 @@ public sealed class VpnService : IAsyncDisposable
 
     private void OnTorExited(int exitCode)
     {
+        if (exitCode != 0 && ActiveBinaries?.Tor is { Source: BinarySource.SystemPath } torBinary)
+        {
+            Binaries.MarkFaulty(torBinary);
+        }
+
         Log($"Tor stopped unexpectedly (exit code {exitCode})", isRun: IsLogEnabled);
         EndAttempt(AttemptEnd.Failure, $"Tor stopped unexpectedly (exit code {exitCode}).");
     }
 
     private void OnSingBoxExited(int exitCode)
     {
+        if (exitCode != 0 && ActiveBinaries?.SingBox is { Source: BinarySource.SystemPath } singBoxBinary)
+        {
+            Binaries.MarkFaulty(singBoxBinary);
+        }
+
         Log($"The tunnel stopped unexpectedly (exit code {exitCode})", isRun: IsLogEnabled);
         EndAttempt(AttemptEnd.Failure, $"The tunnel stopped unexpectedly (exit code {exitCode}).");
     }

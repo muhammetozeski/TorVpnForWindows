@@ -4,8 +4,10 @@
 
 This warns that the SOCKS request carries an IP rather than a hostname. This tunnel first handles
 DNS and then forwards the resulting connection, so the warning is not itself a packet-leak report.
-`SingBoxConfiguration` defaults DNS to Tor's loopback DNS port. Only explicitly direct user-list
-traffic uses direct DNS. Infrastructure never receives a plaintext DNS exception.
+`SingBoxConfiguration` sends ordinary DNS queries as RFC 8484 DNS-over-HTTPS (`https://1.1.1.1/dns-query`)
+detoured through Tor's TCP SOCKS5 port (`tor-out`), routes `.onion` and `.exit` suffixes to Tor's
+loopback `DNSPort` (`onion-dns`), and resolves direct user-list process DNS over HTTPS (`direct-dns`)
+rather than plaintext UDP 53. Infrastructure never receives a plaintext DNS exception.
 
 Older versions trusted infrastructure process names; renaming an unrelated program to `tor.exe`
 therefore bypassed DNS routing. The current configuration uses anchored exact executable paths,
@@ -44,9 +46,10 @@ If the network filters or blocks Tor, turn bridges on in the settings. obfs4 is 
 choice. The built-in lists are public, so a network that specifically blocks Tor may already block
 them; individual bridges from <https://bridges.torproject.org> can be pasted into the custom list.
 
-If a copy of `tor.exe` on `PATH` is being used, the log says which one. A broken or unrelated
-executable with that name is skipped automatically, but a genuine Tor that cannot start for its own
-reasons is not. Rename or remove it to fall back to the bundled copy.
+If a copy of `tor.exe` on `PATH` is being used, the log says which one. Package-manager `.shim`
+launchers (such as Scoop shims that inject extra `-f` arguments) are skipped automatically, and any
+`PATH` binary that crashes at runtime is excluded for the rest of the process so the next retry
+uses the bundled copy.
 
 ## The internet is off and the program is not running
 
@@ -101,7 +104,7 @@ That is a property of Tor, not of this program.
 
 ## Where the logs are
 
-`%LOCALAPPDATA%\TorVpnForWindows\logs\app.log` holds this application's own log plus everything Tor
-and sing-box print. The generated configuration for the current session is in
-`%LOCALAPPDATA%\TorVpnForWindows\session`, which is the first place to look when the tunnel behaves
-in a way the settings do not explain.
+`AppCache\logs\app.log` next to `TorVpnForWindows.exe` holds this application's own log plus
+everything Tor and sing-box print. The generated configuration for the current session is in
+`AppCache\session`, which is the first place to look when the tunnel behaves in a way the settings
+do not explain.

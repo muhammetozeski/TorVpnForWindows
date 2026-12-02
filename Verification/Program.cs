@@ -21,7 +21,7 @@ internal static class Program
                 throw new ArgumentException("The fixture directory must already exist and be empty.");
             Profiles(folder);
             if (settingsOnly) { Console.WriteLine("Settings verification passed."); return 0; }
-            Routing();
+            Routing(folder);
             Paths(folder);
             Check(ControlCases.RunAsync(Path.Combine(folder, "control")).GetAwaiter().GetResult() == 0, "Control protocol and entry-address cases");
             Console.WriteLine("All verification cases passed.");
@@ -92,9 +92,13 @@ internal static class Program
         Check(effect == SettingsEffect.Connection, "Connection effect follows the same typed definition");
     }
 
-    /// <summary>Checks exact image permissions and the DNS/routing contract for all list modes.</summary>
-    static void Routing()
+    /// <summary>Checks exact image permissions, Conflux suppression, and encrypted DNS/routing contracts for all list modes.</summary>
+    static void Routing(string folder)
     {
+        var endpoints = new SessionEndpoints(9250, 9253, 9251);
+        var torrc = TorRcBuilder.Build(new SettingsValues(), endpoints, [], "C:\\Tools\\lyrebird.exe");
+        Check(torrc.Contains("ConfluxEnabled 0", StringComparison.Ordinal), "torrc disables Conflux to prevent dead-bridge unlinked circuit loops");
+
         var binaries = new Binaries(new("C:\\Tools\\tor.exe", BinarySource.Bundled, null),
             new("C:\\Tools\\lyrebird.exe", BinarySource.Bundled, null), new("C:\\Tools\\sing-box.exe", BinarySource.Bundled, null));
         foreach (ProgramListMode mode in Enum.GetValues<ProgramListMode>())
@@ -102,12 +106,63 @@ internal static class Program
             var values = new SettingsValues { TunnelLists = new() { Mode = mode,
                 Whitelist = ["C:\\Programs\\browser.exe"], Blacklist = ["C:\\Programs\\direct.exe"] } };
             var policy = new NetworkPolicy(values, binaries);
-            string json = SingBoxConfigBuilder.Build(values, new(9250, 9253, 9251), policy, ["1.1.1.1"]);
+            string json = SingBoxConfigBuilder.Build(values, endpoints, policy, ["10.227.120.82"], defaultInterface: "Wi-Fi");
             using var document = JsonDocument.Parse(json);
             Check(!json.Contains("process_name") && json.Contains("process_path_regex"), $"{mode}: routing is based only on exact image locations");
-            Check(document.RootElement.GetProperty("dns").GetProperty("final").GetString() == "tor-dns", $"{mode}: default DNS resolver stays inside Tor");
+            var dns = document.RootElement.GetProperty("dns");
+            Check(dns.GetProperty("final").GetString() == "tor-dns", $"{mode}: default DNS resolver stays inside Tor");
+            var servers = dns.GetProperty("servers").EnumerateArray().ToArray();
+            var torDns = servers.Single(s => s.GetProperty("tag").GetString() == "tor-dns");
+            var onionDns = servers.Single(s => s.GetProperty("tag").GetString() == "onion-dns");
+            var directDns = servers.Single(s => s.GetProperty("tag").GetString() == "direct-dns");
+            Check(torDns.GetProperty("type").GetString() == "https" &&
+                  torDns.GetProperty("detour").GetString() == "tor-out" &&
+                  torDns.GetProperty("server").GetString() == "1.1.1.1",
+                $"{mode}: tor-dns uses encrypted DoH detoured through Tor SOCKS");
+            Check(onionDns.GetProperty("type").GetString() == "udp" &&
+                  onionDns.GetProperty("server").GetString() == "127.0.0.1" &&
+                  onionDns.GetProperty("server_port").GetInt32() == 9253,
+                $"{mode}: onion-dns stays on loopback Tor DNSPort");
+            Check(directDns.GetProperty("type").GetString() == "https" &&
+                  directDns.GetProperty("server").GetString() == "1.1.1.1",
+                $"{mode}: direct-dns never falls back to plaintext gateway UDP 53");
+            var firstDnsRule = dns.GetProperty("rules")[0];
+            Check(firstDnsRule.GetProperty("server").GetString() == "onion-dns" &&
+                  firstDnsRule.GetProperty("domain_suffix").EnumerateArray().Select(x => x.GetString()).SequenceEqual([".onion", ".exit"]),
+                $"{mode}: .onion and .exit names route to onion-dns");
+            Check(document.RootElement.GetProperty("route").GetProperty("default_interface").GetString() == "Wi-Fi",
+                $"{mode}: physical default interface is recorded in route configuration");
             Check(!NetworkPolicy.PathPatterns(policy.InfrastructurePaths).Any(pattern => Regex.IsMatch("C:\\Untrusted\\tor.exe", pattern)), $"{mode}: a copied tor.exe name grants no permission");
+
+            string? singBoxExe = FindRepoSingBox();
+            if (singBoxExe is not null)
+            {
+                string configPath = Path.Combine(folder, $"sing-box-{mode}.json");
+                File.WriteAllText(configPath, json);
+                using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = singBoxExe,
+                    ArgumentList = { "check", "-c", configPath },
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardError = true
+                })!;
+                string err = proc.StandardError.ReadToEnd();
+                proc.WaitForExit(10000);
+                Check(proc.ExitCode == 0, $"{mode}: sing-box check accepted generated configuration ({err.Trim()})");
+            }
         }
+    }
+
+    static string? FindRepoSingBox()
+    {
+        if (File.Exists(AppPaths.BundledSingBoxExe)) return AppPaths.BundledSingBoxExe;
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            string candidate = Path.Combine(dir.FullName, "AppData", "Tools", "sing-box", "sing-box.exe");
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
     }
 
     /// <summary>Fails on a false assertion instead of converting an exception into a passing result.</summary>
@@ -132,6 +187,13 @@ internal static class Program
             Environment.SetEnvironmentVariable("PATH", pathDirectory);
             var resolved = Binaries.Resolve("helper.exe", fallback);
             Check(resolved.Path == helper && resolved.Source == BinarySource.SystemPath, "Only actual PATH entries win over the bundled fallback");
+            Binaries.MarkFaulty(resolved);
+            Check(Binaries.Resolve("helper.exe", fallback).Path == fallback, "A faulty PATH binary automatically falls back to the bundled binary");
+            Binaries.ClearFaulty();
+            string shimFile = Path.Combine(pathDirectory, "helper.shim");
+            File.WriteAllText(shimFile, "path = C:\\scoop\\apps\\tor\\current\\tor.exe");
+            Check(Binaries.Resolve("helper.exe", fallback).Path == fallback, "Package-manager .shim wrappers on PATH are skipped in favour of the bundled binary");
+            File.Delete(shimFile);
             Environment.SetEnvironmentVariable("PATH", ".");
             Check(Binaries.Resolve("helper.exe", fallback).Path == fallback, "Relative PATH entries and current-directory decoys are ignored");
             Check(ExecutablePaths.SameFile(helper, helper.ToUpperInvariant()), "Case differences identify the same executable");

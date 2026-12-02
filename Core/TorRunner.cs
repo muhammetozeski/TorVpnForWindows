@@ -116,7 +116,16 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         _control = new TorControlClient();
         _control.BootstrapChanged += status => ReportBootstrap(status);
-        _control.NoticeReceived += line => Log(line, source: LogSource.Tor, isRun: IsLogEnabled);
+        _control.NoticeReceived += line =>
+        {
+            if (line.Contains("BOOTSTRAP", StringComparison.Ordinal) ||
+                line.Contains("DANGEROUS_SOCKS", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            Log(line, source: LogSource.Tor, isRun: IsLogEnabled);
+        };
 
         await _control.ConnectAsync(Endpoints.ControlPort, cookiePath, cancellationToken).ConfigureAwait(false);
     }
@@ -251,15 +260,18 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         if (control is not null)
         {
-            try
+            if (control.IsConnected && process is { HasExited: false })
             {
-                // A clean shutdown lets Tor flush its state; the process exits on its own.
-                var reply = await control.SendAsync("SIGNAL HALT").ConfigureAwait(false);
-                halted = reply.IsOk;
-            }
-            catch (Exception ex)
-            {
-                Log($"SIGNAL HALT did not go through ({ex.GetType().Name}), terminating instead", isRun: IsLogEnabled);
+                try
+                {
+                    // A clean shutdown lets Tor flush its state; the process exits on its own.
+                    var reply = await control.SendAsync("SIGNAL HALT").ConfigureAwait(false);
+                    halted = reply.IsOk;
+                }
+                catch (Exception ex)
+                {
+                    Log($"SIGNAL HALT did not go through ({ex.GetType().Name}), terminating instead", isRun: IsLogEnabled);
+                }
             }
 
             try

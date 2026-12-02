@@ -43,6 +43,7 @@ public static class TorRcBuilder
         sb.AppendLine("# This process is a client only; it never acts as a relay.");
         sb.AppendLine("ClientOnly 1");
         sb.AppendLine("AvoidDiskWrites 1");
+        sb.AppendLine("ConfluxEnabled 0");
         sb.AppendLine("Log notice stdout");
         sb.AppendLine();
 

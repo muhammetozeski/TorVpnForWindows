@@ -9,8 +9,10 @@ See the [configuration table](../README.md#configuration) for the paths.
 Helpers remain inside the signed host. `Binaries.EnsureExtracted` opens the archive only beneath
 `AppData/Tools`, checks each entry against that directory boundary, replaces files atomically and
 stamps the archive digest only after all required files are present. No ProgramData extraction is
-performed. Absolute PATH entries take precedence. The transport's whitespace restriction is
-handled by `TorRcBuilder` using an available short path.
+performed. Absolute `PATH` entries take precedence unless accompanied by a package-manager `.shim`
+sidecar (which injects conflicting flags and spawns wrapper processes) or marked faulty after a
+runtime crash, in which case resolution falls back to the bundled binary. The transport's whitespace
+restriction is handled by `TorRcBuilder` using an available short path.
 
 `PortableDataMigration.Run` imports the former per-user layout only when portable settings are
 absent and a legacy `settings.json` exists. It copies current languages,
