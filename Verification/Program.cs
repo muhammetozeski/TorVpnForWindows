@@ -200,6 +200,17 @@ internal static class Program
             string link = Path.Combine(folder, "junction");
             Directory.CreateSymbolicLink(link, pathDirectory);
             Check(ExecutablePaths.SameFile(helper, Path.Combine(link, "helper.exe")), "Linked directories resolve to the real executable");
+            Check(string.Equals(ExecutablePaths.NormalizeForList(Path.Combine(link, "helper.exe")), Path.Combine(link, "helper.exe"), StringComparison.OrdinalIgnoreCase),
+                "Program-list normalization preserves an explicitly chosen directory link");
+            string scoopApp = Path.Combine(folder, "scoop-app");
+            string versionDir = Path.Combine(scoopApp, "1.2.3", "bin");
+            Directory.CreateDirectory(versionDir);
+            string versionExe = Path.Combine(versionDir, "tool.exe");
+            File.WriteAllText(versionExe, "tool");
+            string currentLink = Path.Combine(scoopApp, "current");
+            Directory.CreateSymbolicLink(currentLink, Path.Combine(scoopApp, "1.2.3"));
+            Check(string.Equals(ExecutablePaths.NormalizeForList(versionExe), Path.Combine(currentLink, "bin", "tool.exe"), StringComparison.OrdinalIgnoreCase),
+                "Program-list normalization prefers a sibling current link over a versioned directory");
             string shortcut = Path.Combine(folder, "typed.lnk");
             TorVpnForWindows.Ui.WindowChromeHelper.CreateShortcut(shortcut, Environment.ProcessPath!, "--profile \"Work\"");
             Check(new FileInfo(shortcut).Length > 0, "Typed shell interface creates a real shortcut");

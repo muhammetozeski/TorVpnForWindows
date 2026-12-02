@@ -35,6 +35,6 @@ with fresh defaults. Removed leftovers are held outside the project/install tree
 
 `Verification` references the real application and checks profile isolation, protected defaults,
 bridge preservation, failed-save atomicity, legacy selection, no-copy saves and corrupt-file preservation, typed effects, PATH
-precedence, linked locations and real shell shortcuts. It also exercises the control protocol on
+precedence, linked locations (preserving directory links and `current` junctions in saved program lists while resolving their targets per session) and real shell shortcuts. It also exercises the control protocol on
 loopback, including a 650 event between 250 reply lines. Test fixtures and host logs belong in
 NewTemp output, not an extra build/test tree inside the source project.

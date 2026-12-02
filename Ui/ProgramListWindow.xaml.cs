@@ -20,6 +20,7 @@ public partial class ProgramListWindow : Window
 {
     const bool IsLogEnabled = true;
     private readonly List<string> _entries;
+    private readonly HashSet<string> _listedIdentities = new(StringComparer.OrdinalIgnoreCase);
     private readonly ObservableCollection<ProgramRow> _listed = [];
     private readonly ObservableCollection<ProgramRow> _running = [];
     private IReadOnlyList<RunningProgram> _allRunning = [];
@@ -61,9 +62,16 @@ public partial class ProgramListWindow : Window
     private void RebuildListed()
     {
         _listed.Clear();
+        _listedIdentities.Clear();
 
         foreach (var path in _entries)
         {
+            _listedIdentities.Add(path);
+            if (ExecutablePaths.Canonicalize(path) is string resolved)
+            {
+                _listedIdentities.Add(resolved);
+            }
+
             var exists = File.Exists(path);
 
             _listed.Add(new ProgramRow(
@@ -152,13 +160,15 @@ public partial class ProgramListWindow : Window
         RunningEmpty.Visibility = _running.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private bool IsListed(string path) => _entries.Contains(path, StringComparer.OrdinalIgnoreCase);
+    private bool IsListed(string path) =>
+        _listedIdentities.Contains(path) ||
+        (ExecutablePaths.Canonicalize(path) is string resolved && _listedIdentities.Contains(resolved));
 
     private void Add(string path)
     {
-        var canonical = ExecutablePaths.Canonicalize(path);
+        var normalized = ExecutablePaths.NormalizeForList(path);
 
-        if (canonical is null)
+        if (normalized is null)
         {
             MessageBox.Show(this,
                 string.Format(CultureInfo.CurrentCulture, Strings.ListWindowCannotResolve, path),
@@ -166,14 +176,14 @@ public partial class ProgramListWindow : Window
             return;
         }
 
-        if (IsListed(canonical))
+        if (IsListed(normalized))
         {
             return;
         }
 
-        _entries.Add(canonical);
+        _entries.Add(normalized);
         Changed = true;
-        Log($"{Title}: added {canonical}", isRun: IsLogEnabled);
+        Log($"{Title}: added {normalized}", isRun: IsLogEnabled);
         RebuildListed();
     }
 

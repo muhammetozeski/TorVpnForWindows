@@ -94,6 +94,77 @@ public static partial class ExecutablePaths
         string.Equals(Canonicalize(first) ?? first, Canonicalize(second) ?? second, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Normalizes a user-chosen or running-process executable path for storage in a program list:
+    /// preserves explicit directory links/junctions (instead of collapsing them to a versioned target)
+    /// and promotes versioned package folders to a sibling <c>current</c> link when both lead to the
+    /// same executable.
+    /// </summary>
+    public static string? NormalizeForList(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        string full;
+        try
+        {
+            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+
+        if (Canonicalize(full) is not string canonical)
+        {
+            return null;
+        }
+
+        var stored = LongFormOf(full) ?? full;
+        return PreferCurrentLink(stored, canonical);
+    }
+
+    private static string PreferCurrentLink(string path, string canonical)
+    {
+        for (var dir = Path.GetDirectoryName(path); !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir))
+        {
+            var parent = Path.GetDirectoryName(dir);
+            var segment = Path.GetFileName(dir);
+            if (string.IsNullOrEmpty(parent) ||
+                string.IsNullOrEmpty(segment) ||
+                segment.Equals("current", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var currentDir = Path.Combine(parent, "current");
+            try
+            {
+                if (!Directory.Exists(currentDir) ||
+                    (File.GetAttributes(currentDir) & FileAttributes.ReparsePoint) == 0)
+                {
+                    continue;
+                }
+
+                var relativeTail = Path.GetRelativePath(dir, path);
+                var candidate = Path.Combine(currentDir, relativeTail);
+                if (File.Exists(candidate) &&
+                    string.Equals(Canonicalize(candidate), canonical, StringComparison.OrdinalIgnoreCase))
+                {
+                    return LongFormOf(candidate) ?? candidate;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                // Keep inspecting outer segments or fall back to the existing path.
+            }
+        }
+
+        return path;
+    }
+
+    /// <summary>
     /// The image path of a running process, resolved like any other path, or null when the process
     /// has exited or does not let its image be read.
     ///
