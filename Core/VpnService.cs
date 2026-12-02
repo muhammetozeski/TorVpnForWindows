@@ -78,6 +78,7 @@ public sealed class VpnService : IAsyncDisposable
     const bool IsLogEnabled = true;
     private readonly JobObject _job = new();
     private readonly KillSwitchGuard _killSwitch = new();
+    private readonly WindowsConnectivityGuard _connectivityGuard = new();
     private readonly InternetFirewall _firewall = new();
     private readonly NetworkWatcher _network;
 
@@ -199,6 +200,7 @@ public sealed class VpnService : IAsyncDisposable
                 return false;
             }
 
+            SyncConnectivityGuard();
             Log("Traffic is blocked until Tor is connected", isRun: IsLogEnabled);
             RaiseStatus();
             return true;
@@ -313,6 +315,7 @@ public sealed class VpnService : IAsyncDisposable
 
             // An explicit disconnect is the one case where the block comes off.
             _killSwitch.Disarm();
+            SyncConnectivityGuard();
             SetState(VpnState.Disconnected, null);
         }
         catch (Exception ex)
@@ -369,6 +372,7 @@ public sealed class VpnService : IAsyncDisposable
     private void StartSupervisor()
     {
         _wantConnected = true;
+        SyncConnectivityGuard();
 
         if (_supervisor is { IsCompleted: false })
         {
@@ -931,6 +935,7 @@ public sealed class VpnService : IAsyncDisposable
                 throw new IOException("The requested traffic protection could not be installed.");
             }
 
+            SyncConnectivityGuard();
             return;
         }
 
@@ -938,6 +943,20 @@ public sealed class VpnService : IAsyncDisposable
         {
             Log("The kill switch setting is off; removing the block", isRun: IsLogEnabled);
             _killSwitch.Disarm();
+        }
+
+        SyncConnectivityGuard();
+    }
+
+    private void SyncConnectivityGuard()
+    {
+        if (_wantConnected || _killSwitch.IsArmed)
+        {
+            _connectivityGuard.Engage();
+        }
+        else
+        {
+            _connectivityGuard.Release();
         }
     }
 
@@ -1430,6 +1449,7 @@ public sealed class VpnService : IAsyncDisposable
         }
 
         _killSwitch.Dispose();
+        _connectivityGuard.Dispose();
         _firewall.Dispose();
         _job.Dispose();
         _commandGate.Dispose();

@@ -1,0 +1,374 @@
+using System.Globalization;
+using System.Text.Json;
+using Microsoft.Win32;
+
+namespace TorVpnForWindows.Core;
+
+/// <summary>
+/// Prevents Windows from resetting or soft-disconnecting physical Wi-Fi while the kill switch or
+/// TUN adapter is active, and restores the machine's exact prior registry state on release or after
+/// an unclean exit.
+///
+/// Two Windows mechanisms otherwise drop an auto-connected Wi-Fi network:
+/// 1. NCSI active probing (<c>svchost.exe</c> querying <c>dns.msftncsi.com</c> and
+///    <c>www.msftconnecttest.com</c>) is blocked on physical adapters by the kill switch and strict
+///    routing. After ~30 seconds of blocked active probes, WLAN AutoConfig logs Event 4003
+///    (limited connectivity recovery) and resets the Wi-Fi miniport driver. With active probing
+///    disabled, NCSI uses passive gateway ARP and packet-hop polling without sending unencrypted
+///    probes outside the tunnel.
+/// 2. Windows Connection Manager (<c>WcmSvc</c>) defaults <c>fMinimizeConnections</c> to soft-disconnecting
+///    an auto-connected Wi-Fi interface (Event 8003, <c>TemporaryDisconnect</c>) once the virtual
+///    Wintun adapter (<c>TorVPN</c>) achieves internet connectivity, treating Wintun like a wired
+///    Ethernet connection.
+/// </summary>
+public sealed class WindowsConnectivityGuard : IDisposable
+{
+    private const bool IsLogEnabled = true;
+
+    private sealed record Rule(string SubKeyPath, string ValueName, int GuardValue);
+
+    private sealed record SavedValue(
+        string SubKeyPath,
+        string ValueName,
+        bool Existed,
+        RegistryValueKind Kind,
+        string? RawData);
+
+    private sealed record GuardState(
+        List<string> CreatedKeys,
+        List<SavedValue> Values);
+
+    private static readonly Rule[] Rules =
+    [
+        // Watched live via RegNotifyChangeKeyValue by ncsi.dll and wcmsvc.dll: suppresses active
+        // HTTP/DNS probes that the kill switch blocks while preserving passive ARP/hop polling.
+        new(@"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet", "EnableActiveProbing", 0),
+        new(@"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator", "NoActiveProbe", 1),
+
+        // Watched live via RegNotifyChangeKeyValue by wcmsvc.dll: stops WcmSvc from issuing a
+        // soft TemporaryDisconnect on auto-connected Wi-Fi when the Wintun adapter comes up.
+        new(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\Local", "fMinimizeConnections", 0),
+        new(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\Local", "fSoftDisconnectConnections", 0),
+        new(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\GroupPolicy", "fMinimizeConnections", 0),
+
+        // Read by wlansvc.dll: suppresses miniport disable/enable, disconnect, and WDI roam
+        // recovery actions on limited-connectivity detection.
+        new(@"SOFTWARE\Microsoft\Wlansvc", "NoDisableEnableForLimitDetection", 1),
+        new(@"SOFTWARE\Microsoft\Wlansvc", "NoDisconnectForLimitDetection", 1),
+        new(@"SOFTWARE\Microsoft\Wlansvc", "NoWdiRoamForLimitDetection", 1),
+        new(@"SOFTWARE\Microsoft\Wlansvc", "DisableDisconnectOnCapabilityNotAchieved", 1)
+    ];
+
+    private static readonly JsonSerializerOptions SerializerOptions = new() { WriteIndented = true };
+
+    private readonly RegistryKey _rootKey;
+    private readonly bool _ownsRootKey;
+    private readonly string _stateFilePath;
+    private readonly Lock _gate = new();
+
+    private GuardState? _activeState;
+    private bool _disposed;
+
+    public WindowsConnectivityGuard()
+        : this(
+            RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64),
+            ownsRootKey: true,
+            AppPaths.ConnectivityGuardFile)
+    {
+    }
+
+    public WindowsConnectivityGuard(RegistryKey rootKey, bool ownsRootKey, string stateFilePath)
+    {
+        _rootKey = rootKey;
+        _ownsRootKey = ownsRootKey;
+        _stateFilePath = stateFilePath;
+    }
+
+    public bool IsEngaged
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _activeState is not null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Restores registry values left behind if a previous process terminated without running
+    /// <see cref="Release"/>.
+    /// </summary>
+    public static void RestoreLeftovers()
+    {
+        using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        RestoreLeftovers(root, AppPaths.ConnectivityGuardFile);
+    }
+
+    public static void RestoreLeftovers(RegistryKey rootKey, string stateFilePath)
+    {
+        if (!File.Exists(stateFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(stateFilePath);
+            var state = JsonSerializer.Deserialize<GuardState>(json, SerializerOptions);
+            if (state is not null)
+            {
+                RestoreStateCore(rootKey, state);
+            }
+
+            DeleteStateFile(stateFilePath);
+            Log("Restored Windows connectivity settings left behind by a previous run", isRun: IsLogEnabled);
+        }
+        catch (Exception ex)
+        {
+            Log("Could not restore leftover Windows connectivity settings", ex, isRun: IsLogEnabled);
+        }
+    }
+
+    /// <summary>
+    /// Snapshots the current registry values to disk first, then writes the guard values. Safe to
+    /// call repeatedly; an already engaged guard keeps its original baseline snapshot.
+    /// </summary>
+    public bool Engage()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            if (_activeState is not null)
+            {
+                return true;
+            }
+
+            try
+            {
+                // Never snapshot values left by an uncleaned crash as if they were the baseline.
+                if (File.Exists(_stateFilePath))
+                {
+                    RestoreLeftovers(_rootKey, _stateFilePath);
+                }
+
+                var state = CaptureBaseline(_rootKey);
+                PersistState(_stateFilePath, state);
+
+                try
+                {
+                    ApplyRules(_rootKey);
+                }
+                catch
+                {
+                    RestoreStateCore(_rootKey, state);
+                    DeleteStateFile(_stateFilePath);
+                    throw;
+                }
+
+                _activeState = state;
+                Log("Windows connectivity guard engaged; Wi-Fi auto-disconnect and blocked active probes suppressed", isRun: IsLogEnabled);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log("Engaging the Windows connectivity guard failed", ex, isRun: IsLogEnabled);
+                return false;
+            }
+        }
+    }
+
+    /// <summary>Restores the machine's original registry state and removes the persisted snapshot.</summary>
+    public void Release()
+    {
+        lock (_gate)
+        {
+            var state = _activeState;
+            _activeState = null;
+
+            if (state is null)
+            {
+                return;
+            }
+
+            try
+            {
+                RestoreStateCore(_rootKey, state);
+                DeleteStateFile(_stateFilePath);
+                Log("Windows connectivity guard released; normal connectivity probing restored", isRun: IsLogEnabled);
+            }
+            catch (Exception ex)
+            {
+                Log("Releasing the Windows connectivity guard failed", ex, isRun: IsLogEnabled);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        Release();
+        _disposed = true;
+
+        if (_ownsRootKey)
+        {
+            _rootKey.Dispose();
+        }
+    }
+
+    // ------------------------------------------------------------------ internals
+
+    private static GuardState CaptureBaseline(RegistryKey rootKey)
+    {
+        var createdKeys = new List<string>();
+        var createdSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var subKeyPath in Rules.Select(r => r.SubKeyPath).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            foreach (var ancestor in EnumerateKeyHierarchy(subKeyPath))
+            {
+                if (createdSet.Contains(ancestor))
+                {
+                    continue;
+                }
+
+                using var existing = rootKey.OpenSubKey(ancestor, writable: false);
+                if (existing is null)
+                {
+                    createdSet.Add(ancestor);
+                    createdKeys.Add(ancestor);
+                }
+            }
+        }
+
+        var values = new List<SavedValue>(Rules.Length);
+        foreach (var rule in Rules)
+        {
+            using var subKey = rootKey.OpenSubKey(rule.SubKeyPath, writable: false);
+            if (subKey is null)
+            {
+                values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: false, RegistryValueKind.DWord, RawData: null));
+                continue;
+            }
+
+            var raw = subKey.GetValue(rule.ValueName, defaultValue: null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            if (raw is null)
+            {
+                values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: false, RegistryValueKind.DWord, RawData: null));
+                continue;
+            }
+
+            var kind = subKey.GetValueKind(rule.ValueName);
+            values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: true, kind, SerializeRegistryValue(kind, raw)));
+        }
+
+        return new GuardState(createdKeys, values);
+    }
+
+    private static void ApplyRules(RegistryKey rootKey)
+    {
+        foreach (var group in Rules.GroupBy(r => r.SubKeyPath, StringComparer.OrdinalIgnoreCase))
+        {
+            using var subKey = rootKey.CreateSubKey(group.Key, writable: true)
+                ?? throw new IOException($"Could not open or create registry subkey '{group.Key}'.");
+
+            foreach (var rule in group)
+            {
+                subKey.SetValue(rule.ValueName, rule.GuardValue, RegistryValueKind.DWord);
+            }
+        }
+    }
+
+    private static void RestoreStateCore(RegistryKey rootKey, GuardState state)
+    {
+        foreach (var entry in state.Values)
+        {
+            using var subKey = rootKey.OpenSubKey(entry.SubKeyPath, writable: true);
+            if (subKey is null)
+            {
+                continue;
+            }
+
+            if (!entry.Existed)
+            {
+                subKey.DeleteValue(entry.ValueName, throwOnMissingValue: false);
+            }
+            else
+            {
+                subKey.SetValue(entry.ValueName, DeserializeRegistryValue(entry.Kind, entry.RawData), entry.Kind);
+            }
+        }
+
+        // Delete any subkeys created solely by this guard, deepest first, only when still empty.
+        foreach (var created in state.CreatedKeys
+                     .OrderByDescending(path => path.Count(ch => ch == '\\'))
+                     .ThenByDescending(path => path.Length))
+        {
+            using var candidate = rootKey.OpenSubKey(created, writable: false);
+            if (candidate is null || candidate.ValueCount > 0 || candidate.SubKeyCount > 0)
+            {
+                continue;
+            }
+
+            rootKey.DeleteSubKey(created, throwOnMissingSubKey: false);
+        }
+    }
+
+    private static IEnumerable<string> EnumerateKeyHierarchy(string subKeyPath)
+    {
+        var parts = subKeyPath.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        var current = string.Empty;
+        foreach (var part in parts)
+        {
+            current = current.Length == 0 ? part : $"{current}\\{part}";
+            yield return current;
+        }
+    }
+
+    private static string SerializeRegistryValue(RegistryValueKind kind, object value) => kind switch
+    {
+        RegistryValueKind.DWord => Convert.ToInt32(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+        RegistryValueKind.QWord => Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+        RegistryValueKind.Binary => Convert.ToBase64String((byte[])value),
+        RegistryValueKind.MultiString => JsonSerializer.Serialize((string[])value),
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
+    };
+
+    private static object DeserializeRegistryValue(RegistryValueKind kind, string? data) => kind switch
+    {
+        RegistryValueKind.DWord => int.Parse(data ?? "0", CultureInfo.InvariantCulture),
+        RegistryValueKind.QWord => long.Parse(data ?? "0", CultureInfo.InvariantCulture),
+        RegistryValueKind.Binary => string.IsNullOrEmpty(data) ? Array.Empty<byte>() : Convert.FromBase64String(data),
+        RegistryValueKind.MultiString => string.IsNullOrEmpty(data) ? Array.Empty<string>() : (JsonSerializer.Deserialize<string[]>(data) ?? []),
+        _ => data ?? string.Empty
+    };
+
+    private static void PersistState(string stateFilePath, GuardState state)
+    {
+        var directory = Path.GetDirectoryName(stateFilePath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var temp = stateFilePath + ".tmp";
+        File.WriteAllText(temp, JsonSerializer.Serialize(state, SerializerOptions));
+        File.Move(temp, stateFilePath, overwrite: true);
+    }
+
+    private static void DeleteStateFile(string stateFilePath)
+    {
+        if (File.Exists(stateFilePath))
+        {
+            File.Delete(stateFilePath);
+        }
+    }
+}

@@ -67,8 +67,9 @@ public partial class App : Application
         Log($"Tor VPN for Windows {AppPaths.PayloadVersion} starting, language {LocManager.Current}", isRun: IsLogEnabled);
 
         // A run that was killed rather than closed leaves its bridge names behind in the hosts
-        // file. They are stale addresses for somebody else's site, so they go before anything else.
+        // file and its connectivity overrides in the registry. Restore both before anything else.
         BridgeNameResolver.Clear();
+        WindowsConnectivityGuard.RestoreLeftovers();
 
         _vpn = new VpnService(settings);
 

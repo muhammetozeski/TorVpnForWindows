@@ -23,6 +23,7 @@ internal static class Program
             if (settingsOnly) { Console.WriteLine("Settings verification passed."); return 0; }
             Routing(folder);
             Paths(folder);
+            ConnectivityGuard(folder);
             Check(ControlCases.RunAsync(Path.Combine(folder, "control")).GetAwaiter().GetResult() == 0, "Control protocol and entry-address cases");
             Console.WriteLine("All verification cases passed.");
             return 0;
@@ -216,5 +217,70 @@ internal static class Program
             Check(new FileInfo(shortcut).Length > 0, "Typed shell interface creates a real shortcut");
         }
         finally { Environment.SetEnvironmentVariable("PATH", originalPath); Environment.CurrentDirectory = originalDirectory; }
+    }
+
+    /// <summary>Checks Windows connectivity guard registry snapshot, crash recovery and exact cleanup.</summary>
+    static void ConnectivityGuard(string folder)
+    {
+        string subKeyName = @"Software\TorVpnForWindowsVerification\" + Guid.NewGuid().ToString("N");
+        string stateFile = Path.Combine(folder, "connectivity-guard.json");
+        using var root = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(subKeyName, writable: true)!;
+        try
+        {
+            using (var nla = root.CreateSubKey(@"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet", writable: true)!)
+            {
+                nla.SetValue("EnableActiveProbing", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                nla.SetValue("WebTimeout", 35, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+
+            using (var wlan = root.CreateSubKey(@"SOFTWARE\Microsoft\Wlansvc", writable: true)!)
+            {
+                wlan.SetValue("ExistingUnrelatedSetting", 42, Microsoft.Win32.RegistryValueKind.DWord);
+            }
+
+            var crashedRun = new WindowsConnectivityGuard(root, ownsRootKey: false, stateFile);
+            Check(crashedRun.Engage() && crashedRun.Engage(), "Connectivity guard engages idempotently");
+            Check(File.Exists(stateFile), "Connectivity guard persists baseline before applying overrides");
+
+            using (var nla = root.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet")!)
+                Check((int)nla.GetValue("EnableActiveProbing")! == 0, "NCSI EnableActiveProbing is suppressed while engaged");
+            using (var ncsi = root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator")!)
+                Check((int)ncsi.GetValue("NoActiveProbe")! == 1, "NCSI NoActiveProbe policy is set while engaged");
+            using (var wcmLocal = root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\Local")!)
+                Check((int)wcmLocal.GetValue("fMinimizeConnections")! == 0 && (int)wcmLocal.GetValue("fSoftDisconnectConnections")! == 0,
+                    "WcmSvc Local soft-disconnect and connection-minimization overrides are set");
+            using (var wcmGp = root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\GroupPolicy")!)
+                Check((int)wcmGp.GetValue("fMinimizeConnections")! == 0, "WcmSvc GroupPolicy connection-minimization override is set");
+            using (var wlan = root.OpenSubKey(@"SOFTWARE\Microsoft\Wlansvc")!)
+                Check((int)wlan.GetValue("NoDisableEnableForLimitDetection")! == 1 &&
+                      (int)wlan.GetValue("NoDisconnectForLimitDetection")! == 1 &&
+                      (int)wlan.GetValue("NoWdiRoamForLimitDetection")! == 1 &&
+                      (int)wlan.GetValue("DisableDisconnectOnCapabilityNotAchieved")! == 1,
+                    "WlanSvc limit-detection overrides are set");
+
+            // Simulate an unclean exit (no Release/Dispose on crashedRun) followed by a new process
+            // engaging and then releasing: the new run must recover the original baseline (1), not 0.
+            using (var nextRun = new WindowsConnectivityGuard(root, ownsRootKey: false, stateFile))
+            {
+                Check(nextRun.Engage(), "Next run recovers leftover crash state before capturing baseline");
+                nextRun.Release();
+            }
+
+            Check(!File.Exists(stateFile), "Releasing connectivity guard removes state file");
+            using (var nla = root.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet")!)
+                Check((int)nla.GetValue("EnableActiveProbing")! == 1 && (int)nla.GetValue("WebTimeout")! == 35,
+                    "Original NCSI registry values are restored after crash recovery and release");
+            Check(root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc") is null &&
+                  root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator") is null,
+                "Empty policy subkeys created solely by the guard are removed on release");
+            using (var wlan = root.OpenSubKey(@"SOFTWARE\Microsoft\Wlansvc")!)
+                Check(wlan.GetValue("NoDisableEnableForLimitDetection") is null &&
+                      (int)wlan.GetValue("ExistingUnrelatedSetting")! == 42,
+                    "Guard values are removed while unrelated settings in shared subkeys remain intact");
+        }
+        finally
+        {
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\TorVpnForWindowsVerification", throwOnMissingSubKey: false);
+        }
     }
 }

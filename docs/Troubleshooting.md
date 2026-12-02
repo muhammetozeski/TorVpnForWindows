@@ -89,6 +89,14 @@ made no progress and read no data for 30 seconds (45 for meek, 90 for snowflake)
 shows "The network changed" and "Starting the connection over" when that happens. If it keeps
 starting over without getting further, the bridges themselves are not reachable from this network.
 
+While the kill switch or a VPN session is active, `WindowsConnectivityGuard` suppresses Windows
+NCSI active HTTP/DNS probing (`EnableActiveProbing = 0`, `NoActiveProbe = 1`) and `WcmSvc`
+simultaneous-connection minimization (`fMinimizeConnections = 0`, `fSoftDisconnectConnections = 0`)
+so Windows neither resets the Wi-Fi driver (`WLAN-AutoConfig` Event 4003) during bootstrap nor
+soft-disconnects auto-connected Wi-Fi (`WLAN-AutoConfig` Event 8003) when the Wintun adapter comes
+online. Original registry settings are snapshotted to `AppCache\session\connectivity-guard.json` and
+restored on disconnect, exit, or the next startup after an unexpected termination.
+
 ## VirtualBox, or something similar, breaks while connected
 
 Turn off "Strict routing". It blocks DNS on every adapter other than the tunnel, which is what

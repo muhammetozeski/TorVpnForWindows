@@ -16,6 +16,7 @@ public static class AppPaths
     public static string GeoIpFile => Path.Combine(Runtime, "tor", "data", "geoip");
     public static string GeoIpV6File => Path.Combine(Runtime, "tor", "data", "geoip6");
     public static string ChildProcessFile => Path.Combine(SessionDir, "children.json");
+    public static string ConnectivityGuardFile => Path.Combine(SessionDir, "connectivity-guard.json");
     public static string TorData => Path.Combine(UserData, "tor-data");
     public static string TorCache => Path.Combine(UserCache, "tor");
     public static string TorRcFile => Path.Combine(SessionDir, "torrc");

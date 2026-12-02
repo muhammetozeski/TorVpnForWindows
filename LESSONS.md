@@ -66,8 +66,8 @@ which matches the path string the process reports.
 ## Package-manager `.shim` launchers on `PATH` corrupt Tor startup and crash sessions
 
 **Symptom:** `tor.exe` logged `Duplicate -f options on command line`, ran an external Scoop build
-(`0.4.9.17`) via a wrapper process, and crashed repeatedly with `0xC0000005` (`-1073741819`) every
-minute whenever a dead bridge reset its pluggable-transport socket.
+(`0.4.9.17`) via a wrapper process, and crashed repeatedly with `0xC0000005` (`-1073741819`) roughly
+once a minute during active sessions.
 
 **Fix:** `Binaries` skips `PATH` candidates accompanied by a `.shim` sidecar and records any
 `SystemPath` helper that exits abnormally so immediate retries switch to the verified bundled copy.
@@ -111,3 +111,28 @@ consecutive-line repeat suppression.
 
 **Fix:** pass `leaveOpen: true` to both stream wrappers, guard `SendAsync` with closed/disposed
 state converting races to `IOException`, and subscribe only to `SETEVENTS STATUS_CLIENT`.
+
+## Windows resets or soft-disconnects auto-connected Wi-Fi while the kill switch or Wintun tunnel is active
+
+**Symptom:** joining an auto-connected Wi-Fi hotspot while `TorVpnForWindows` had its kill switch
+armed caused Windows to disable and re-enable the physical Wi-Fi driver ~32 seconds later
+(`WLAN-AutoConfig` Event 4003, `Netwtw10` Event 8000 `Miniport Halt flow`), and once `TorVPN`
+connected, Windows disconnected Wi-Fi ~35 seconds later with `TemporaryDisconnect` (`WLAN-AutoConfig`
+Event 8003).
+
+**Cause:** two separate Windows mechanisms interacted with WFP and Wintun:
+1. `KillSwitchGuard` and `sing-box` strict routing block `svchost.exe` active NCSI HTTP/DNS probes on
+   physical adapters (`dns.msftncsi.com` / `www.msftconnecttest.com`), causing WLAN AutoConfig
+   limited-connectivity recovery (`Event 4003`) to reset the Wi-Fi miniport after `StaleThreshold`
+   (30 s), even though NCSI passive polling (`EdilgenPaketAtlamaları`) already saw multi-hop traffic.
+2. Windows Connection Manager (`WcmSvc`) defaults `fMinimizeConnections` to `3` (soft-disconnecting
+   auto-connected Wi-Fi once an Ethernet-class interface achieves NLA internet connectivity). Because
+   Wintun presents `TorVPN` as a virtual Ethernet-like adapter, `WcmSvc` soft-disconnected the very
+   physical Wi-Fi network carrying the tunnel as soon as NLA probes completed (`WebTimeout` = 35 s).
+
+**Fix:** `WindowsConnectivityGuard` snapshots the original registry state atomically to
+`AppCache\session\connectivity-guard.json` before engaging `EnableActiveProbing = 0` /
+`NoActiveProbe = 1` (preserving passive ARP/hop polling with zero unencrypted probe traffic),
+`fMinimizeConnections = 0` / `fSoftDisconnectConnections = 0` under `WcmSvc\Local` and `GroupPolicy`
+(watched live via `RegNotifyChangeKeyValue`), and `Wlansvc` limit-detection suppression flags, then
+restores the exact prior state on disconnect/exit or on next startup after an unclean termination.
