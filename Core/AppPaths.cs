@@ -21,9 +21,7 @@ public static class AppPaths
     public static string TorRcFile => Path.Combine(SessionDir, "torrc");
     public static string SingBoxConfigFile => Path.Combine(SessionDir, "sing-box.json");
     public static string SessionDir => Path.Combine(AppCache, "session");
-    public static string RecoveryDirectory => Path.Combine(UserData, "Recovery");
     public static string SettingsFile => Path.Combine(UserData, "settings.json");
-    public static string SettingsBackupFile => Path.Combine(RecoveryDirectory, "settings.previous.json");
     public static string LogDir => Path.Combine(AppCache, "logs");
     public static string AppLogFile => Path.Combine(LogDir, "app.log");
     public static string PayloadVersion => typeof(AppPaths).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";

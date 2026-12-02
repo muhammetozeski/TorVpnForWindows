@@ -4,15 +4,9 @@ namespace TorVpnForWindows.Core;
 public static class PortableDataMigration
 {
     const bool IsLogEnabled = true;
-    /// <summary>Copies settings, languages, Tor state and caches before retiring the old settings file.</summary>
+    /// <summary>Transfers languages, Tor state and caches, then moves the legacy settings file without retaining a copy.</summary>
     public static void Run()
     {
-        string oldBackup = AppPaths.SettingsFile + ".previous";
-        if (File.Exists(oldBackup) && !File.Exists(AppPaths.SettingsBackupFile))
-        {
-            Directory.CreateDirectory(AppPaths.RecoveryDirectory);
-            File.Move(oldBackup, AppPaths.SettingsBackupFile);
-        }
         var legacySettings = Path.Combine(AppPaths.LegacyRoot, "settings.json");
         if (File.Exists(AppPaths.SettingsFile) || !File.Exists(legacySettings))
         {
@@ -25,29 +19,14 @@ public static class PortableDataMigration
         {
             CopyFile(file, Path.Combine(AppPaths.UserData, Path.GetFileName(file)));
         }
-        CopyFile(Path.Combine(AppPaths.LegacyRoot, "settings.json.previous"), AppPaths.SettingsBackupFile);
         CopyTree(Path.Combine(AppPaths.LegacyRoot, "tor-data"), AppPaths.TorData);
         CopyFile(Path.Combine(AppPaths.LegacyRoot, "bridges-cache.json"),
             Path.Combine(AppPaths.UserCache, "bridges-cache.json"));
         CopyFile(Path.Combine(AppPaths.LegacyRoot, "session", "children.json"), AppPaths.ChildProcessFile);
 
-        var retired = legacySettings + ".migrated";
-        if (File.Exists(retired))
-        {
-            retired += "." + DateTime.UtcNow.ToString("yyyyMMddHHmmssfffffff");
-        }
-        // Rename, then copy: if copying fails, restore the exact original for the next attempt.
-        File.Move(legacySettings, retired);
-        try
-        {
-            CopyFile(retired, AppPaths.SettingsFile);
-        }
-        catch
-        {
-            File.Move(retired, legacySettings);
-            throw;
-        }
-        Log($"Portable user data migration finished; original settings retained at {retired}", isRun: IsLogEnabled);
+        Directory.CreateDirectory(AppPaths.UserData);
+        File.Move(legacySettings, AppPaths.SettingsFile);
+        Log("Portable settings migration finished without retaining another settings document", isRun: IsLogEnabled);
     }
 
     /// <summary>Copies a present legacy file only when the destination does not already exist.</summary>

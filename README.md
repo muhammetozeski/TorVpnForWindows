@@ -193,7 +193,6 @@ have separate reset buttons.
 | File | Purpose |
 |---|---|
 | `UserData\settings.json` | Each named profile's preferences, stored once, and the selected profile name. |
-| `UserData\Recovery\settings.previous.json` | One replaced recovery copy, without accumulating dated backups. |
 | `UserData\lang.en.xml`, `UserData\lang.tr.xml` | Interface text. Edit to change wording, or copy to `lang.<code>.xml` to add a language. |
 | `UserData\tor-data\` | Persistent Tor state, including guard selection. |
 | `AppCache\logs\app.log` | The application's log plus everything Tor and sing-box print. Error records retain inner exceptions and stack traces. |
@@ -203,8 +202,8 @@ have separate reset buttons.
 | `AppData\Tools\` | Helper binaries opened from the signed application's embedded archive. |
 
 Older data in `%LOCALAPPDATA%\TorVpnForWindows` is imported once without overwriting existing
-portable settings. The original settings file is retained as `settings.json.migrated` in that
-folder. See [portable data and recovery](docs/PortableData.md) for the storage and migration contract.
+portable settings. The legacy settings file is moved into the portable location without retaining
+another copy. See [portable data and settings](docs/PortableData.md) for the storage contract.
 
 Helpers remain embedded in the single executable. They are opened only into `AppData\Tools`
 beside that executable. An absolute `PATH` directory takes precedence over the bundled copy;

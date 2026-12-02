@@ -211,7 +211,7 @@ public sealed class AppSettings
     AppSettings(SettingsDocument document, string filePath, bool isFirstRun = false)
     { Document = document; FilePath = filePath; IsFirstRun = isFirstRun; }
 
-    /// <summary>Loads profiles, migrating legacy IDs by their existing names and recovering a previous file.</summary>
+    /// <summary>Loads the only settings document, preserving an unreadable original instead of creating recovery copies.</summary>
     /// <param name="filePath">Optional isolated storage; normally the portable settings file.</param>
     /// <returns>The single profile owner.</returns>
     public static AppSettings Load(string? filePath = null)
@@ -220,21 +220,12 @@ public sealed class AppSettings
         if (!File.Exists(filePath))
             return new(new([new("Profile 1", SettingDefinitions.Defaults)], "Profile 1"), filePath, true);
         SettingsDocument document;
-        bool needsMigration;
-        try { document = Read(filePath, out needsMigration); }
-        catch (Exception primaryError)
+        bool needsMigration = false;
+        try { document = ExecuteResiliently(() => Read(filePath, out needsMigration), IsSharingViolation); }
+        catch (Exception error)
         {
-            Log("Settings primary file failed; checking the recovery copy", primaryError, isRun: IsLogEnabled);
-            string backup = filePath == AppPaths.SettingsFile ? AppPaths.SettingsBackupFile : filePath + ".previous";
-            try
-            {
-                document = Read(backup, out needsMigration);
-                string broken = filePath == AppPaths.SettingsFile ? Path.Combine(AppPaths.RecoveryDirectory, "settings.broken.json") : filePath + ".broken";
-                Directory.CreateDirectory(Path.GetDirectoryName(broken)!);
-                File.Copy(filePath, broken, true);
-                File.Copy(backup, filePath, true);
-            }
-            catch (Exception recoveryError) { throw new AggregateException("Saved profiles could not be recovered.", primaryError, recoveryError); }
+            Log("Settings could not be loaded; the original file remains unchanged", error, isRun: IsLogEnabled);
+            throw;
         }
         var loaded = new AppSettings(document, filePath);
         if (needsMigration) loaded.Save();
@@ -353,22 +344,36 @@ public sealed class AppSettings
             RunSafely(() => handler(effect), operationName: "Settings committed notification");
     }
 
-    /// <summary>Atomically writes all profiles and retains the previous readable document.</summary>
+    /// <summary>Atomically replaces the only settings document and removes the temporary file without retaining a backup.</summary>
     /// <param name="document">The transaction's complete staged state.</param>
     void Write(SettingsDocument document)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
         string temporary = FilePath + ".tmp";
-        string backup = FilePath == AppPaths.SettingsFile ? AppPaths.SettingsBackupFile : FilePath + ".previous";
-        Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
-        ExecuteResiliently(() =>
+        try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(document, SerializerOptions));
-            if (File.Exists(FilePath)) File.Replace(temporary, FilePath, backup); else File.Move(temporary, FilePath);
-            return true;
-        }, exception => exception is IOException && (exception.HResult & 0xffff) is 32 or 33);
+            ExecuteResiliently(() =>
+            {
+                File.WriteAllText(temporary, JsonSerializer.Serialize(document, SerializerOptions));
+                if (File.Exists(FilePath)) File.Replace(temporary, FilePath, null); else File.Move(temporary, FilePath);
+                return true;
+            }, IsSharingViolation);
+        }
+        finally
+        {
+            try
+            {
+                ExecuteResiliently(() => { if (File.Exists(temporary)) File.Delete(temporary); return true; }, IsSharingViolation);
+            }
+            catch (Exception cleanupError) { Log("Removing the settings temporary file failed", cleanupError, isRun: IsLogEnabled); }
+        }
         Log($"Saved profile '{document.SelectedProfileName}' to {FilePath}", isRun: IsLogEnabled);
     }
+
+    /// <summary>Retries only a temporarily locked settings file, not invalid data or missing permissions.</summary>
+    /// <param name="error">The failed file operation.</param>
+    /// <returns>Whether another bounded attempt can overcome a sharing/lock violation.</returns>
+    static bool IsSharingViolation(Exception error) => error is IOException && (error.HResult & 0xffff) is 32 or 33;
 
     /// <summary>Chooses an unused name without changing existing profiles.</summary>
     /// <param name="name">The requested name.</param>

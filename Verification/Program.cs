@@ -14,11 +14,13 @@ internal static class Program
     {
         try
         {
-            if (arguments.Length != 1) throw new ArgumentException("Supply an empty, disposable fixture directory.");
+            bool settingsOnly = arguments.Length == 2 && arguments[1] == "--settings-only";
+            if (arguments.Length != 1 && !settingsOnly) throw new ArgumentException("Supply an empty, disposable fixture directory; optionally --settings-only.");
             string folder = Path.GetFullPath(arguments[0]);
             if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any())
                 throw new ArgumentException("The fixture directory must already exist and be empty.");
             Profiles(folder);
+            if (settingsOnly) { Console.WriteLine("Settings verification passed."); return 0; }
             Routing();
             Paths(folder);
             Check(ControlCases.RunAsync(Path.Combine(folder, "control")).GetAwaiter().GetResult() == 0, "Control protocol and entry-address cases");
@@ -76,8 +78,12 @@ internal static class Program
         Check(migrated.ActiveProfileName == "work 3" && migrated.Values.Mtu == 1310, "Legacy selection migrates by name without stealing another existing name");
         Check(migrated.Profiles.Select(profile => profile.Name).SequenceEqual(new[] { "Default", "Work", "work 3", "Work 2" }), "Migration retains every named profile and discards only the obsolete default copy");
         migrated.Save();
+        Check(Directory.GetFiles(folder, "settings.json*").SequenceEqual([file]), "Repeated saves retain only the settings document");
         File.WriteAllText(file, "invalid");
-        Check(AppSettings.Load(file).Values.Mtu == 1310, "Unreadable primary recovers the complete previous document");
+        rejected = false;
+        try { AppSettings.Load(file); } catch (JsonException) { rejected = true; }
+        Check(rejected && File.ReadAllText(file) == "invalid" && Directory.GetFiles(folder, "settings.json*").SequenceEqual([file]),
+            "Invalid settings are reported without creating copies or changing the original");
         SettingsEffect effect = SettingsEffect.None;
         migrated.Changed += value => effect = value;
         migrated.Set(SettingDefinitions.Language, "en");
