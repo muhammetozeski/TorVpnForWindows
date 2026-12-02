@@ -91,6 +91,9 @@ internal static class ControlCases
                 disposedCleanly = true;
             }
             Check("sending after disposal throws IOException instead of ObjectDisposedException", disposedCleanly && !control.IsConnected);
+
+            Check("SOCKS5 client connects with remote domain resolution (ATYP 0x03)",
+                await VerifySocks5DomainHandshakeAsync());
         }
         catch (Exception ex)
         {
@@ -165,6 +168,50 @@ internal static class ControlCases
 
             await writer.WriteLineAsync(reply);
         }
+    }
+
+    private static async Task<bool> VerifySocks5DomainHandshakeAsync()
+    {
+        using var socksListener = new TcpListener(IPAddress.Loopback, 0);
+        socksListener.Start();
+        var socksPort = ((IPEndPoint)socksListener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await socksListener.AcceptTcpClientAsync();
+                using var stream = client.GetStream();
+                var greeting = new byte[16];
+                var read = await stream.ReadAsync(greeting.AsMemory(0, 3));
+                if (read < 3 || greeting[0] != 0x05)
+                {
+                    return (Atyp: (byte)0, Host: string.Empty);
+                }
+
+                await stream.WriteAsync(new byte[] { 0x05, 0x00 });
+                var header = new byte[5];
+                await stream.ReadExactlyAsync(header);
+                var atyp = header[3];
+                if (atyp != 0x03)
+                {
+                    return (Atyp: atyp, Host: string.Empty);
+                }
+
+                var hostBytes = new byte[header[4]];
+                await stream.ReadExactlyAsync(hostBytes);
+                return (Atyp: atyp, Host: Encoding.ASCII.GetString(hostBytes));
+            }
+            finally
+            {
+                socksListener.Stop();
+            }
+        });
+
+        _ = await ExitIpChecker.QueryAsync(socksPort, control: null, CancellationToken.None);
+        var observed = await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+        return observed.Atyp == 0x03 &&
+               string.Equals(observed.Host, "check.torproject.org", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void Check(string name, bool passed)

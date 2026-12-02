@@ -88,15 +88,16 @@ public static class ExitIpChecker
         int socksPort,
         CancellationToken cancellationToken)
     {
-        using var handler = new HttpClientHandler
+        using var handler = new SocketsHttpHandler
         {
             Proxy = new WebProxy($"socks5://127.0.0.1:{socksPort}"),
             UseProxy = true,
-            UseCookies = false
+            UseCookies = false,
+            ConnectTimeout = TimeSpan.FromSeconds(15)
         };
 
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(45) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/1.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
 
         var body = (await http.GetStringAsync(url, cancellationToken).ConfigureAwait(false)).Trim();
 

@@ -23,15 +23,12 @@ public static class ProgramListRules
         {
             Add(spellings, entry);
 
-            var canonical = ExecutablePaths.Canonicalize(entry);
-            if (canonical is null)
+            foreach (var canonical in ExecutablePaths.ResolveInstalledTargets(entry))
             {
-                continue;
-            }
-
-            foreach (var spelling in ExecutablePaths.SpellingsOf(canonical))
-            {
-                Add(spellings, spelling);
+                foreach (var spelling in ExecutablePaths.SpellingsOf(canonical))
+                {
+                    Add(spellings, spelling);
+                }
             }
         }
 

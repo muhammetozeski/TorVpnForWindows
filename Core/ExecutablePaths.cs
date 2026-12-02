@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace TorVpnForWindows.Core;
@@ -92,6 +93,122 @@ public static partial class ExecutablePaths
     /// <summary>Whether two paths lead to the same file.</summary>
     public static bool SameFile(string first, string second) =>
         string.Equals(Canonicalize(first) ?? first, Canonicalize(second) ?? second, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Resolves the currently installed canonical target(s) of a stored program-list entry.
+    ///
+    /// Handles direct paths, links, deleted versioned folders that have a sibling <c>current</c>
+    /// link, and updated Microsoft Store <c>WindowsApps</c> MSIX package directories sharing the
+    /// exact package name, architecture, resource identifier and publisher hash.
+    /// </summary>
+    public static IReadOnlyList<string> ResolveInstalledTargets(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return [];
+        }
+
+        if (Canonicalize(path) is string direct)
+        {
+            return [direct];
+        }
+
+        string full;
+        try
+        {
+            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return [];
+        }
+
+        var targets = new List<string>();
+
+        for (var dir = Path.GetDirectoryName(full); !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir))
+        {
+            var parent = Path.GetDirectoryName(dir);
+            var segment = Path.GetFileName(dir);
+            if (string.IsNullOrEmpty(parent) || string.IsNullOrEmpty(segment))
+            {
+                continue;
+            }
+
+            var relativeTail = Path.GetRelativePath(dir, full);
+
+            // 1. Deleted versioned package directory whose sibling 'current' link points to the new version.
+            if (!segment.Equals("current", StringComparison.OrdinalIgnoreCase))
+            {
+                var currentDir = Path.Combine(parent, "current");
+                try
+                {
+                    if (Directory.Exists(currentDir) &&
+                        (File.GetAttributes(currentDir) & FileAttributes.ReparsePoint) != 0 &&
+                        Canonicalize(Path.Combine(currentDir, relativeTail)) is string viaCurrent)
+                    {
+                        AddUnique(targets, viaCurrent);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            // 2. Updated MSIX package under WindowsApps (<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>).
+            if (Path.GetFileName(parent).Equals("WindowsApps", StringComparison.OrdinalIgnoreCase))
+            {
+                var match = MsixPackageDirPattern().Match(segment);
+                if (match.Success)
+                {
+                    var name = match.Groups["name"].Value;
+                    var rest = match.Groups["rest"].Value;
+                    try
+                    {
+                        if (Directory.Exists(parent))
+                        {
+                            foreach (var sibling in Directory.EnumerateDirectories(parent, $"{name}_*_{rest}"))
+                            {
+                                var siblingName = Path.GetFileName(sibling);
+                                var siblingMatch = MsixPackageDirPattern().Match(siblingName);
+                                if (!siblingMatch.Success ||
+                                    !siblingMatch.Groups["name"].Value.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                                    !siblingMatch.Groups["rest"].Value.Equals(rest, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    continue;
+                                }
+
+                                if (Canonicalize(Path.Combine(sibling, relativeTail)) is string viaMsix)
+                                {
+                                    AddUnique(targets, viaMsix);
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+
+            if (targets.Count > 0)
+            {
+                break;
+            }
+        }
+
+        return targets;
+    }
+
+    private static void AddUnique(List<string> list, string item)
+    {
+        if (!list.Contains(item, StringComparer.OrdinalIgnoreCase))
+        {
+            list.Add(item);
+        }
+    }
+
+    [GeneratedRegex(@"^(?<name>[^_]+)_(?<ver>\d+(?:\.\d+){1,3})_(?<rest>[^_]+_[^_]*_[A-Za-z0-9]+)$", RegexOptions.CultureInvariant)]
+    private static partial Regex MsixPackageDirPattern();
 
     /// <summary>
     /// Normalizes a user-chosen or running-process executable path for storage in a program list:

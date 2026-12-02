@@ -111,7 +111,7 @@ public static class BridgeProvider
         int socksPort,
         CancellationToken cancellationToken)
     {
-        if (settings.BridgeMode is BridgeMode.None or BridgeMode.Custom)
+        if (settings.BridgeMode == BridgeMode.None)
         {
             return;
         }
@@ -138,15 +138,16 @@ public static class BridgeProvider
     {
         try
         {
-            using var handler = new HttpClientHandler
+            using var handler = new SocketsHttpHandler
             {
                 Proxy = new System.Net.WebProxy($"socks5://127.0.0.1:{socksPort}"),
                 UseProxy = true,
-                UseCookies = false
+                UseCookies = false,
+                ConnectTimeout = TimeSpan.FromSeconds(15)
             };
 
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/1.0");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
 
             var json = await http.GetStringAsync(BuiltinUrl, cancellationToken).ConfigureAwait(false);
 

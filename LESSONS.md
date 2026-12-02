@@ -112,6 +112,19 @@ consecutive-line repeat suppression.
 **Fix:** pass `leaveOpen: true` to both stream wrappers, guard `SendAsync` with closed/disposed
 state converting races to `IOException`, and subscribe only to `SETEVENTS STATUS_CLIENT`.
 
+## Upgraded `WindowsApps` MSIX and Scoop package paths in program lists
+
+**Cause:** Microsoft Store auto-updates replace versioned
+`WindowsApps\<Name>_<Version>_<Arch>__<PublisherId>` directories, and Scoop upgrades can remove old
+versioned directories behind `current`, silently invalidating stored exact paths. Separately,
+`BridgeProvider.RefreshThroughTorAsync` skipped refreshing `bridges-cache.json` while connected in
+`Custom` bridge mode, leaving no fresh fallback cache on disk if a custom bridge later went offline.
+
+**Fix:** resolve upgraded sibling `current` links and same-publisher `WindowsApps` MSIX folders in
+`ExecutablePaths.ResolveInstalledTargets`, and refresh `bridges-cache.json` through Tor (`socks5://`
+on `SocketsHttpHandler`, which sends SOCKS5 domain names directly; `.NET 10` rejects `socks5h://`
+with `NotSupportedException`) whenever bridges are enabled.
+
 ## Windows resets or soft-disconnects auto-connected Wi-Fi while the kill switch or Wintun tunnel is active
 
 **Symptom:** joining an auto-connected Wi-Fi hotspot while `TorVpnForWindows` had its kill switch

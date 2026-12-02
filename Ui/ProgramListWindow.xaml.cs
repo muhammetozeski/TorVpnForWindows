@@ -67,17 +67,19 @@ public partial class ProgramListWindow : Window
         foreach (var path in _entries)
         {
             _listedIdentities.Add(path);
-            if (ExecutablePaths.Canonicalize(path) is string resolved)
+            var resolvedTargets = ExecutablePaths.ResolveInstalledTargets(path);
+            foreach (var resolved in resolvedTargets)
             {
                 _listedIdentities.Add(resolved);
             }
 
-            var exists = File.Exists(path);
+            var displayTarget = resolvedTargets.Count > 0 ? resolvedTargets[0] : path;
+            var exists = resolvedTargets.Count > 0 || File.Exists(path);
 
             _listed.Add(new ProgramRow(
                 path,
-                RunningPrograms.DisplayNameOf(path),
-                ProgramIcons.For(path),
+                RunningPrograms.DisplayNameOf(displayTarget),
+                ProgramIcons.For(displayTarget),
                 exists ? null : Strings.ListWindowFileMissing,
                 Strings.ListWindowRemove,
                 actionEnabled: true,

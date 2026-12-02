@@ -212,6 +212,24 @@ internal static class Program
             Directory.CreateSymbolicLink(currentLink, Path.Combine(scoopApp, "1.2.3"));
             Check(string.Equals(ExecutablePaths.NormalizeForList(versionExe), Path.Combine(currentLink, "bin", "tool.exe"), StringComparison.OrdinalIgnoreCase),
                 "Program-list normalization prefers a sibling current link over a versioned directory");
+            string staleVersionExe = Path.Combine(scoopApp, "1.0.0", "bin", "tool.exe");
+            Check(ProgramListRules.SpellingsOf([staleVersionExe]).Contains(ExecutablePaths.Canonicalize(versionExe)!, StringComparer.OrdinalIgnoreCase),
+                "Stale versioned package entry resolves through sibling current link after upgrade");
+
+            string windowsApps = Path.Combine(folder, "WindowsApps");
+            string msixNewDir = Path.Combine(windowsApps, "Vendor.App_4.0.2.65535_x64__2vrhnee42bhxm", "app");
+            string msixDecoyDir = Path.Combine(windowsApps, "Vendor.App_4.0.2.65535_x64__0000000000000", "app");
+            Directory.CreateDirectory(msixNewDir);
+            Directory.CreateDirectory(msixDecoyDir);
+            string msixNewExe = Path.Combine(msixNewDir, "App.exe");
+            string msixDecoyExe = Path.Combine(msixDecoyDir, "App.exe");
+            File.WriteAllText(msixNewExe, "new-msix");
+            File.WriteAllText(msixDecoyExe, "decoy-msix");
+            string msixOldEntry = Path.Combine(windowsApps, "Vendor.App_4.0.1.65535_x64__2vrhnee42bhxm", "app", "App.exe");
+            var msixResolved = ProgramListRules.SpellingsOf([msixOldEntry]);
+            Check(msixResolved.Contains(ExecutablePaths.Canonicalize(msixNewExe)!, StringComparer.OrdinalIgnoreCase) &&
+                  !msixResolved.Contains(ExecutablePaths.Canonicalize(msixDecoyExe)!, StringComparer.OrdinalIgnoreCase),
+                "Upgraded WindowsApps MSIX package resolves only within the exact publisher identity");
             string shortcut = Path.Combine(folder, "typed.lnk");
             TorVpnForWindows.Ui.WindowChromeHelper.CreateShortcut(shortcut, Environment.ProcessPath!, "--profile \"Work\"");
             Check(new FileInfo(shortcut).Length > 0, "Typed shell interface creates a real shortcut");
