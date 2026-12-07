@@ -82,9 +82,25 @@
   <s name="MeekFrontHint">meek opens the connection under this site's name. Anyone watching the network sees that name and nothing about Tor. Mixed shuffles the order on every attempt.</s>
   <s name="MeekFrontDefault">As published by the Tor Project</s>
   <s name="MeekFrontMixed">Mixed</s>
-  <s name="BridgeFallbackTitle">Fallback bridge order</s>
-  <s name="BridgeFallbackHint">If the selected bridge cannot connect, enabled fallbacks are tried from top to bottom. Drag to reorder.</s>
+  <s name="BridgeFallbackTitleFormat">Conditional fallback rules ({0})</s>
+  <s name="BridgeFallbackHint">If the selected bridge does not connect in time, enabled steps run from top to bottom. Drag rows to reorder.</s>
   <s name="BridgeFallbackCustomEmpty">(list empty)</s>
+  <s name="BridgeFallbackAddStep">+ Step</s>
+  <s name="BridgeFallbackStartLabel">Start</s>
+  <s name="BridgeFallbackIfFailsSuffix">s without connecting ↓</s>
+  <s name="BridgeFallbackSecondsUnit">s</s>
+  <s name="BridgeFallbackEndLabel">Finally</s>
+  <s name="BridgeFallbackEndRestart">Restart VPN connection cycle</s>
+  <s name="BridgeFallbackEndStayFormat">Stay on {0} (keep retrying)</s>
+  <s name="BridgeDirectLabel">Direct Tor</s>
+  <s name="PillPrimaryStepFormat">{0}/{1} · {2}</s>
+  <s name="PillFallbackStepFormat">Fallback {0}/{1} · {2}</s>
+  <s name="PillTerminalStayFormat">Pinned · {0}</s>
+  <s name="PillNextStepFormat">Next: {0}</s>
+  <s name="PillSecondsLeftFormat">{0} s</s>
+  <s name="PillConnectedPrimaryFormat">Bridge: {0}</s>
+  <s name="PillConnectedFallbackFormat">Fallback bridge: {0}</s>
+  <s name="PillConnectedStayFormat">Pinned fallback: {0}</s>
 
   <s name="SettingKillSwitch">Block the internet when the connection drops</s>
   <s name="SettingKillSwitchHint">While there is no Tor connection the whole internet stays blocked, and it stays blocked when the network comes back until Tor is connected again.</s>

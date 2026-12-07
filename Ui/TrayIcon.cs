@@ -26,16 +26,16 @@ public sealed class TrayIcon : IDisposable
     public TrayIcon()
     {
         _showItem = new ToolStripMenuItem(Strings.TrayShow);
-        _showItem.Click += (_, _) => ShowRequested?.Invoke();
+        _showItem.Click += (_, _) => { Log("Tray action: Show clicked", isRun: IsLogEnabled); ShowRequested?.Invoke(); };
 
         _connectItem = new ToolStripMenuItem(Strings.TrayConnect);
-        _connectItem.Click += (_, _) => ConnectRequested?.Invoke();
+        _connectItem.Click += (_, _) => { Log("Tray action: Connect clicked", isRun: IsLogEnabled); ConnectRequested?.Invoke(); };
 
         _disconnectItem = new ToolStripMenuItem(Strings.TrayDisconnect);
-        _disconnectItem.Click += (_, _) => DisconnectRequested?.Invoke();
+        _disconnectItem.Click += (_, _) => { Log("Tray action: Disconnect clicked", isRun: IsLogEnabled); DisconnectRequested?.Invoke(); };
 
         _exitItem = new ToolStripMenuItem(Strings.TrayExit);
-        _exitItem.Click += (_, _) => ExitRequested?.Invoke();
+        _exitItem.Click += (_, _) => { Log("Tray action: Exit clicked", isRun: IsLogEnabled); ExitRequested?.Invoke(); };
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(_showItem);

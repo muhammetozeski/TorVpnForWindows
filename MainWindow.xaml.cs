@@ -27,6 +27,8 @@ public partial class MainWindow : Window
     private bool _loading;
 
     private bool _reallyClosing;
+    private readonly DispatcherTimer _stageClockTimer;
+    private string? _lastLoggedUiState;
 
     public MainWindow(AppSettings settings, VpnService vpn)
     {
@@ -41,7 +43,6 @@ public partial class MainWindow : Window
         InternetListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.InternetLists, lists));
         TunnelListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunnelLists, lists));
         BridgeFallbacksCardControl.FallbacksChanged += fallbacks => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeFallbacks, fallbacks));
-        BridgeFallbacksCardControl.ResetRequested += () => _ = RunUserActionAsync(() => _settings.ResetSetting(SettingDefinitions.BridgeFallbacks));
 
         foreach (var entry in Logger.Snapshot())
         {
@@ -59,6 +60,10 @@ public partial class MainWindow : Window
         _tray.DisconnectRequested += () => _ = _vpn.DisconnectAsync();
         _tray.ExitRequested += () => { _reallyClosing = true; Close(); };
 
+        _stageClockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _stageClockTimer.Tick += (_, _) => UpdateStagePill(_vpn.CurrentStatus);
+
+        FitToWorkAreaHeight();
         LoadWorldMap();
         LoadSettingsIntoControls();
         ApplyStrings();
@@ -67,6 +72,19 @@ public partial class MainWindow : Window
 
         SourceInitialized += (_, _) => WindowChromeHelper.UseDarkTitleBar(this);
         Loaded += OnLoaded;
+    }
+
+    /// <summary>
+    /// Opens the window spanning the full usable vertical work-area height without locking resize,
+    /// so the user sees the status cards or settings without scrolling while remaining free to resize.
+    /// </summary>
+    private void FitToWorkAreaHeight()
+    {
+        var workArea = SystemParameters.WorkArea;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Height = workArea.Height;
+        Top = workArea.Top;
+        Left = Math.Max(workArea.Left, workArea.Left + ((workArea.Width - Width) / 2));
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -319,9 +337,11 @@ public partial class MainWindow : Window
 
     private void RenderMap(ExitInfo? exit, bool visible)
     {
-        MapCard.Visibility = visible && _mapReady ? Visibility.Visible : Visibility.Collapsed;
+        // Never open an empty world map before an exit result actually exists.
+        var showMap = visible && exit is not null && _mapReady;
+        MapCard.Visibility = showMap ? Visibility.Visible : Visibility.Collapsed;
 
-        if (!visible || !_mapReady)
+        if (!showMap)
         {
             return;
         }
@@ -410,7 +430,8 @@ public partial class MainWindow : Window
             _ => (System.Windows.Media.Brush)FindResource("TextBrush")
         };
 
-        var showProgress = status.State is VpnState.Bootstrapping or VpnState.EstablishingTunnel;
+        var showProgress = status.State is VpnState.Preparing or VpnState.Bootstrapping
+            or VpnState.EstablishingTunnel or VpnState.Interrupted;
         ProgressPanel.Visibility = showProgress ? Visibility.Visible : Visibility.Collapsed;
         BootstrapBar.Value = status.BootstrapProgress;
         BootstrapText.Text = showProgress
@@ -422,6 +443,7 @@ public partial class MainWindow : Window
         TrafficPanel.Visibility = showSession ? Visibility.Visible : Visibility.Collapsed;
         UdpNotice.Visibility = showSession ? Visibility.Visible : Visibility.Collapsed;
         RenderMap(status.Exit, showSession);
+        UpdateStagePill(status);
 
         // The address the local network sees the connection going to: the bridge from the settings,
         // or Tor's guard relay without bridges.
@@ -469,6 +491,158 @@ public partial class MainWindow : Window
         }
 
         _tray.Update(connected, status.State);
+        LogUiRenderTransition(status, PowerToggle.IsChecked == true, PowerToggle.Tag as string, showProgress, showSession, MapCard.Visibility == Visibility.Visible);
+    }
+
+    private void UpdateStagePill(VpnStatus status)
+    {
+        var stage = status.Stage;
+        if (status.State is VpnState.Disconnected or VpnState.Disconnecting || stage is null)
+        {
+            StatusPillBorder.Visibility = Visibility.Collapsed;
+            _stageClockTimer.Stop();
+            return;
+        }
+
+        var modeLabel = BridgeFallbacksCard.LabelFor(stage.Mode);
+        string pillText;
+        var accentBorder = false;
+        var warningBorder = false;
+        var successBorder = false;
+        var needsClock = false;
+
+        if (status.State == VpnState.Connected)
+        {
+            if (stage.Mode == BridgeMode.None)
+            {
+                pillText = Strings.BridgeDirectLabel;
+                successBorder = true;
+            }
+            else if (stage.IsTerminalStay)
+            {
+                pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedStayFormat, modeLabel);
+                warningBorder = true;
+            }
+            else if (stage.IsFallback)
+            {
+                pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedFallbackFormat, modeLabel);
+                warningBorder = true;
+            }
+            else
+            {
+                pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedPrimaryFormat, modeLabel);
+                successBorder = true;
+            }
+        }
+        else if (status.State == VpnState.Interrupted)
+        {
+            var baseText = string.Format(CultureInfo.CurrentCulture, Strings.PillNextStepFormat, modeLabel);
+            if (stage.NextRetryUtc is { } retryUtc)
+            {
+                var seconds = Math.Max(0, (int)Math.Ceiling((retryUtc - DateTimeOffset.UtcNow).TotalSeconds));
+                pillText = seconds > 0
+                    ? $"{baseText} · {string.Format(CultureInfo.CurrentCulture, Strings.PillSecondsLeftFormat, seconds)}"
+                    : baseText;
+                needsClock = seconds > 0;
+            }
+            else
+            {
+                pillText = baseText;
+            }
+
+            warningBorder = true;
+        }
+        else if (status.State == VpnState.WaitingForNetwork)
+        {
+            pillText = stage.Mode == BridgeMode.None
+                ? Strings.BridgeDirectLabel
+                : string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedPrimaryFormat, modeLabel);
+            warningBorder = true;
+        }
+        else
+        {
+            if (stage.Mode == BridgeMode.None)
+            {
+                pillText = Strings.BridgeDirectLabel;
+            }
+            else if (stage.IsTerminalStay)
+            {
+                pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillTerminalStayFormat, modeLabel);
+                warningBorder = true;
+            }
+            else
+            {
+                var prefix = string.Format(
+                    CultureInfo.CurrentCulture,
+                    stage.IsFallback ? Strings.PillFallbackStepFormat : Strings.PillPrimaryStepFormat,
+                    stage.StepNumber,
+                    stage.TotalSteps,
+                    modeLabel);
+
+                if (stage.StepDeadlineUtc is { } deadlineUtc)
+                {
+                    var seconds = Math.Max(0, (int)Math.Ceiling((deadlineUtc - DateTimeOffset.UtcNow).TotalSeconds));
+                    pillText = $"{prefix} · {string.Format(CultureInfo.CurrentCulture, Strings.PillSecondsLeftFormat, seconds)}";
+                    needsClock = seconds > 0;
+                }
+                else
+                {
+                    pillText = prefix;
+                }
+
+                accentBorder = !stage.IsFallback;
+                warningBorder = stage.IsFallback;
+            }
+        }
+
+        StatusPillText.Text = pillText;
+        StatusPillBorder.BorderBrush = successBorder
+            ? (System.Windows.Media.Brush)FindResource("SuccessBrush")
+            : warningBorder
+                ? (System.Windows.Media.Brush)FindResource("WarningBrush")
+                : accentBorder
+                    ? (System.Windows.Media.Brush)FindResource("AccentBrush")
+                    : (System.Windows.Media.Brush)FindResource("BorderBrush");
+        StatusPillText.Foreground = warningBorder
+            ? (System.Windows.Media.Brush)FindResource("WarningBrush")
+            : (System.Windows.Media.Brush)FindResource("TextBrush");
+        StatusPillBorder.Visibility = Visibility.Visible;
+
+        if (needsClock)
+        {
+            if (!_stageClockTimer.IsEnabled) _stageClockTimer.Start();
+        }
+        else
+        {
+            _stageClockTimer.Stop();
+        }
+    }
+
+    private void LogUiRenderTransition(
+        VpnStatus status,
+        bool powerChecked,
+        string? powerTag,
+        bool progressVisible,
+        bool sessionVisible,
+        bool mapVisible)
+    {
+        var powerVisual = !powerChecked ? "OffGrey" : powerTag == "Working" ? "WorkingAmber" : "ConnectedGreen";
+        var stageKey = status.Stage is { } s
+            ? $"{s.Mode}:{s.StepNumber}/{s.TotalSteps}:fb={s.IsFallback}:stay={s.IsTerminalStay}"
+            : "none";
+        var exitCountry = status.Exit?.CountryCode ?? "none";
+        var signature = $"{status.State}|{powerVisual}|{status.BootstrapProgress}|{progressVisible}|{sessionVisible}|{mapVisible}|{stageKey}|{exitCountry}|{status.Message}";
+        if (signature == _lastLoggedUiState)
+        {
+            return;
+        }
+
+        _lastLoggedUiState = signature;
+        Log(
+            $"UI rendered: state={status.State}, powerButton={powerVisual} (checked={powerChecked}), " +
+            $"progress={status.BootstrapProgress}% (visible={progressVisible}), sessionCards={sessionVisible}, " +
+            $"mapVisible={mapVisible} (country={exitCountry}), stage={stageKey}",
+            isRun: IsLogEnabled);
     }
 
     private static string FormatBytes(long bytes) => FormatBytes((double)bytes);
@@ -511,6 +685,7 @@ public partial class MainWindow : Window
 
     private async void OnPowerToggleClick(object sender, RoutedEventArgs e)
     {
+        Log($"UI action: PowerToggle clicked (wantsConnection={_vpn.WantsConnection}, currentState={_vpn.State})", isRun: IsLogEnabled);
         if (_vpn.WantsConnection)
         {
             await _vpn.DisconnectAsync();
@@ -542,6 +717,7 @@ public partial class MainWindow : Window
     /// </summary>
     private async void OnRetryClick(object sender, RoutedEventArgs e)
     {
+        Log($"UI action: RetryButton clicked (state={_vpn.State})", isRun: IsLogEnabled);
         try
         {
             await _vpn.RetryAsync();
@@ -555,6 +731,7 @@ public partial class MainWindow : Window
 
     private async void OnNewIdentityClick(object sender, RoutedEventArgs e)
     {
+        Log("UI action: NewIdentityButton clicked", isRun: IsLogEnabled);
         NewIdentityButton.IsEnabled = false;
 
         try
@@ -601,6 +778,7 @@ public partial class MainWindow : Window
         var mode = item.Value;
         if (mode != _settings.Values.BridgeMode)
         {
+            Log($"UI action: BridgeMode changed {_settings.Values.BridgeMode} -> {mode}", isRun: IsLogEnabled);
             _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeMode, mode));
             CustomBridgePanel.Visibility = mode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
             MeekFrontPanel.Visibility = mode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
@@ -744,6 +922,7 @@ public partial class MainWindow : Window
             }
         }
 
+        _stageClockTimer.Stop();
         Logger.Entry -= OnLogEntry;
         LocManager.LanguageChanged -= ApplyStrings;
         _vpn.StatusChanged -= OnStatusChanged;
@@ -810,6 +989,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        Log($"UI action: Profile switched {_settings.ActiveProfileName} -> {item.Value}", isRun: IsLogEnabled);
         await RunUserActionAsync(() => _settings.SelectProfile(item.Value));
     }
 

@@ -119,15 +119,15 @@ internal static class Program
             var directDns = servers.Single(s => s.GetProperty("tag").GetString() == "direct-dns");
             Check(torDns.GetProperty("type").GetString() == "https" &&
                   torDns.GetProperty("detour").GetString() == "tor-out" &&
-                  torDns.GetProperty("server").GetString() == "1.1.1.1",
-                $"{mode}: tor-dns uses encrypted DoH detoured through Tor SOCKS");
+                  torDns.GetProperty("server").GetString() == "9.9.9.9",
+                $"{mode}: tor-dns uses Quad9 encrypted DoH detoured through Tor SOCKS");
             Check(onionDns.GetProperty("type").GetString() == "udp" &&
                   onionDns.GetProperty("server").GetString() == "127.0.0.1" &&
                   onionDns.GetProperty("server_port").GetInt32() == 9253,
                 $"{mode}: onion-dns stays on loopback Tor DNSPort");
             Check(directDns.GetProperty("type").GetString() == "https" &&
-                  directDns.GetProperty("server").GetString() == "1.1.1.1",
-                $"{mode}: direct-dns never falls back to plaintext gateway UDP 53");
+                  directDns.GetProperty("server").GetString() == "9.9.9.9",
+                $"{mode}: direct-dns defaults to Quad9 DoH and never falls back to plaintext gateway UDP 53");
             var firstDnsRule = dns.GetProperty("rules")[0];
             Check(firstDnsRule.GetProperty("server").GetString() == "onion-dns" &&
                   firstDnsRule.GetProperty("domain_suffix").EnumerateArray().Select(x => x.GetString()).SequenceEqual([".onion", ".exit"]),
@@ -159,6 +159,23 @@ internal static class Program
     /// <summary>Checks bridge fallback rotation, non-leaking bridge-only failover, early dial-failure parsing, and transport stall allowances.</summary>
     static void Bridges()
     {
+        Check(EncryptedDns.SelectDirectResolver(["9.9.9.11", "149.112.112.11"]) == "9.9.9.11" &&
+              EncryptedDns.SelectTorResolver(["9.9.9.11", "149.112.112.11"]) == "9.9.9.9" &&
+              EncryptedDns.SelectDirectResolver(["1.1.1.1"]) == "1.1.1.1" &&
+              EncryptedDns.OrderedResolvers(["9.9.9.11"])[0] == "9.9.9.11",
+            "Encrypted DNS honours adapter-configured Quad9 ECS (9.9.9.11) directly and uses no-ECS Quad9 (9.9.9.9) inside Tor");
+
+        var query = EncryptedDns.BuildWireQuery("example.com");
+        // Synthesize a valid RFC 1035 response echoing the question + 1 compressed-name A answer (93.184.216.34)
+        byte[] answerTail = [0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 93, 184, 216, 34];
+        var response = new byte[query.Length + answerTail.Length];
+        Buffer.BlockCopy(query, 0, response, 0, query.Length);
+        response[2] = 0x81; response[3] = 0x80; response[6] = 0x00; response[7] = 0x01;
+        Buffer.BlockCopy(answerTail, 0, response, query.Length, answerTail.Length);
+        var parsedIps = EncryptedDns.ParseWireAnswerARecords(response);
+        Check(parsedIps.Count == 1 && parsedIps[0].ToString() == "93.184.216.34",
+            "RFC 8484 DNS wireformat parser decodes compressed A-record answers");
+
         var direct = new SettingsValues { BridgeMode = BridgeMode.None };
         Check(BridgeProvider.CandidateModes(direct).SequenceEqual([BridgeMode.None]),
             "Direct mode never switches to bridges implicitly");
@@ -192,21 +209,42 @@ internal static class Program
         Check(attempt4.EffectiveMode == BridgeMode.Custom,
             "Full fallback cycle wraps back to re-check the user's primary custom bridges");
 
-        var reordered = custom with
+        // Selection-specific conditional rule chain: "meek 120s -> obfs4 60s -> restart VPN",
+        // while Custom keeps its own independent rule ending in "StaySnowflake" forever.
+        var meekRule = new BridgeFallbackRule
         {
-            BridgeFallbacks = new BridgeFallbacks
-            {
-                Items =
-                [
-                    new BridgeFallbackItem(BridgeMode.Meek, Enabled: true),
-                    new BridgeFallbackItem(BridgeMode.Obfs4, Enabled: true),
-                    new BridgeFallbackItem(BridgeMode.Snowflake, Enabled: false),
-                    new BridgeFallbackItem(BridgeMode.Custom, Enabled: true)
-                ]
-            }
+            PrimaryTimeoutSeconds = 120,
+            Steps = [new BridgeFallbackStep(BridgeMode.Obfs4, TimeoutSeconds: 60, Enabled: true)],
+            EndAction = BridgeFallbackEndAction.RestartChain
         };
-        Check(BridgeProvider.CandidateModes(reordered).SequenceEqual([BridgeMode.Custom, BridgeMode.Meek, BridgeMode.Obfs4]),
-            "User-reordered fallback list honours drag-and-drop priority and skips disabled transports such as Snowflake");
+        var customStayRule = new BridgeFallbackRule
+        {
+            PrimaryTimeoutSeconds = 30,
+            Steps =
+            [
+                new BridgeFallbackStep(BridgeMode.Meek, TimeoutSeconds: 45, Enabled: true),
+                new BridgeFallbackStep(BridgeMode.Snowflake, TimeoutSeconds: 90, Enabled: false)
+            ],
+            EndAction = BridgeFallbackEndAction.StayObfs4
+        };
+        var multiFallbacks = BridgeFallbacks.Default
+            .WithRule(BridgeMode.Meek, meekRule)
+            .WithRule(BridgeMode.Custom, customStayRule);
+
+        var meekPlan = BridgeProvider.BuildPlan(custom with { BridgeMode = BridgeMode.Meek, BridgeFallbacks = multiFallbacks });
+        Check(meekPlan.Stages.Count == 2 &&
+              meekPlan.Stages[0].Mode == BridgeMode.Meek && meekPlan.Stages[0].Timeout == TimeSpan.FromSeconds(120) &&
+              meekPlan.Stages[1].Mode == BridgeMode.Obfs4 && meekPlan.Stages[1].Timeout == TimeSpan.FromSeconds(60) &&
+              meekPlan.EndAction == BridgeFallbackEndAction.RestartChain && meekPlan.TerminalStayMode is null,
+            "Selection-specific Meek rule ('meek 120s -> obfs4 60s -> restart') executes independently of Custom rules");
+
+        var customPlan = BridgeProvider.BuildPlan(custom with { BridgeFallbacks = multiFallbacks });
+        Check(customPlan.Stages.Count == 2 &&
+              customPlan.Stages[0].Mode == BridgeMode.Custom && customPlan.Stages[0].Timeout == TimeSpan.FromSeconds(30) &&
+              customPlan.Stages[1].Mode == BridgeMode.Meek && customPlan.Stages[1].Timeout == TimeSpan.FromSeconds(45) &&
+              customPlan.EndAction == BridgeFallbackEndAction.StayObfs4 &&
+              customPlan.TerminalStayMode == BridgeMode.Obfs4,
+            "Selection-specific Custom rule honours disabled steps and terminal Stay-Forever mode");
 
         var obfs4WithoutCustomLines = new SettingsValues { BridgeMode = BridgeMode.Obfs4, CustomBridges = [] };
         Check(BridgeProvider.CandidateModes(obfs4WithoutCustomLines).SequenceEqual([BridgeMode.Obfs4, BridgeMode.Meek, BridgeMode.Snowflake]),

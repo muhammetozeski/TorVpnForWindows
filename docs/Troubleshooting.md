@@ -4,10 +4,11 @@
 
 This warns that the SOCKS request carries an IP rather than a hostname. This tunnel first handles
 DNS and then forwards the resulting connection, so the warning is not itself a packet-leak report.
-`SingBoxConfiguration` sends ordinary DNS queries as RFC 8484 DNS-over-HTTPS (`https://1.1.1.1/dns-query`)
-detoured through Tor's TCP SOCKS5 port (`tor-out`), routes `.onion` and `.exit` suffixes to Tor's
-loopback `DNSPort` (`onion-dns`), and resolves direct user-list process DNS over HTTPS (`direct-dns`)
-rather than plaintext UDP 53. Infrastructure never receives a plaintext DNS exception.
+`SingBoxConfiguration` sends ordinary DNS queries as RFC 8484 DNS-over-HTTPS (`https://9.9.9.9/dns-query`,
+or the adapter's configured DoH provider) detoured through Tor's TCP SOCKS5 port (`tor-out`), routes
+`.onion` and `.exit` suffixes to Tor's loopback `DNSPort` (`onion-dns`), and resolves direct user-list
+process DNS over HTTPS (`direct-dns`, honouring adapter-configured Quad9 `9.9.9.11` / `9.9.9.9` or
+Cloudflare `1.1.1.1`) rather than plaintext UDP 53. Infrastructure never receives a plaintext DNS exception.
 
 Older versions trusted infrastructure process names; renaming an unrelated program to `tor.exe`
 therefore bypassed DNS routing. The current configuration uses anchored exact executable paths,
@@ -45,11 +46,13 @@ Tor cannot reach the network. Check the log tab: the lines from Tor say what it 
 If the network filters or blocks Tor, turn bridges on in the settings. obfs4 is the usual first
 choice. The built-in lists are public, so a network that specifically blocks Tor may already block
 them; individual bridges from <https://bridges.torproject.org> can be pasted into the custom list.
-When a configured bridge mode (`Custom`, `obfs4`, `Snowflake`, or `meek`) cannot reach any relay on
-the current network, retries automatically rotate through the enabled transports in the "Fallback
-bridge order" card (`obfs4`, `meek` with shuffled fronts, `Snowflake`, and `Custom` when non-empty,
-reorderable by drag-and-drop and individually toggleable) without ever falling back to an unbridged
-direct Tor connection, and return to the primary bridge mode when the network or settings change.
+When a configured bridge mode (`Custom`, `obfs4`, `Snowflake`, or `meek`) does not reach `Connected`
+within its configured start timeout, `VpnService` walks that selection's "Conditional fallback rules"
+card (`Ui\BridgeFallbacksCard`) from top to bottom — trying each enabled step for its own timeout and
+then applying the chosen terminal action (restarting the cycle from the primary selection, or
+pinning a chosen bridge mode indefinitely under resilience backoff) without ever falling back to an
+unbridged direct Tor connection. If a connected session later drops, priority returns to the primary
+selection first.
 
 If a copy of `tor.exe` on `PATH` is being used, the log says which one. Package-manager `.shim`
 launchers (such as Scoop shims that inject extra `-f` arguments) are skipped automatically, and any

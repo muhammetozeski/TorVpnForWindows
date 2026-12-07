@@ -19,6 +19,10 @@ public enum BridgeOrigin
     User
 }
 
+public sealed record BridgeStage(BridgeMode Mode, TimeSpan Timeout, bool IsPrimary, int StepNumber, int TotalSteps);
+
+public sealed record BridgePlan(IReadOnlyList<BridgeStage> Stages, BridgeFallbackEndAction EndAction, BridgeMode? TerminalStayMode);
+
 public sealed record BridgeSet(
     IReadOnlyList<string> Lines,
     BridgeOrigin Origin,
@@ -61,55 +65,90 @@ public static class BridgeProvider
     /// compiled-in list, which is what it is for.
     /// </summary>
     /// <summary>
-    /// Ordered bridge modes to try across consecutive bootstrap failures, following the user's
-    /// configured <see cref="BridgeFallbacks"/> order and switches. When bridges are enabled,
-    /// <see cref="BridgeMode.None"/> is never included so a failed bridge never leaks a direct Tor
-    /// connection.
+    /// Builds the selection-specific timed execution plan (primary stage, ordered enabled fallback
+    /// stages, and terminal action). When bridges are enabled, <see cref="BridgeMode.None"/> is
+    /// never produced at any stage or terminal action.
     /// </summary>
-    public static IReadOnlyList<BridgeMode> CandidateModes(SettingsValues settings)
+    public static BridgePlan BuildPlan(SettingsValues settings)
     {
         if (settings.BridgeMode == BridgeMode.None)
         {
-            return [BridgeMode.None];
+            return new BridgePlan(
+                [new BridgeStage(BridgeMode.None, TimeSpan.FromSeconds(45), IsPrimary: true, StepNumber: 1, TotalSteps: 1)],
+                BridgeFallbackEndAction.RestartChain,
+                TerminalStayMode: null);
         }
 
-        var hasCustomLines = !settings.CustomBridges.IsDefault &&
-            settings.CustomBridges.Any(line => !string.IsNullOrWhiteSpace(line) && !line.TrimStart().StartsWith('#'));
-
-        var modes = new List<BridgeMode>(4) { settings.BridgeMode };
-        var fallbacks = (settings.BridgeFallbacks ?? BridgeFallbacks.Default).Normalized();
-
-        foreach (var item in fallbacks.Items)
+        var hasCustomLines = HasCustomLines(settings);
+        var rule = (settings.BridgeFallbacks ?? BridgeFallbacks.Default).RuleFor(settings.BridgeMode);
+        var raw = new List<(BridgeMode Mode, TimeSpan Timeout, bool IsPrimary)>
         {
-            if (!item.Enabled || item.Mode == BridgeMode.None || modes.Contains(item.Mode))
+            (settings.BridgeMode, TimeSpan.FromSeconds(rule.PrimaryTimeoutSeconds), true)
+        };
+
+        foreach (var step in rule.Steps)
+        {
+            if (!step.Enabled || step.Mode == BridgeMode.None)
             {
                 continue;
             }
 
-            if (item.Mode == BridgeMode.Custom && !hasCustomLines)
+            if (step.Mode == BridgeMode.Custom && !hasCustomLines)
             {
                 continue;
             }
 
-            modes.Add(item.Mode);
+            raw.Add((step.Mode, TimeSpan.FromSeconds(step.TimeoutSeconds), false));
         }
 
-        return modes;
+        var stages = new List<BridgeStage>(raw.Count);
+        for (var i = 0; i < raw.Count; i++)
+        {
+            stages.Add(new BridgeStage(raw[i].Mode, raw[i].Timeout, raw[i].IsPrimary, i + 1, raw.Count));
+        }
+
+        BridgeMode? terminal = rule.EndAction switch
+        {
+            BridgeFallbackEndAction.StayObfs4 => BridgeMode.Obfs4,
+            BridgeFallbackEndAction.StayMeek => BridgeMode.Meek,
+            BridgeFallbackEndAction.StaySnowflake => BridgeMode.Snowflake,
+            BridgeFallbackEndAction.StayCustom => hasCustomLines ? BridgeMode.Custom : stages[^1].Mode,
+            _ => null
+        };
+
+        return new BridgePlan(stages, rule.EndAction, terminal);
     }
+
+    public static bool HasCustomLines(SettingsValues settings) =>
+        !settings.CustomBridges.IsDefault &&
+        settings.CustomBridges.Any(line => !string.IsNullOrWhiteSpace(line) && !line.TrimStart().StartsWith('#'));
+
+    public static IReadOnlyList<BridgeMode> CandidateModes(SettingsValues settings) =>
+        BuildPlan(settings).Stages.Select(stage => stage.Mode).ToArray();
 
     public static Task<BridgeSet> ResolveAsync(
         SettingsValues settings,
         CancellationToken cancellationToken,
-        int fallbackAttempt = 0)
+        int fallbackAttempt = 0,
+        BridgeMode? explicitMode = null)
     {
         if (settings.BridgeMode == BridgeMode.None)
         {
             return Task.FromResult(new BridgeSet([], BridgeOrigin.User, null, BridgeMode.None));
         }
 
-        var candidates = CandidateModes(settings);
-        var index = fallbackAttempt <= 0 ? 0 : fallbackAttempt % candidates.Count;
-        var selectedMode = candidates[index];
+        BridgeMode selectedMode;
+        if (explicitMode is { } forced && forced != BridgeMode.None)
+        {
+            selectedMode = forced;
+        }
+        else
+        {
+            var candidates = CandidateModes(settings);
+            var index = fallbackAttempt <= 0 ? 0 : fallbackAttempt % candidates.Count;
+            selectedMode = candidates[index];
+        }
+
         var isFallback = selectedMode != settings.BridgeMode;
 
         if (selectedMode == BridgeMode.Custom)

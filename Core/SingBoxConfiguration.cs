@@ -201,7 +201,7 @@ public static class SingBoxConfigBuilder
                     {
                         Type = TransportType.Https,
                         Tag = ResolverTag.Tor,
-                        Server = EncryptedDns.ResolverAddresses[0],
+                        Server = EncryptedDns.SelectTorResolver(upstreamDnsServers),
                         ServerPort = 443,
                         Path = "/dns-query",
                         Detour = OutboundTag.Tor
@@ -221,7 +221,7 @@ public static class SingBoxConfigBuilder
                     {
                         Type = TransportType.Https,
                         Tag = ResolverTag.Direct,
-                        Server = SelectDirectResolverAddress(upstreamDnsServers),
+                        Server = EncryptedDns.SelectDirectResolver(upstreamDnsServers),
                         ServerPort = 443,
                         Path = "/dns-query"
                     }
@@ -244,19 +244,5 @@ public static class SingBoxConfigBuilder
             }
         };
         return JsonSerializer.Serialize(document, SerializerOptions);
-    }
-
-    private static string SelectDirectResolverAddress(IReadOnlyList<string> upstreamDnsServers)
-    {
-        foreach (var candidate in upstreamDnsServers)
-        {
-            if (string.Equals(candidate, "1.1.1.1", StringComparison.Ordinal) ||
-                string.Equals(candidate, "1.0.0.1", StringComparison.Ordinal))
-            {
-                return candidate;
-            }
-        }
-
-        return EncryptedDns.ResolverAddresses[0];
     }
 }

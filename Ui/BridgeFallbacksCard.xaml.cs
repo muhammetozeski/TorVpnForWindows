@@ -1,97 +1,135 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using TorVpnForWindows.Config;
+using TorVpnForWindows.Core;
 using TorVpnForWindows.Localization;
 
 namespace TorVpnForWindows.Ui;
 
 /// <summary>
-/// Drag-and-drop card ordering which fallback bridge transports are tried — and which are skipped —
-/// when the profile's selected primary bridge mode cannot connect.
+/// Per-selection conditional fallback rule editor: configures how long the primary bridge is tried,
+/// the drag-and-drop sequence of timed fallback steps, and the terminal action when all steps fail.
 /// </summary>
 public partial class BridgeFallbacksCard : UserControl
 {
-    private BridgeMode _primaryMode;
+    const bool IsLogEnabled = true;
+
+    private BridgeMode _primaryMode = BridgeMode.Obfs4;
     private bool _hasCustomBridges;
-    private List<BridgeFallbackItem> _items = [.. BridgeFallbacks.Default.Items];
+    private BridgeFallbacks _allFallbacks = BridgeFallbacks.Default;
+    private int _primaryTimeoutSeconds = 45;
+    private List<BridgeFallbackStep> _steps = [];
+    private BridgeFallbackEndAction _endAction = BridgeFallbackEndAction.RestartChain;
+    private bool _updatingControls;
 
     private Border? _draggedRow;
-    private BridgeMode _draggedMode;
+    private int _draggedIndex = -1;
     private Point _dragOriginInPanel;
     private bool _isDragging;
-    private List<BridgeFallbackItem>? _beforeDrag;
+    private List<BridgeFallbackStep>? _beforeDrag;
 
     public BridgeFallbacksCard() => InitializeComponent();
 
     public event Action<BridgeFallbacks>? FallbacksChanged;
 
-    public event Action? ResetRequested;
-
     public void Bind(SettingsValues values)
     {
-        _primaryMode = values.BridgeMode;
-        _hasCustomBridges = !values.CustomBridges.IsDefault &&
-            values.CustomBridges.Any(line => !string.IsNullOrWhiteSpace(line) && !line.TrimStart().StartsWith('#'));
-        _items = [.. (values.BridgeFallbacks ?? BridgeFallbacks.Default).Normalized().Items];
+        _primaryMode = values.BridgeMode == BridgeMode.None ? BridgeMode.Obfs4 : values.BridgeMode;
+        _hasCustomBridges = BridgeProvider.HasCustomLines(values);
+        _allFallbacks = (values.BridgeFallbacks ?? BridgeFallbacks.Default).Normalized();
+
+        var rule = _allFallbacks.RuleFor(_primaryMode);
+        _primaryTimeoutSeconds = rule.PrimaryTimeoutSeconds;
+        _steps = [.. rule.Steps];
+        _endAction = rule.EndAction;
+
         Render();
     }
 
     public void ApplyStrings()
     {
-        TitleText.Text = Strings.BridgeFallbackTitle;
         HintText.Text = Strings.BridgeFallbackHint;
+        AddStepButton.Content = Strings.BridgeFallbackAddStep;
         ResetButton.ToolTip = Strings.SettingReset;
+        PrimaryBadgeText.Text = Strings.BridgeFallbackStartLabel;
+        PrimarySuffixText.Text = Strings.BridgeFallbackIfFailsSuffix;
+        EndActionLabel.Text = Strings.BridgeFallbackEndLabel;
         Render();
     }
 
     private void Render()
     {
-        RowsPanel.Children.Clear();
-
-        var visible = _items.Where(item => item.Mode != _primaryMode).ToList();
-        var activeRank = 0;
-
-        for (var i = 0; i < visible.Count; i++)
+        _updatingControls = true;
+        try
         {
-            var item = visible[i];
-            var usable = item.Enabled && (item.Mode != BridgeMode.Custom || _hasCustomBridges);
-            if (usable)
-            {
-                activeRank++;
-            }
+            TitleText.Text = string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackTitleFormat, LabelFor(_primaryMode));
+            PrimaryModeText.Text = LabelFor(_primaryMode);
+            PrimaryTimeoutBox.Text = _primaryTimeoutSeconds.ToString(CultureInfo.InvariantCulture);
+            AddStepButton.IsEnabled = _steps.Count < BridgeFallbackRule.MaxSteps;
 
-            RowsPanel.Children.Add(BuildRow(item, usable ? activeRank : 0, isLast: i == visible.Count - 1));
+            var endChoices = new List<Choice<BridgeFallbackEndAction>>
+            {
+                new(BridgeFallbackEndAction.RestartChain, Strings.BridgeFallbackEndRestart),
+                new(BridgeFallbackEndAction.StayObfs4, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeObfs4)),
+                new(BridgeFallbackEndAction.StayMeek, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeMeek)),
+                new(BridgeFallbackEndAction.StaySnowflake, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeSnowflake)),
+                new(BridgeFallbackEndAction.StayCustom, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeCustom))
+            };
+            EndActionCombo.ItemsSource = endChoices;
+            EndActionCombo.SelectedItem = endChoices.FirstOrDefault(c => c.Value == _endAction) ?? endChoices[0];
+
+            RowsPanel.Children.Clear();
+            var activeRank = 0;
+
+            for (var i = 0; i < _steps.Count; i++)
+            {
+                var step = _steps[i];
+                var usable = step.Enabled && (step.Mode != BridgeMode.Custom || _hasCustomBridges);
+                if (usable)
+                {
+                    activeRank++;
+                }
+
+                RowsPanel.Children.Add(BuildStepRow(i, step, usable ? activeRank : 0));
+            }
+        }
+        finally
+        {
+            _updatingControls = false;
         }
     }
 
-    private Border BuildRow(BridgeFallbackItem item, int rank, bool isLast)
+    private Border BuildStepRow(int index, BridgeFallbackStep step, int rank)
     {
         var surfaceBrush = (Brush)FindResource("SurfaceRaisedBrush");
         var borderBrush = (Brush)FindResource("BorderBrush");
-        var textBrush = (Brush)FindResource("TextBrush");
         var mutedBrush = (Brush)FindResource("MutedBrush");
         var accentBrush = (Brush)FindResource("AccentBrush");
 
         var row = new Border
         {
-            Tag = item.Mode,
+            Tag = index,
             Background = surfaceBrush,
             BorderBrush = borderBrush,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(7),
-            Padding = new Thickness(10, 7, 10, 7),
-            Margin = new Thickness(0, 0, 0, isLast ? 0 : 6),
+            Padding = new Thickness(8, 6, 8, 6),
+            Margin = new Thickness(0, 0, 0, 6),
             Cursor = Cursors.SizeAll,
             RenderTransform = new TranslateTransform()
         };
 
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var grip = new TextBlock
@@ -101,7 +139,7 @@ public partial class BridgeFallbacksCard : UserControl
             FontWeight = FontWeights.Bold,
             FontSize = 13,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 8, 0)
+            Margin = new Thickness(0, 0, 6, 0)
         };
         Grid.SetColumn(grip, 0);
 
@@ -114,51 +152,147 @@ public partial class BridgeFallbacksCard : UserControl
         };
         Grid.SetColumn(badge, 1);
 
-        var labelPanel = new StackPanel
+        var modeChoices = BridgeFallbacks.SupportedModes
+            .Select(m => new Choice<BridgeMode>(
+                m,
+                m == BridgeMode.Custom && !_hasCustomBridges
+                    ? $"{LabelFor(m)} {Strings.BridgeFallbackCustomEmpty}"
+                    : LabelFor(m)))
+            .ToList();
+
+        var modeCombo = new ComboBox
         {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center
+            ItemsSource = modeChoices,
+            SelectedItem = modeChoices.FirstOrDefault(c => c.Value == step.Mode) ?? modeChoices[0],
+            Height = 27,
+            Margin = new Thickness(0, 0, 6, 0),
+            Opacity = step.Enabled ? 1.0 : 0.6
         };
-
-        labelPanel.Children.Add(new TextBlock
+        modeCombo.SelectionChanged += (_, _) =>
         {
-            Text = LabelFor(item.Mode),
-            Foreground = item.Enabled ? textBrush : mutedBrush,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-
-        if (item.Mode == BridgeMode.Custom && !_hasCustomBridges)
-        {
-            labelPanel.Children.Add(new TextBlock
+            if (_updatingControls || row.Tag is not int rowIndex || modeCombo.SelectedItem is not Choice<BridgeMode> picked)
             {
-                Text = Strings.BridgeFallbackCustomEmpty,
-                Foreground = mutedBrush,
-                FontSize = 11,
-                Margin = new Thickness(6, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            });
-        }
+                return;
+            }
 
-        Grid.SetColumn(labelPanel, 2);
+            if (rowIndex >= 0 && rowIndex < _steps.Count && _steps[rowIndex].Mode != picked.Value)
+            {
+                _steps[rowIndex] = _steps[rowIndex] with { Mode = picked.Value };
+                Log($"UI action: fallback step #{rowIndex + 1} for {_primaryMode} mode set to {picked.Value}", isRun: IsLogEnabled);
+                Render();
+                Publish();
+            }
+        };
+        Grid.SetColumn(modeCombo, 2);
+
+        var timeoutBox = new TextBox
+        {
+            Text = step.TimeoutSeconds.ToString(CultureInfo.InvariantCulture),
+            Width = 46,
+            Padding = new Thickness(5, 3, 5, 3),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = Cursors.IBeam
+        };
+        void CommitStepTimeout()
+        {
+            if (_updatingControls || row.Tag is not int rowIndex || rowIndex < 0 || rowIndex >= _steps.Count)
+            {
+                return;
+            }
+
+            if (!int.TryParse(timeoutBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+            {
+                timeoutBox.Text = _steps[rowIndex].TimeoutSeconds.ToString(CultureInfo.InvariantCulture);
+                return;
+            }
+
+            var clamped = Math.Clamp(parsed, BridgeFallbackStep.MinTimeoutSeconds, BridgeFallbackStep.MaxTimeoutSeconds);
+            timeoutBox.Text = clamped.ToString(CultureInfo.InvariantCulture);
+            if (_steps[rowIndex].TimeoutSeconds != clamped)
+            {
+                _steps[rowIndex] = _steps[rowIndex] with { TimeoutSeconds = clamped };
+                Log($"UI action: fallback step #{rowIndex + 1} ({_steps[rowIndex].Mode}) timeout for {_primaryMode} set to {clamped}s", isRun: IsLogEnabled);
+                Publish();
+            }
+        }
+        timeoutBox.LostFocus += (_, _) => CommitStepTimeout();
+        timeoutBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                CommitStepTimeout();
+                e.Handled = true;
+            }
+        };
+        Grid.SetColumn(timeoutBox, 3);
+
+        var unit = new TextBlock
+        {
+            Text = Strings.BridgeFallbackSecondsUnit,
+            Foreground = mutedBrush,
+            FontSize = 11.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(5, 0, 8, 0)
+        };
+        Grid.SetColumn(unit, 4);
 
         var toggle = new CheckBox
         {
             Style = (Style)FindResource("Switch"),
-            IsChecked = item.Enabled,
+            IsChecked = step.Enabled,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(10, 0, 0, 0)
+            Margin = new Thickness(0, 0, 6, 0)
         };
         toggle.Click += (_, e) =>
         {
             e.Handled = true;
-            ToggleItem(item.Mode, toggle.IsChecked == true);
+            if (_updatingControls || row.Tag is not int rowIndex || rowIndex < 0 || rowIndex >= _steps.Count)
+            {
+                return;
+            }
+
+            var enabled = toggle.IsChecked == true;
+            if (_steps[rowIndex].Enabled != enabled)
+            {
+                _steps[rowIndex] = _steps[rowIndex] with { Enabled = enabled };
+                Log($"UI action: fallback step #{rowIndex + 1} ({_steps[rowIndex].Mode}) for {_primaryMode} enabled={enabled}", isRun: IsLogEnabled);
+                Render();
+                Publish();
+            }
         };
-        Grid.SetColumn(toggle, 3);
+        Grid.SetColumn(toggle, 5);
+
+        var removeButton = new Button
+        {
+            Content = "✕",
+            Padding = new Thickness(7, 2, 7, 2),
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        removeButton.Click += (_, e) =>
+        {
+            e.Handled = true;
+            if (_updatingControls || row.Tag is not int rowIndex || rowIndex < 0 || rowIndex >= _steps.Count)
+            {
+                return;
+            }
+
+            var removed = _steps[rowIndex];
+            _steps.RemoveAt(rowIndex);
+            Log($"UI action: removed fallback step #{rowIndex + 1} ({removed.Mode}) from {_primaryMode}", isRun: IsLogEnabled);
+            Render();
+            Publish();
+        };
+        Grid.SetColumn(removeButton, 6);
 
         grid.Children.Add(grip);
         grid.Children.Add(badge);
-        grid.Children.Add(labelPanel);
+        grid.Children.Add(modeCombo);
+        grid.Children.Add(timeoutBox);
+        grid.Children.Add(unit);
         grid.Children.Add(toggle);
+        grid.Children.Add(removeButton);
         row.Child = grid;
 
         row.MouseLeftButtonDown += OnRowMouseLeftButtonDown;
@@ -169,8 +303,9 @@ public partial class BridgeFallbacksCard : UserControl
         return row;
     }
 
-    private static string LabelFor(BridgeMode mode) => mode switch
+    public static string LabelFor(BridgeMode mode) => mode switch
     {
+        BridgeMode.None => Strings.BridgeDirectLabel,
         BridgeMode.Obfs4 => Strings.BridgeObfs4,
         BridgeMode.Snowflake => Strings.BridgeSnowflake,
         BridgeMode.Meek => Strings.BridgeMeek,
@@ -178,36 +313,103 @@ public partial class BridgeFallbacksCard : UserControl
         _ => mode.ToString()
     };
 
-    private void ToggleItem(BridgeMode mode, bool enabled)
+    private void OnPrimaryTimeoutLostFocus(object sender, RoutedEventArgs e) => CommitPrimaryTimeout();
+
+    private void OnPrimaryTimeoutKeyDown(object sender, KeyEventArgs e)
     {
-        if (!IsEnabled)
+        if (e.Key == Key.Enter)
+        {
+            CommitPrimaryTimeout();
+            e.Handled = true;
+        }
+    }
+
+    private void CommitPrimaryTimeout()
+    {
+        if (_updatingControls || !IsEnabled)
         {
             return;
         }
 
-        var index = _items.FindIndex(i => i.Mode == mode);
-        if (index < 0 || _items[index].Enabled == enabled)
+        if (!int.TryParse(PrimaryTimeoutBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+        {
+            PrimaryTimeoutBox.Text = _primaryTimeoutSeconds.ToString(CultureInfo.InvariantCulture);
+            return;
+        }
+
+        var clamped = Math.Clamp(parsed, BridgeFallbackStep.MinTimeoutSeconds, BridgeFallbackStep.MaxTimeoutSeconds);
+        PrimaryTimeoutBox.Text = clamped.ToString(CultureInfo.InvariantCulture);
+        if (_primaryTimeoutSeconds != clamped)
+        {
+            _primaryTimeoutSeconds = clamped;
+            Log($"UI action: primary timeout for {_primaryMode} set to {clamped}s", isRun: IsLogEnabled);
+            Publish();
+        }
+    }
+
+    private void OnAddStepClick(object sender, RoutedEventArgs e)
+    {
+        if (_updatingControls || !IsEnabled || _steps.Count >= BridgeFallbackRule.MaxSteps)
         {
             return;
         }
 
-        _items[index] = _items[index] with { Enabled = enabled };
+        var nextMode = BridgeFallbacks.SupportedModes.FirstOrDefault(m => m != _primaryMode && _steps.All(s => s.Mode != m));
+        if (nextMode == BridgeMode.None)
+        {
+            nextMode = BridgeFallbacks.SupportedModes.First(m => m != _primaryMode);
+        }
+
+        var added = new BridgeFallbackStep(nextMode, BridgeFallbackRule.DefaultTimeoutFor(nextMode), Enabled: true);
+        _steps.Add(added);
+        Log($"UI action: added fallback step #{_steps.Count} ({added.Mode}, {added.TimeoutSeconds}s) for {_primaryMode}", isRun: IsLogEnabled);
+        Render();
+        Publish();
+    }
+
+    private void OnEndActionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingControls || !IsEnabled || EndActionCombo.SelectedItem is not Choice<BridgeFallbackEndAction> picked)
+        {
+            return;
+        }
+
+        if (_endAction != picked.Value)
+        {
+            _endAction = picked.Value;
+            Log($"UI action: terminal fallback action for {_primaryMode} set to {_endAction}", isRun: IsLogEnabled);
+            Publish();
+        }
+    }
+
+    private void OnResetClick(object sender, RoutedEventArgs e)
+    {
+        if (_updatingControls || !IsEnabled)
+        {
+            return;
+        }
+
+        var defaults = BridgeFallbackRule.DefaultFor(_primaryMode);
+        _primaryTimeoutSeconds = defaults.PrimaryTimeoutSeconds;
+        _steps = [.. defaults.Steps];
+        _endAction = defaults.EndAction;
+        Log($"UI action: reset conditional fallback rules for {_primaryMode} to defaults", isRun: IsLogEnabled);
         Render();
         Publish();
     }
 
     private void OnRowMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (!IsEnabled || sender is not Border { Tag: BridgeMode mode } row || IsInsideToggle(e.OriginalSource as DependencyObject))
+        if (!IsEnabled || sender is not Border { Tag: int index } row || IsInteractiveChild(e.OriginalSource as DependencyObject, row))
         {
             return;
         }
 
         _draggedRow = row;
-        _draggedMode = mode;
+        _draggedIndex = index;
         _dragOriginInPanel = e.GetPosition(RowsPanel);
         _isDragging = false;
-        _beforeDrag = [.. _items];
+        _beforeDrag = [.. _steps];
         row.CaptureMouse();
         e.Handled = true;
     }
@@ -245,38 +447,36 @@ public partial class BridgeFallbacksCard : UserControl
             return;
         }
 
-        // Swap upward when crossing the upper neighbor's midpoint.
         if (deltaY < 0 && visualIndex > 0 && RowsPanel.Children[visualIndex - 1] is Border above)
         {
             var step = above.ActualHeight + 6;
-            if (-deltaY > step * 0.55 && above.Tag is BridgeMode aboveMode)
+            if (-deltaY > step * 0.55)
             {
-                SwapModes(_draggedMode, aboveMode);
+                SwapStepIndices(visualIndex, visualIndex - 1);
                 _dragOriginInPanel = new Point(_dragOriginInPanel.X, _dragOriginInPanel.Y - step);
                 MoveVisualChild(visualIndex, visualIndex - 1);
                 if (_draggedRow.RenderTransform is TranslateTransform t)
                 {
                     t.Y = current.Y - _dragOriginInPanel.Y;
                 }
-                RefreshBadgesAndMargins();
+                RefreshRowIndicesAndBadges();
                 return;
             }
         }
 
-        // Swap downward when crossing the lower neighbor's midpoint.
         if (deltaY > 0 && visualIndex < RowsPanel.Children.Count - 1 && RowsPanel.Children[visualIndex + 1] is Border below)
         {
             var step = below.ActualHeight + 6;
-            if (deltaY > step * 0.55 && below.Tag is BridgeMode belowMode)
+            if (deltaY > step * 0.55)
             {
-                SwapModes(_draggedMode, belowMode);
+                SwapStepIndices(visualIndex, visualIndex + 1);
                 _dragOriginInPanel = new Point(_dragOriginInPanel.X, _dragOriginInPanel.Y + step);
                 MoveVisualChild(visualIndex, visualIndex + 1);
                 if (_draggedRow.RenderTransform is TranslateTransform t)
                 {
                     t.Y = current.Y - _dragOriginInPanel.Y;
                 }
-                RefreshBadgesAndMargins();
+                RefreshRowIndicesAndBadges();
             }
         }
     }
@@ -305,6 +505,7 @@ public partial class BridgeFallbacksCard : UserControl
         var before = _beforeDrag;
 
         _draggedRow = null;
+        _draggedIndex = -1;
         _isDragging = false;
         _beforeDrag = null;
 
@@ -315,19 +516,19 @@ public partial class BridgeFallbacksCard : UserControl
 
         Render();
 
-        if (commit && wasDragging && before is not null && !before.SequenceEqual(_items))
+        if (commit && wasDragging && before is not null && !before.SequenceEqual(_steps))
         {
+            Log($"UI action: reordered fallback steps for {_primaryMode} -> [{string.Join(" -> ", _steps.Select(s => $"{s.Mode}:{s.TimeoutSeconds}s"))}]", isRun: IsLogEnabled);
             Publish();
         }
     }
 
-    private void SwapModes(BridgeMode first, BridgeMode second)
+    private void SwapStepIndices(int first, int second)
     {
-        var i = _items.FindIndex(item => item.Mode == first);
-        var j = _items.FindIndex(item => item.Mode == second);
-        if (i >= 0 && j >= 0 && i != j)
+        if (first >= 0 && first < _steps.Count && second >= 0 && second < _steps.Count && first != second)
         {
-            (_items[i], _items[j]) = (_items[j], _items[i]);
+            (_steps[first], _steps[second]) = (_steps[second], _steps[first]);
+            _draggedIndex = second;
         }
     }
 
@@ -338,7 +539,7 @@ public partial class BridgeFallbacksCard : UserControl
         RowsPanel.Children.Insert(toIndex, element);
     }
 
-    private void RefreshBadgesAndMargins()
+    private void RefreshRowIndicesAndBadges()
     {
         var accentBrush = (Brush)FindResource("AccentBrush");
         var mutedBrush = (Brush)FindResource("MutedBrush");
@@ -346,14 +547,14 @@ public partial class BridgeFallbacksCard : UserControl
 
         for (var i = 0; i < RowsPanel.Children.Count; i++)
         {
-            if (RowsPanel.Children[i] is not Border { Tag: BridgeMode mode, Child: Grid grid } border)
+            if (RowsPanel.Children[i] is not Border { Child: Grid grid } border)
             {
                 continue;
             }
 
-            border.Margin = new Thickness(0, 0, 0, i == RowsPanel.Children.Count - 1 ? 0 : 6);
-            var entry = _items.First(item => item.Mode == mode);
-            var usable = entry.Enabled && (entry.Mode != BridgeMode.Custom || _hasCustomBridges);
+            border.Tag = i;
+            var step = _steps[i];
+            var usable = step.Enabled && (step.Mode != BridgeMode.Custom || _hasCustomBridges);
             if (usable)
             {
                 rank++;
@@ -367,30 +568,38 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
-    private static bool IsInsideToggle(DependencyObject? source)
+    private static bool IsInteractiveChild(DependencyObject? source, DependencyObject rowRoot)
     {
-        while (source is not null)
+        while (source is not null && !ReferenceEquals(source, rowRoot))
         {
-            if (source is CheckBox)
+            if (source is ButtonBase or TextBoxBase or ComboBox or ComboBoxItem)
             {
                 return true;
             }
 
-            source = source is Visual ? VisualTreeHelper.GetParent(source) : LogicalTreeHelper.GetParent(source);
+            source = source is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(source)
+                : LogicalTreeHelper.GetParent(source);
         }
 
         return false;
     }
 
-    private void Publish() => FallbacksChanged?.Invoke(new BridgeFallbacks { Items = [.. _items] }.Normalized());
-
-    private void OnResetClick(object sender, RoutedEventArgs e)
+    private void Publish()
     {
-        if (!IsEnabled)
+        var updatedRule = new BridgeFallbackRule
         {
-            return;
-        }
+            PrimaryTimeoutSeconds = _primaryTimeoutSeconds,
+            Steps = [.. _steps],
+            EndAction = _endAction
+        }.Normalized(_primaryMode);
 
-        ResetRequested?.Invoke();
+        _allFallbacks = _allFallbacks.WithRule(_primaryMode, updatedRule);
+        FallbacksChanged?.Invoke(_allFallbacks);
+    }
+
+    private sealed record Choice<T>(T Value, string Label)
+    {
+        public override string ToString() => Label;
     }
 }

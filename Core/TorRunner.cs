@@ -47,11 +47,15 @@ public sealed partial class TorRunner : IAsyncDisposable
     private bool _stopRequested;
     private volatile int _lastReportedProgress = -1;
 
+    /// <summary>The effective bridge mode this Tor process was started with.</summary>
+    public BridgeMode EffectiveBridgeMode { get; private set; }
+
     public async Task StartAsync(
         SettingsValues settings,
         Binaries binaries,
         CancellationToken cancellationToken,
-        int fallbackAttempt = 0)
+        int fallbackAttempt = 0,
+        BridgeMode? explicitMode = null)
     {
         var torExe = binaries.Tor.Path;
 
@@ -72,8 +76,9 @@ public sealed partial class TorRunner : IAsyncDisposable
         var cookiePath = Path.Combine(AppPaths.TorData, "control_auth_cookie");
         TryDeleteStaleCookie(cookiePath);
 
-        var bridges = await BridgeProvider.ResolveAsync(settings, cancellationToken, fallbackAttempt).ConfigureAwait(false);
+        var bridges = await BridgeProvider.ResolveAsync(settings, cancellationToken, fallbackAttempt, explicitMode).ConfigureAwait(false);
         BridgeLines = bridges.Lines;
+        EffectiveBridgeMode = bridges.EffectiveMode;
         lock (_bridgeFailureGate)
         {
             _failedBridges.Clear();

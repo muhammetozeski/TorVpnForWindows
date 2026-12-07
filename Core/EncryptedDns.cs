@@ -24,17 +24,96 @@ public static class EncryptedDns
 {
     const bool IsLogEnabled = true;
     /// <summary>
-    /// Public resolvers, addressed numerically. Cloudflare answers the simple query form directly on
-    /// its addresses; Quad9 serves the same thing but refuses anything below HTTP/2, so the request
-    /// asks for that and falls back in order.
+    /// Public DNS-over-HTTPS resolvers whose TLS certificates carry their numeric IP in Subject
+    /// Alternative Name, ordered with Quad9 first and Cloudflare as last-resort fallback. All of
+    /// them speak standard RFC 8484 binary DNS wireformat (<c>application/dns-message</c>).
     /// </summary>
-    private static readonly string[] Resolvers = ["1.1.1.1", "1.0.0.1", "9.9.9.9"];
+    private static readonly string[] DefaultResolvers =
+    [
+        "9.9.9.9",
+        "149.112.112.112",
+        "9.9.9.11",
+        "149.112.112.11",
+        "9.9.9.10",
+        "149.112.112.10",
+        "1.1.1.1",
+        "1.0.0.1"
+    ];
+
+    private static readonly HashSet<string> KnownDohAddresses =
+        new(DefaultResolvers, StringComparer.Ordinal);
+
+    private static readonly HashSet<string> Quad9Addresses = new(StringComparer.Ordinal)
+    {
+        "9.9.9.9", "149.112.112.112", "9.9.9.11", "149.112.112.11", "9.9.9.10", "149.112.112.10"
+    };
 
     /// <summary>
-    /// The addresses the kill switch has to let through for any of this to work. Exposed so that
-    /// the permit and the resolver cannot drift apart: adding a resolver here adds its permit.
+    /// The addresses the kill switch has to let through for pre-Tor bridge hostname lookups.
+    /// Exposed so that the permit and the resolver cannot drift apart.
     /// </summary>
-    public static IReadOnlyList<string> ResolverAddresses => Resolvers;
+    public static IReadOnlyList<string> ResolverAddresses => DefaultResolvers;
+
+    /// <summary>
+    /// Orders the encrypted resolvers so any verified DoH server already configured on the
+    /// machine's active network adapter (for example Quad9 9.9.9.11 or Cloudflare 1.1.1.1) is
+    /// queried first, followed by the remaining fallbacks.
+    /// </summary>
+    public static IReadOnlyList<string> OrderedResolvers(IReadOnlyList<string>? upstreamDnsServers = null)
+    {
+        var upstream = upstreamDnsServers ?? NetworkProbe.GetUpstreamDnsServers();
+        var ordered = new List<string>(DefaultResolvers.Length);
+
+        foreach (var candidate in upstream)
+        {
+            if (KnownDohAddresses.Contains(candidate) && !ordered.Contains(candidate, StringComparer.Ordinal))
+            {
+                ordered.Add(candidate);
+            }
+        }
+
+        foreach (var fallback in DefaultResolvers)
+        {
+            if (!ordered.Contains(fallback, StringComparer.Ordinal))
+            {
+                ordered.Add(fallback);
+            }
+        }
+
+        return ordered;
+    }
+
+    /// <summary>
+    /// Picks the encrypted DoH server for excluded direct traffic, honouring the machine's
+    /// configured upstream DoH address (such as Quad9 9.9.9.11 or 9.9.9.9) before falling back.
+    /// </summary>
+    public static string SelectDirectResolver(IReadOnlyList<string> upstreamDnsServers) =>
+        OrderedResolvers(upstreamDnsServers)[0];
+
+    /// <summary>
+    /// Picks the encrypted DoH server used inside Tor (<c>tor-dns</c>). When the machine is
+    /// configured for Quad9 (including 9.9.9.11 ECS), 9.9.9.9 (no-ECS) is used inside Tor so exit
+    /// subnet metadata is not attached unnecessarily; when Cloudflare is explicitly configured on
+    /// the adapter, 1.1.1.1 is honoured.
+    /// </summary>
+    public static string SelectTorResolver(IReadOnlyList<string> upstreamDnsServers)
+    {
+        foreach (var candidate in upstreamDnsServers)
+        {
+            if (Quad9Addresses.Contains(candidate))
+            {
+                return "9.9.9.9";
+            }
+
+            if (string.Equals(candidate, "1.1.1.1", StringComparison.Ordinal) ||
+                string.Equals(candidate, "1.0.0.1", StringComparison.Ordinal))
+            {
+                return candidate;
+            }
+        }
+
+        return "9.9.9.9";
+    }
 
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
@@ -45,14 +124,17 @@ public static class EncryptedDns
     /// </summary>
     public static async Task<IReadOnlyList<IPAddress>> ResolveAsync(
         string hostname,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? upstreamDnsServers = null)
     {
         if (string.IsNullOrWhiteSpace(hostname))
         {
             return [];
         }
 
-        foreach (var resolver in Resolvers)
+        var resolvers = OrderedResolvers(upstreamDnsServers);
+
+        foreach (var resolver in resolvers)
         {
             try
             {
@@ -64,10 +146,11 @@ public static class EncryptedDns
 
                 if (addresses.Count > 0)
                 {
+                    Log($"Encrypted DNS: {hostname} resolved via {resolver} -> {string.Join(", ", addresses)}", isRun: IsLogEnabled);
                     return addresses;
                 }
 
-                Log($"Encrypted DNS: {resolver} returned no address for {hostname}", isRun: IsLogEnabled);
+                Log($"Encrypted DNS: {resolver} returned no A record for {hostname}", isRun: IsLogEnabled);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -87,6 +170,12 @@ public static class EncryptedDns
         string hostname,
         CancellationToken cancellationToken)
     {
+        var wireQuery = BuildWireQuery(hostname);
+        var base64Url = Convert.ToBase64String(wireQuery)
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+
         using var handler = new SocketsHttpHandler
         {
             // Nothing here should ever consult the ordinary resolver, and a proxy would be a second
@@ -100,64 +189,142 @@ public static class EncryptedDns
 
         using var request = new HttpRequestMessage(
             HttpMethod.Get,
-            $"https://{resolver}/dns-query?name={Uri.EscapeDataString(hostname)}&type=A")
+            $"https://{resolver}/dns-query?dns={base64Url}")
         {
             Version = HttpVersion.Version20,
             VersionPolicy = HttpVersionPolicy.RequestVersionOrLower
         };
 
-        request.Headers.Accept.ParseAdd("application/dns-json");
+        request.Headers.Accept.ParseAdd("application/dns-message");
 
         using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
-        var answer = await response.Content
-            .ReadFromJsonAsync<DnsJsonResponse>(cancellationToken)
-            .ConfigureAwait(false);
+        var payload = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        return ParseWireAnswerARecords(payload);
+    }
 
-        if (answer?.Answer is null)
+    /// <summary>Builds an RFC 1035 / RFC 8484 standard A-record query message (ID = 0 per RFC 8484 §4.1).</summary>
+    public static byte[] BuildWireQuery(string hostname)
+    {
+        var clean = hostname.Trim().TrimEnd('.');
+        var labels = clean.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (labels.Length == 0)
+        {
+            throw new ArgumentException("Hostname contains no DNS labels.", nameof(hostname));
+        }
+
+        using var buffer = new MemoryStream(64);
+        ReadOnlySpan<byte> header = [0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        buffer.Write(header);
+
+        var ascii = new System.Globalization.IdnMapping();
+        foreach (var rawLabel in labels)
+        {
+            var punycode = ascii.GetAscii(rawLabel);
+            var bytes = System.Text.Encoding.ASCII.GetBytes(punycode);
+            if (bytes.Length is 0 or > 63)
+            {
+                throw new ArgumentException($"Invalid DNS label length in '{hostname}'.", nameof(hostname));
+            }
+
+            buffer.WriteByte((byte)bytes.Length);
+            buffer.Write(bytes);
+        }
+
+        ReadOnlySpan<byte> tail = [0x00, 0x00, 0x01, 0x00, 0x01];
+        buffer.Write(tail);
+        return buffer.ToArray();
+    }
+
+    /// <summary>Extracts IPv4 A records (TYPE = 1, CLASS = 1, RDLENGTH = 4) from a DNS wireformat response.</summary>
+    public static IReadOnlyList<IPAddress> ParseWireAnswerARecords(ReadOnlySpan<byte> packet)
+    {
+        if (packet.Length < 12)
         {
             return [];
         }
 
-        var addresses = new List<IPAddress>();
-
-        foreach (var record in answer.Answer)
+        var rcode = packet[3] & 0x0F;
+        if (rcode != 0)
         {
-            // Type 1 is a plain address record. A name that is an alias for another answers with
-            // type 5 as well, and those entries carry a name rather than an address.
-            if (record.Type != 1 || string.IsNullOrWhiteSpace(record.Data))
-            {
-                continue;
-            }
-
-            if (IPAddress.TryParse(record.Data, out var address))
-            {
-                addresses.Add(address);
-            }
+            return [];
         }
 
-        return addresses;
+        var qdCount = (packet[4] << 8) | packet[5];
+        var anCount = (packet[6] << 8) | packet[7];
+        var offset = 12;
+
+        for (var q = 0; q < qdCount; q++)
+        {
+            if (!TrySkipName(packet, ref offset) || offset + 4 > packet.Length)
+            {
+                return [];
+            }
+
+            offset += 4;
+        }
+
+        var results = new List<IPAddress>();
+        for (var a = 0; a < anCount; a++)
+        {
+            if (!TrySkipName(packet, ref offset) || offset + 10 > packet.Length)
+            {
+                break;
+            }
+
+            var type = (packet[offset] << 8) | packet[offset + 1];
+            var dnsClass = (packet[offset + 2] << 8) | packet[offset + 3];
+            var rdLength = (packet[offset + 8] << 8) | packet[offset + 9];
+            offset += 10;
+
+            if (offset + rdLength > packet.Length)
+            {
+                break;
+            }
+
+            if (type == 1 && dnsClass == 1 && rdLength == 4)
+            {
+                results.Add(new IPAddress(packet.Slice(offset, 4)));
+            }
+
+            offset += rdLength;
+        }
+
+        return results;
     }
 
-    private sealed class DnsJsonResponse
+    private static bool TrySkipName(ReadOnlySpan<byte> packet, ref int offset)
     {
-        [System.Text.Json.Serialization.JsonPropertyName("Status")]
-        public int Status { get; set; }
+        var jumps = 0;
+        while (offset < packet.Length && jumps++ < 128)
+        {
+            var len = packet[offset];
+            if (len == 0)
+            {
+                offset++;
+                return true;
+            }
 
-        [System.Text.Json.Serialization.JsonPropertyName("Answer")]
-        public List<DnsJsonRecord>? Answer { get; set; }
-    }
+            if ((len & 0xC0) == 0xC0)
+            {
+                if (offset + 1 >= packet.Length)
+                {
+                    return false;
+                }
 
-    private sealed class DnsJsonRecord
-    {
-        [System.Text.Json.Serialization.JsonPropertyName("name")]
-        public string? Name { get; set; }
+                offset += 2;
+                return true;
+            }
 
-        [System.Text.Json.Serialization.JsonPropertyName("type")]
-        public int Type { get; set; }
+            if ((len & 0xC0) != 0 || offset + 1 + len > packet.Length)
+            {
+                return false;
+            }
 
-        [System.Text.Json.Serialization.JsonPropertyName("data")]
-        public string? Data { get; set; }
+            offset += 1 + len;
+        }
+
+        return false;
     }
 }

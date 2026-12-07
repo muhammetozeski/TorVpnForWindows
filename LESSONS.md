@@ -89,9 +89,12 @@ stalling Windows `Dnscache` (`svchost.exe`) even for tunnel-blacklisted applicat
 configuring `direct-dns` as plaintext UDP 53 exposed excluded-process lookups to hotspot/corporate
 gateways.
 
-**Fix:** route general DNS (`tor-dns`) over RFC 8484 DNS-over-HTTPS (`https://1.1.1.1/dns-query`)
-detoured through `tor-out` (`SocksPort`), route `.onion` and `.exit` suffixes to `onion-dns`
-(`127.0.0.1:DNSPort`), and configure `direct-dns` as DNS-over-HTTPS as well.
+**Fix:** route general DNS (`tor-dns`) over standard RFC 8484 DNS-over-HTTPS (`application/dns-message`,
+defaulting to Quad9 `9.9.9.9` inside Tor so exit subnet ECS is not sent unless Cloudflare is
+explicitly configured on the adapter), route `.onion` and `.exit` suffixes to `onion-dns`
+(`127.0.0.1:DNSPort`), and configure `direct-dns` + pre-Tor `EncryptedDns` to honour the adapter's
+configured DoH server (including Quad9 `9.9.9.11` / `149.112.112.11` / `9.9.9.9`, which return
+`HTTP 200` on RFC 8484 wireformat and `HTTP 400` on legacy `application/dns-json`).
 
 ## IP-addressed tunnel verification redirected to a hostname
 
@@ -171,10 +174,11 @@ switch and never connecting.
    `false` during `Preparing` and `Bootstrapping`, visually mimicking repeated connects and
    immediate disconnects on every retry cycle.
 
-**Fix:** rotate failed bridged attempts through `BridgeProvider.CandidateModes` following the
-profile's `BridgeFallbacks` drag-and-drop order and per-transport switches (defaulting to `Obfs4` ->
-`Meek` with `Mixed` fronts -> `Snowflake` -> `Custom`, never `BridgeMode.None`), abort `< 10%`
-attempts as soon as every configured bridge line fails to dial, remember the working fallback index
-until the network or settings change, compute `StallAllowance` from `tor.BridgeLines`, and keep
-`PowerToggle` in a steady amber `"Working"` state across all connecting/reconnecting states while
-showing session cards and green `SuccessBrush` strictly in `VpnState.Connected`.
+**Fix:** execute per-profile, per-primary-`BridgeMode` conditional `BridgeFallbackRule` chains
+(`PrimaryTimeoutSeconds` -> drag-and-drop timed `Steps` -> `BridgeFallbackEndAction` either
+restarting the chain from the primary selection or pinning a chosen transport indefinitely under
+resilience backoff, never `BridgeMode.None`), always return priority to the primary selection after a
+connected session later drops, abort `< 10%` attempts once every configured bridge line fails to
+dial, compute `StallAllowance` from `tor.BridgeLines`, log all UI render/button transitions, and
+keep `PowerToggle` in a steady amber `"Working"` state while showing green `SuccessBrush`, session
+cards, and a non-empty `MapCard` strictly in `VpnState.Connected`.

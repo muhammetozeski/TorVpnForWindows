@@ -109,10 +109,26 @@ internal static class Strings
         "meek, bağlantıyı bu sitenin adı altında kurar. Ağı izleyen taraf bu adı görür, Tor'a dair bir şey görmez. Karışık seçildiğinde her denemede sıra karışır.";
     public static string MeekFrontDefault = "Tor Project'in yayınladığı";
     public static string MeekFrontMixed = "Karışık";
-    public static string BridgeFallbackTitle = "Yedek köprü sırası";
+    public static string BridgeFallbackTitleFormat = "Koşullu geçiş kuralları ({0})";
     public static string BridgeFallbackHint =
-        "Seçili köprü bağlanamazsa açık olan yedekler yukarıdan aşağıya sırayla denenir. Sırayı değiştirmek için sürükleyin.";
+        "Seçili köprü süresinde bağlanamazsa açık adımlar sırayla denenir. Sıra için satırı sürükleyin.";
     public static string BridgeFallbackCustomEmpty = "(liste boş)";
+    public static string BridgeFallbackAddStep = "+ Adım";
+    public static string BridgeFallbackStartLabel = "Başlangıç";
+    public static string BridgeFallbackIfFailsSuffix = "sn bağlanamazsa ↓";
+    public static string BridgeFallbackSecondsUnit = "sn";
+    public static string BridgeFallbackEndLabel = "Sonunda";
+    public static string BridgeFallbackEndRestart = "VPN bağlantısını baştan başlat";
+    public static string BridgeFallbackEndStayFormat = "{0} üzerinde kal (sürekli dene)";
+    public static string BridgeDirectLabel = "Doğrudan Tor";
+    public static string PillPrimaryStepFormat = "{0}/{1} · {2}";
+    public static string PillFallbackStepFormat = "Yedek {0}/{1} · {2}";
+    public static string PillTerminalStayFormat = "Kalıcı · {0}";
+    public static string PillNextStepFormat = "Sıradaki: {0}";
+    public static string PillSecondsLeftFormat = "{0} sn";
+    public static string PillConnectedPrimaryFormat = "Köprü: {0}";
+    public static string PillConnectedFallbackFormat = "Yedek köprü: {0}";
+    public static string PillConnectedStayFormat = "Kalıcı yedek: {0}";
 
     // ---- settings: toggles ----
     public static string SettingKillSwitch = "Bağlantı düştüğünde interneti engelle";

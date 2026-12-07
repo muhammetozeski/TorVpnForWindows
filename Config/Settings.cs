@@ -15,10 +15,127 @@ public enum ProgramListMode { Off, Whitelist, Blacklist }
 [Flags]
 public enum SettingsEffect { None = 0, Language = 1, Internet = 2, Connection = 4, All = Language | Internet | Connection }
 
-/// <summary>One fallback bridge transport and whether it may be tried when the primary mode fails.</summary>
-public sealed record BridgeFallbackItem(BridgeMode Mode, bool Enabled = true);
+/// <summary>What to do once a primary bridge mode and all of its conditional fallback steps have timed out.</summary>
+public enum BridgeFallbackEndAction
+{
+    /// <summary>Restart the connection cycle from the selected primary bridge mode.</summary>
+    RestartChain,
 
-/// <summary>Ordered fallback bridge transports, compared by value across profile transactions.</summary>
+    /// <summary>Stay on obfs4 indefinitely, retrying under standard resilience backoff.</summary>
+    StayObfs4,
+
+    /// <summary>Stay on meek indefinitely, retrying under standard resilience backoff.</summary>
+    StayMeek,
+
+    /// <summary>Stay on Snowflake indefinitely, retrying under standard resilience backoff.</summary>
+    StaySnowflake,
+
+    /// <summary>Stay on the custom bridge list indefinitely, retrying under standard resilience backoff.</summary>
+    StayCustom
+}
+
+/// <summary>One timed fallback step in a primary bridge mode's conditional rule chain.</summary>
+public sealed record BridgeFallbackStep(BridgeMode Mode, int TimeoutSeconds = 60, bool Enabled = true)
+{
+    public const int MinTimeoutSeconds = 10;
+    public const int MaxTimeoutSeconds = 3600;
+
+    internal BridgeFallbackStep Normalized() => new(
+        BridgeFallbacks.SupportedModes.Contains(Mode) ? Mode : BridgeMode.Obfs4,
+        Math.Clamp(TimeoutSeconds, MinTimeoutSeconds, MaxTimeoutSeconds),
+        Enabled);
+}
+
+/// <summary>
+/// Per-selection conditional rule chain: try the selected primary bridge for
+/// <see cref="PrimaryTimeoutSeconds"/>, then each enabled step in <see cref="Steps"/> for its own
+/// duration, and finally apply <see cref="EndAction"/>.
+/// </summary>
+public sealed record BridgeFallbackRule
+{
+    public const int MaxSteps = 8;
+
+    public int PrimaryTimeoutSeconds { get; init; } = 45;
+    public ImmutableArray<BridgeFallbackStep> Steps { get; init; } = [];
+    public BridgeFallbackEndAction EndAction { get; init; } = BridgeFallbackEndAction.RestartChain;
+
+    public static int DefaultTimeoutFor(BridgeMode mode) => mode switch
+    {
+        BridgeMode.Custom => 25,
+        BridgeMode.Obfs4 => 45,
+        BridgeMode.Meek => 60,
+        BridgeMode.Snowflake => 90,
+        _ => 45
+    };
+
+    public static BridgeFallbackRule DefaultFor(BridgeMode primary)
+    {
+        var primaryMode = BridgeFallbacks.SupportedModes.Contains(primary) ? primary : BridgeMode.Obfs4;
+        var steps = BridgeFallbacks.SupportedModes
+            .Where(mode => mode != primaryMode)
+            .Select(mode => new BridgeFallbackStep(mode, DefaultTimeoutFor(mode), Enabled: true))
+            .ToImmutableArray();
+
+        return new BridgeFallbackRule
+        {
+            PrimaryTimeoutSeconds = DefaultTimeoutFor(primaryMode),
+            Steps = steps,
+            EndAction = BridgeFallbackEndAction.RestartChain
+        };
+    }
+
+    internal BridgeFallbackRule Normalized(BridgeMode primary)
+    {
+        var timeout = Math.Clamp(PrimaryTimeoutSeconds, BridgeFallbackStep.MinTimeoutSeconds, BridgeFallbackStep.MaxTimeoutSeconds);
+        var end = Enum.IsDefined(EndAction) ? EndAction : BridgeFallbackEndAction.RestartChain;
+
+        ImmutableArray<BridgeFallbackStep> steps;
+        if (Steps.IsDefault)
+        {
+            steps = DefaultFor(primary).Steps;
+        }
+        else
+        {
+            steps = [.. Steps
+                .Where(step => step is not null && BridgeFallbacks.SupportedModes.Contains(step.Mode))
+                .Take(MaxSteps)
+                .Select(step => step.Normalized())];
+        }
+
+        return new BridgeFallbackRule
+        {
+            PrimaryTimeoutSeconds = timeout,
+            Steps = steps,
+            EndAction = end
+        };
+    }
+
+    public bool Equals(BridgeFallbackRule? other)
+    {
+        if (ReferenceEquals(this, other)) return true;
+        if (other is null) return false;
+        var a = Steps.IsDefault ? ImmutableArray<BridgeFallbackStep>.Empty : Steps;
+        var b = other.Steps.IsDefault ? ImmutableArray<BridgeFallbackStep>.Empty : other.Steps;
+        return PrimaryTimeoutSeconds == other.PrimaryTimeoutSeconds &&
+               EndAction == other.EndAction &&
+               a.SequenceEqual(b);
+    }
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(PrimaryTimeoutSeconds);
+        hash.Add(EndAction);
+        if (!Steps.IsDefault)
+        {
+            foreach (var step in Steps) hash.Add(step);
+        }
+
+        return hash.ToHashCode();
+    }
+}
+
+/// <summary>Selection-specific fallback rule chains owned by one profile, compared by value.</summary>
 public sealed record BridgeFallbacks
 {
     public static readonly ImmutableArray<BridgeMode> SupportedModes =
@@ -26,54 +143,64 @@ public sealed record BridgeFallbacks
 
     public static BridgeFallbacks Default { get; } = new()
     {
-        Items = [.. SupportedModes.Select(mode => new BridgeFallbackItem(mode, Enabled: true))]
+        Custom = BridgeFallbackRule.DefaultFor(BridgeMode.Custom),
+        Obfs4 = BridgeFallbackRule.DefaultFor(BridgeMode.Obfs4),
+        Meek = BridgeFallbackRule.DefaultFor(BridgeMode.Meek),
+        Snowflake = BridgeFallbackRule.DefaultFor(BridgeMode.Snowflake)
     };
 
-    public ImmutableArray<BridgeFallbackItem> Items { get; init; } =
-        [.. SupportedModes.Select(mode => new BridgeFallbackItem(mode, Enabled: true))];
+    public BridgeFallbackRule? Custom { get; init; }
+    public BridgeFallbackRule? Obfs4 { get; init; }
+    public BridgeFallbackRule? Meek { get; init; }
+    public BridgeFallbackRule? Snowflake { get; init; }
 
-    internal BridgeFallbacks Normalized()
+    public BridgeFallbackRule RuleFor(BridgeMode primary) => primary switch
     {
-        var seen = new HashSet<BridgeMode>();
-        var list = new List<BridgeFallbackItem>(SupportedModes.Length);
+        BridgeMode.Custom => (Custom ?? BridgeFallbackRule.DefaultFor(BridgeMode.Custom)).Normalized(BridgeMode.Custom),
+        BridgeMode.Obfs4 => (Obfs4 ?? BridgeFallbackRule.DefaultFor(BridgeMode.Obfs4)).Normalized(BridgeMode.Obfs4),
+        BridgeMode.Meek => (Meek ?? BridgeFallbackRule.DefaultFor(BridgeMode.Meek)).Normalized(BridgeMode.Meek),
+        BridgeMode.Snowflake => (Snowflake ?? BridgeFallbackRule.DefaultFor(BridgeMode.Snowflake)).Normalized(BridgeMode.Snowflake),
+        _ => BridgeFallbackRule.DefaultFor(BridgeMode.Obfs4)
+    };
 
-        if (!Items.IsDefault)
+    public BridgeFallbacks WithRule(BridgeMode primary, BridgeFallbackRule rule)
+    {
+        var normalized = Normalized();
+        var clean = rule.Normalized(primary);
+        return primary switch
         {
-            foreach (var item in Items)
-            {
-                if (item is not null && SupportedModes.Contains(item.Mode) && seen.Add(item.Mode))
-                {
-                    list.Add(new BridgeFallbackItem(item.Mode, item.Enabled));
-                }
-            }
-        }
-
-        foreach (var mode in SupportedModes)
-        {
-            if (seen.Add(mode))
-            {
-                list.Add(new BridgeFallbackItem(mode, Enabled: true));
-            }
-        }
-
-        return new BridgeFallbacks { Items = [.. list] };
+            BridgeMode.Custom => normalized with { Custom = clean },
+            BridgeMode.Obfs4 => normalized with { Obfs4 = clean },
+            BridgeMode.Meek => normalized with { Meek = clean },
+            BridgeMode.Snowflake => normalized with { Snowflake = clean },
+            _ => normalized
+        };
     }
+
+    internal BridgeFallbacks Normalized() => new()
+    {
+        Custom = RuleFor(BridgeMode.Custom),
+        Obfs4 = RuleFor(BridgeMode.Obfs4),
+        Meek = RuleFor(BridgeMode.Meek),
+        Snowflake = RuleFor(BridgeMode.Snowflake)
+    };
 
     public bool Equals(BridgeFallbacks? other)
     {
         if (ReferenceEquals(this, other)) return true;
         if (other is null) return false;
-        var a = Items.IsDefault ? Default.Items : Items;
-        var b = other.Items.IsDefault ? Default.Items : other.Items;
-        return a.SequenceEqual(b);
+        var a = Normalized();
+        var b = other.Normalized();
+        return Equals(a.Custom, b.Custom) &&
+               Equals(a.Obfs4, b.Obfs4) &&
+               Equals(a.Meek, b.Meek) &&
+               Equals(a.Snowflake, b.Snowflake);
     }
 
     public override int GetHashCode()
     {
-        var items = Items.IsDefault ? Default.Items : Items;
-        var hash = new HashCode();
-        foreach (var item in items) hash.Add(item);
-        return hash.ToHashCode();
+        var n = Normalized();
+        return HashCode.Combine(n.Custom, n.Obfs4, n.Meek, n.Snowflake);
     }
 }
 

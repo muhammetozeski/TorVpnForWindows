@@ -4,12 +4,63 @@
     <Border Style="{StaticResource Card}">
         <StackPanel>
             <DockPanel>
-                <Button x:Name="ResetButton" DockPanel.Dock="Right" HorizontalAlignment="Right"
-                        Style="{StaticResource SettingResetButton}" Click="OnResetClick" />
-                <TextBlock x:Name="TitleText" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="AddStepButton" Padding="9,3" FontSize="11.5" Click="OnAddStepClick" />
+                    <Button x:Name="ResetButton" Style="{StaticResource SettingResetButton}" Click="OnResetClick" />
+                </StackPanel>
+                <TextBlock x:Name="TitleText" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap" />
             </DockPanel>
+
             <TextBlock x:Name="HintText" Style="{StaticResource Muted}" Margin="0,4,0,0" />
-            <StackPanel x:Name="RowsPanel" Margin="0,10,0,0" />
+
+            <!-- Pinned Step 0: Selected primary bridge and its timeout -->
+            <Border Background="{StaticResource SurfaceRaisedBrush}"
+                    BorderBrush="{StaticResource BorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="7"
+                    Padding="10,7"
+                    Margin="0,10,0,6">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="PrimaryBadgeText" Grid.Column="0"
+                               Foreground="{StaticResource AccentBrush}"
+                               FontWeight="SemiBold" FontSize="11.5"
+                               VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBlock x:Name="PrimaryModeText" Grid.Column="1"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBox x:Name="PrimaryTimeoutBox" Grid.Column="2"
+                             Width="48" Padding="6,3" Margin="8,0,6,0"
+                             HorizontalContentAlignment="Center"
+                             LostFocus="OnPrimaryTimeoutLostFocus"
+                             KeyDown="OnPrimaryTimeoutKeyDown" />
+                    <TextBlock x:Name="PrimarySuffixText" Grid.Column="3"
+                               Style="{StaticResource Muted}" FontSize="11.5"
+                               VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <!-- Draggable else-if fallback steps -->
+            <StackPanel x:Name="RowsPanel" />
+
+            <!-- Terminal action once all steps time out -->
+            <Grid Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="EndActionLabel" Grid.Column="0"
+                           Style="{StaticResource Muted}" FontWeight="SemiBold"
+                           VerticalAlignment="Center" Margin="0,0,10,0" />
+                <ComboBox x:Name="EndActionCombo" Grid.Column="1"
+                          SelectionChanged="OnEndActionChanged" />
+            </Grid>
         </StackPanel>
     </Border>
 </UserControl>
