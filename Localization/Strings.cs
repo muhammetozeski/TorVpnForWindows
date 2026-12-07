@@ -109,6 +109,10 @@ internal static class Strings
         "meek, bağlantıyı bu sitenin adı altında kurar. Ağı izleyen taraf bu adı görür, Tor'a dair bir şey görmez. Karışık seçildiğinde her denemede sıra karışır.";
     public static string MeekFrontDefault = "Tor Project'in yayınladığı";
     public static string MeekFrontMixed = "Karışık";
+    public static string BridgeFallbackTitle = "Yedek köprü sırası";
+    public static string BridgeFallbackHint =
+        "Seçili köprü bağlanamazsa açık olan yedekler yukarıdan aşağıya sırayla denenir. Sırayı değiştirmek için sürükleyin.";
+    public static string BridgeFallbackCustomEmpty = "(liste boş)";
 
     // ---- settings: toggles ----
     public static string SettingKillSwitch = "Bağlantı düştüğünde interneti engelle";

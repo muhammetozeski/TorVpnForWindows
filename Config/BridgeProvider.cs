@@ -61,7 +61,8 @@ public static class BridgeProvider
     /// compiled-in list, which is what it is for.
     /// </summary>
     /// <summary>
-    /// Ordered bridge modes to try across consecutive bootstrap failures. When bridges are enabled,
+    /// Ordered bridge modes to try across consecutive bootstrap failures, following the user's
+    /// configured <see cref="BridgeFallbacks"/> order and switches. When bridges are enabled,
     /// <see cref="BridgeMode.None"/> is never included so a failed bridge never leaks a direct Tor
     /// connection.
     /// </summary>
@@ -72,14 +73,25 @@ public static class BridgeProvider
             return [BridgeMode.None];
         }
 
-        var modes = new List<BridgeMode>(4) { settings.BridgeMode };
+        var hasCustomLines = !settings.CustomBridges.IsDefault &&
+            settings.CustomBridges.Any(line => !string.IsNullOrWhiteSpace(line) && !line.TrimStart().StartsWith('#'));
 
-        foreach (var fallback in new[] { BridgeMode.Snowflake, BridgeMode.Meek, BridgeMode.Obfs4 })
+        var modes = new List<BridgeMode>(4) { settings.BridgeMode };
+        var fallbacks = (settings.BridgeFallbacks ?? BridgeFallbacks.Default).Normalized();
+
+        foreach (var item in fallbacks.Items)
         {
-            if (!modes.Contains(fallback))
+            if (!item.Enabled || item.Mode == BridgeMode.None || modes.Contains(item.Mode))
             {
-                modes.Add(fallback);
+                continue;
             }
+
+            if (item.Mode == BridgeMode.Custom && !hasCustomLines)
+            {
+                continue;
+            }
+
+            modes.Add(item.Mode);
         }
 
         return modes;

@@ -171,9 +171,9 @@ internal static class Program
             CustomBridges = ["webtunnel [2001:db8::1]:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example/path ver=0.0.2"]
         };
         var candidates = BridgeProvider.CandidateModes(custom);
-        Check(candidates.SequenceEqual([BridgeMode.Custom, BridgeMode.Snowflake, BridgeMode.Meek, BridgeMode.Obfs4]) &&
+        Check(candidates.SequenceEqual([BridgeMode.Custom, BridgeMode.Obfs4, BridgeMode.Meek, BridgeMode.Snowflake]) &&
               !candidates.Contains(BridgeMode.None),
-            "Custom bridge failover rotates through Snowflake, Meek, and Obfs4 without ever falling back to unbridged Tor");
+            "Default custom bridge failover rotates through Obfs4, Meek, and Snowflake without ever falling back to unbridged Tor");
 
         var attempt0 = BridgeProvider.ResolveAsync(custom, CancellationToken.None, fallbackAttempt: 0).GetAwaiter().GetResult();
         var attempt1 = BridgeProvider.ResolveAsync(custom, CancellationToken.None, fallbackAttempt: 1).GetAwaiter().GetResult();
@@ -183,17 +183,37 @@ internal static class Program
 
         Check(attempt0.EffectiveMode == BridgeMode.Custom && attempt0.Lines.Count == 1 && attempt0.Lines[0].StartsWith("webtunnel ", StringComparison.Ordinal),
             "First attempt uses the user's configured custom bridges");
-        Check(attempt1.EffectiveMode == BridgeMode.Snowflake && attempt1.Lines.All(l => l.StartsWith("snowflake ", StringComparison.OrdinalIgnoreCase)),
-            "Second attempt falls back to Snowflake bridges when custom bridges fail");
+        Check(attempt1.EffectiveMode == BridgeMode.Obfs4 && attempt1.Lines.All(l => l.StartsWith("obfs4 ", StringComparison.OrdinalIgnoreCase)),
+            "Second attempt falls back to Obfs4 bridges by default when custom bridges fail");
         Check(attempt2.EffectiveMode == BridgeMode.Meek && attempt2.Lines.All(l => l.Contains("targets=", StringComparison.Ordinal)),
             "Third attempt falls back to Meek with shuffled mixed fronts");
-        Check(attempt3.EffectiveMode == BridgeMode.Obfs4 && attempt3.Lines.All(l => l.StartsWith("obfs4 ", StringComparison.OrdinalIgnoreCase)),
-            "Fourth attempt falls back to Obfs4 bridges");
+        Check(attempt3.EffectiveMode == BridgeMode.Snowflake && attempt3.Lines.All(l => l.StartsWith("snowflake ", StringComparison.OrdinalIgnoreCase)),
+            "Fourth attempt falls back to Snowflake bridges");
         Check(attempt4.EffectiveMode == BridgeMode.Custom,
             "Full fallback cycle wraps back to re-check the user's primary custom bridges");
 
+        var reordered = custom with
+        {
+            BridgeFallbacks = new BridgeFallbacks
+            {
+                Items =
+                [
+                    new BridgeFallbackItem(BridgeMode.Meek, Enabled: true),
+                    new BridgeFallbackItem(BridgeMode.Obfs4, Enabled: true),
+                    new BridgeFallbackItem(BridgeMode.Snowflake, Enabled: false),
+                    new BridgeFallbackItem(BridgeMode.Custom, Enabled: true)
+                ]
+            }
+        };
+        Check(BridgeProvider.CandidateModes(reordered).SequenceEqual([BridgeMode.Custom, BridgeMode.Meek, BridgeMode.Obfs4]),
+            "User-reordered fallback list honours drag-and-drop priority and skips disabled transports such as Snowflake");
+
+        var obfs4WithoutCustomLines = new SettingsValues { BridgeMode = BridgeMode.Obfs4, CustomBridges = [] };
+        Check(BridgeProvider.CandidateModes(obfs4WithoutCustomLines).SequenceEqual([BridgeMode.Obfs4, BridgeMode.Meek, BridgeMode.Snowflake]),
+            "Fallback candidate list omits Custom when no custom bridge lines are configured");
+
         Check(VpnService.StallAllowance(attempt0.Lines) == TimeSpan.FromSeconds(30) &&
-              VpnService.StallAllowance(attempt1.Lines) == TimeSpan.FromSeconds(90) &&
+              VpnService.StallAllowance(attempt3.Lines) == TimeSpan.FromSeconds(90) &&
               VpnService.StallAllowance(attempt2.Lines) == TimeSpan.FromSeconds(45),
             "Stall allowance follows the active attempt's transport lines rather than the static profile setting");
 

@@ -15,6 +15,68 @@ public enum ProgramListMode { Off, Whitelist, Blacklist }
 [Flags]
 public enum SettingsEffect { None = 0, Language = 1, Internet = 2, Connection = 4, All = Language | Internet | Connection }
 
+/// <summary>One fallback bridge transport and whether it may be tried when the primary mode fails.</summary>
+public sealed record BridgeFallbackItem(BridgeMode Mode, bool Enabled = true);
+
+/// <summary>Ordered fallback bridge transports, compared by value across profile transactions.</summary>
+public sealed record BridgeFallbacks
+{
+    public static readonly ImmutableArray<BridgeMode> SupportedModes =
+        [BridgeMode.Obfs4, BridgeMode.Meek, BridgeMode.Snowflake, BridgeMode.Custom];
+
+    public static BridgeFallbacks Default { get; } = new()
+    {
+        Items = [.. SupportedModes.Select(mode => new BridgeFallbackItem(mode, Enabled: true))]
+    };
+
+    public ImmutableArray<BridgeFallbackItem> Items { get; init; } =
+        [.. SupportedModes.Select(mode => new BridgeFallbackItem(mode, Enabled: true))];
+
+    internal BridgeFallbacks Normalized()
+    {
+        var seen = new HashSet<BridgeMode>();
+        var list = new List<BridgeFallbackItem>(SupportedModes.Length);
+
+        if (!Items.IsDefault)
+        {
+            foreach (var item in Items)
+            {
+                if (item is not null && SupportedModes.Contains(item.Mode) && seen.Add(item.Mode))
+                {
+                    list.Add(new BridgeFallbackItem(item.Mode, item.Enabled));
+                }
+            }
+        }
+
+        foreach (var mode in SupportedModes)
+        {
+            if (seen.Add(mode))
+            {
+                list.Add(new BridgeFallbackItem(mode, Enabled: true));
+            }
+        }
+
+        return new BridgeFallbacks { Items = [.. list] };
+    }
+
+    public bool Equals(BridgeFallbacks? other)
+    {
+        if (ReferenceEquals(this, other)) return true;
+        if (other is null) return false;
+        var a = Items.IsDefault ? Default.Items : Items;
+        var b = other.Items.IsDefault ? Default.Items : other.Items;
+        return a.SequenceEqual(b);
+    }
+
+    public override int GetHashCode()
+    {
+        var items = Items.IsDefault ? Default.Items : Items;
+        var hash = new HashCode();
+        foreach (var item in items) hash.Add(item);
+        return hash.ToHashCode();
+    }
+}
+
 /// <summary>An immutable pair of exact executable-path lists.</summary>
 public sealed record ProgramLists
 {
@@ -53,6 +115,7 @@ public record SettingsValues
     public BridgeMode BridgeMode { get; init; }
     public string? MeekFront { get; init; }
     public ImmutableArray<string> CustomBridges { get; init; } = [];
+    public BridgeFallbacks BridgeFallbacks { get; init; } = BridgeFallbacks.Default;
     public bool KillSwitch { get; init; } = true;
     public bool StrictRoute { get; init; } = true;
     public bool AllowLan { get; init; } = true;
@@ -82,6 +145,7 @@ public record SettingsValues
             BridgeMode = Enum.IsDefined(BridgeMode) ? BridgeMode : defaults.BridgeMode,
             CustomBridges = CustomBridges.IsDefault ? [] : [.. CustomBridges.Select(line => line?.Trim() ?? string.Empty)
                 .Where(line => line.Length > 0 && !line.StartsWith('#'))],
+            BridgeFallbacks = (BridgeFallbacks ?? BridgeFallbacks.Default).Normalized(),
             InternetLists = (InternetLists ?? new()).Normalized(),
             TunnelLists = (TunnelLists ?? new()).Normalized(),
             Mtu = Mtu is >= 576 and <= 9000 ? Mtu : defaults.Mtu,
@@ -159,6 +223,7 @@ public static class SettingDefinitions
     public static readonly SettingDefinition<BridgeMode> BridgeMode = new(v => v.BridgeMode, (v, x) => v with { BridgeMode = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<string?> MeekFront = new(v => v.MeekFront, (v, x) => v with { MeekFront = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<ImmutableArray<string>> CustomBridges = new(v => v.CustomBridges, (v, x) => v with { CustomBridges = x }, SettingsEffect.Connection, false);
+    public static readonly SettingDefinition<BridgeFallbacks> BridgeFallbacks = new(v => v.BridgeFallbacks, (v, x) => v with { BridgeFallbacks = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<bool> KillSwitch = new(v => v.KillSwitch, (v, x) => v with { KillSwitch = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<bool> StrictRoute = new(v => v.StrictRoute, (v, x) => v with { StrictRoute = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<bool> AllowLan = new(v => v.AllowLan, (v, x) => v with { AllowLan = x }, SettingsEffect.Connection);

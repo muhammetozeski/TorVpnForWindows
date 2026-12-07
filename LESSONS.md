@@ -171,9 +171,10 @@ switch and never connecting.
    `false` during `Preparing` and `Bootstrapping`, visually mimicking repeated connects and
    immediate disconnects on every retry cycle.
 
-**Fix:** rotate failed bridged attempts through `BridgeProvider.CandidateModes` (`Snowflake` ->
-`Meek` with `Mixed` fronts -> `Obfs4`, never `BridgeMode.None`), abort `< 10%` attempts as soon as
-every configured bridge line fails to dial, remember the working fallback index until the network or
-settings change, compute `StallAllowance` from `tor.BridgeLines`, and keep `PowerToggle` in a steady
-amber `"Working"` state across all connecting/reconnecting states while showing session cards and
-green `SuccessBrush` strictly in `VpnState.Connected`.
+**Fix:** rotate failed bridged attempts through `BridgeProvider.CandidateModes` following the
+profile's `BridgeFallbacks` drag-and-drop order and per-transport switches (defaulting to `Obfs4` ->
+`Meek` with `Mixed` fronts -> `Snowflake` -> `Custom`, never `BridgeMode.None`), abort `< 10%`
+attempts as soon as every configured bridge line fails to dial, remember the working fallback index
+until the network or settings change, compute `StallAllowance` from `tor.BridgeLines`, and keep
+`PowerToggle` in a steady amber `"Working"` state across all connecting/reconnecting states while
+showing session cards and green `SuccessBrush` strictly in `VpnState.Connected`.

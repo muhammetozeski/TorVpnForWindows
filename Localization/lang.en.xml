@@ -82,6 +82,9 @@
   <s name="MeekFrontHint">meek opens the connection under this site's name. Anyone watching the network sees that name and nothing about Tor. Mixed shuffles the order on every attempt.</s>
   <s name="MeekFrontDefault">As published by the Tor Project</s>
   <s name="MeekFrontMixed">Mixed</s>
+  <s name="BridgeFallbackTitle">Fallback bridge order</s>
+  <s name="BridgeFallbackHint">If the selected bridge cannot connect, enabled fallbacks are tried from top to bottom. Drag to reorder.</s>
+  <s name="BridgeFallbackCustomEmpty">(list empty)</s>
 
   <s name="SettingKillSwitch">Block the internet when the connection drops</s>
   <s name="SettingKillSwitchHint">While there is no Tor connection the whole internet stays blocked, and it stays blocked when the network comes back until Tor is connected again.</s>

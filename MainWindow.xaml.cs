@@ -40,6 +40,8 @@ public partial class MainWindow : Window
 
         InternetListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.InternetLists, lists));
         TunnelListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunnelLists, lists));
+        BridgeFallbacksCardControl.FallbacksChanged += fallbacks => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeFallbacks, fallbacks));
+        BridgeFallbacksCardControl.ResetRequested += () => _ = RunUserActionAsync(() => _settings.ResetSetting(SettingDefinitions.BridgeFallbacks));
 
         foreach (var entry in Logger.Snapshot())
         {
@@ -147,6 +149,8 @@ public partial class MainWindow : Window
             Strings.ListWindowTunnelWhiteHint,
             Strings.ListWindowTunnelBlack,
             Strings.ListWindowTunnelBlackHint));
+
+        BridgeFallbacksCardControl.ApplyStrings();
 
         AutoConnectLabel.Text = Strings.SettingAutoConnect;
         MinimizeToTrayLabel.Text = Strings.SettingMinimizeToTray;
@@ -256,6 +260,10 @@ public partial class MainWindow : Window
 
             MeekFrontPanel.Visibility =
                 _settings.Values.BridgeMode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
+
+            BridgeFallbacksCardControl.Visibility =
+                _settings.Values.BridgeMode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
+            BridgeFallbacksCardControl.Bind(_settings.Values);
 
             InternetListsCard.Bind(_settings.Values.InternetLists);
             TunnelListsCard.Bind(_settings.Values.TunnelLists);
@@ -596,6 +604,7 @@ public partial class MainWindow : Window
             _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeMode, mode));
             CustomBridgePanel.Visibility = mode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
             MeekFrontPanel.Visibility = mode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
+            BridgeFallbacksCardControl.Visibility = mode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
 
         }
     }
