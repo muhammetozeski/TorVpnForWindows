@@ -41,10 +41,17 @@ public sealed partial class TorRunner : IAsyncDisposable
     /// <summary>Raised when tor.exe exits without being asked to.</summary>
     public event Action<int>? Exited;
 
+    private readonly Lock _bridgeFailureGate = new();
+    private readonly HashSet<string> _failedBridges = new(StringComparer.OrdinalIgnoreCase);
+    private TaskCompletionSource<string>? _earlyBridgeFailure;
     private bool _stopRequested;
-    private int _lastReportedProgress = -1;
+    private volatile int _lastReportedProgress = -1;
 
-    public async Task StartAsync(SettingsValues settings, Binaries binaries, CancellationToken cancellationToken)
+    public async Task StartAsync(
+        SettingsValues settings,
+        Binaries binaries,
+        CancellationToken cancellationToken,
+        int fallbackAttempt = 0)
     {
         var torExe = binaries.Tor.Path;
 
@@ -65,12 +72,17 @@ public sealed partial class TorRunner : IAsyncDisposable
         var cookiePath = Path.Combine(AppPaths.TorData, "control_auth_cookie");
         TryDeleteStaleCookie(cookiePath);
 
-        var bridges = await BridgeProvider.ResolveAsync(settings, cancellationToken).ConfigureAwait(false);
+        var bridges = await BridgeProvider.ResolveAsync(settings, cancellationToken, fallbackAttempt).ConfigureAwait(false);
         BridgeLines = bridges.Lines;
+        lock (_bridgeFailureGate)
+        {
+            _failedBridges.Clear();
+            _earlyBridgeFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
 
         if (bridges.Lines.Count > 0)
         {
-            Log($"Using {bridges.Lines.Count} bridge line(s), source: {bridges.Origin}", isRun: IsLogEnabled);
+            Log($"Using {bridges.Lines.Count} bridge line(s) ({bridges.EffectiveMode}), source: {bridges.Origin}", isRun: IsLogEnabled);
 
             // The names in these lines are looked up before Tor exists, so the lookup cannot go
             // through Tor and would otherwise be a plaintext question naming something from the
@@ -158,14 +170,27 @@ public sealed partial class TorRunner : IAsyncDisposable
 
             // Tor occasionally finishes without a final event reaching us; poll as a backstop
             // rather than waiting forever on an event that already fired.
+            var earlyFailure = _earlyBridgeFailure?.Task;
             while (!completion.Task.IsCompleted)
             {
-                var finished = await Task.WhenAny(completion.Task, Task.Delay(2000, cancellationToken))
-                    .ConfigureAwait(false);
+                var finished = earlyFailure is not null
+                    ? await Task.WhenAny(completion.Task, earlyFailure, Task.Delay(2000, cancellationToken)).ConfigureAwait(false)
+                    : await Task.WhenAny(completion.Task, Task.Delay(2000, cancellationToken)).ConfigureAwait(false);
 
                 if (finished == completion.Task)
                 {
                     break;
+                }
+
+                if (earlyFailure is not null && finished == earlyFailure)
+                {
+                    var reason = await earlyFailure.ConfigureAwait(false);
+                    if (_lastReportedProgress < 10)
+                    {
+                        throw new TimeoutException(reason);
+                    }
+
+                    earlyFailure = null;
                 }
 
                 if (_process is { HasExited: true })
@@ -372,7 +397,62 @@ public sealed partial class TorRunner : IAsyncDisposable
             var progress = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
             var summary = match.Groups[2].Success ? match.Groups[2].Value : string.Empty;
             ReportBootstrap(new BootstrapStatus(progress, string.Empty, summary));
+            return;
         }
+
+        NoteBridgeFailure(e.Data);
+    }
+
+    private void NoteBridgeFailure(string line)
+    {
+        var totalBridges = BridgeLines.Count;
+        if (totalBridges == 0 || _lastReportedProgress >= 10)
+        {
+            return;
+        }
+
+        if (line.Contains("(No running bridges)", StringComparison.OrdinalIgnoreCase))
+        {
+            _earlyBridgeFailure?.TrySetResult(
+                $"All {totalBridges} configured bridge(s) are unreachable (stuck at {Math.Max(0, _lastReportedProgress)}%).");
+            return;
+        }
+
+        var key = TryExtractFailedBridgeKey(line);
+        if (key is null)
+        {
+            return;
+        }
+
+        int failedCount;
+        lock (_bridgeFailureGate)
+        {
+            _failedBridges.Add(key);
+            failedCount = _failedBridges.Count;
+        }
+
+        if (failedCount >= totalBridges && _lastReportedProgress < 10)
+        {
+            _earlyBridgeFailure?.TrySetResult(
+                $"All {totalBridges} configured bridge(s) failed to connect (stuck at {Math.Max(0, _lastReportedProgress)}%).");
+        }
+    }
+
+    public static string? TryExtractFailedBridgeKey(string line)
+    {
+        var dial = DialFailurePattern().Match(line);
+        if (dial.Success)
+        {
+            return dial.Groups[1].Value;
+        }
+
+        var orConn = OrProxyFailurePattern().Match(line);
+        if (orConn.Success)
+        {
+            return orConn.Groups[1].Value;
+        }
+
+        return null;
     }
 
     private void OnExited(object? sender, EventArgs e)
@@ -417,4 +497,10 @@ public sealed partial class TorRunner : IAsyncDisposable
 
     [GeneratedRegex("SUMMARY=\"([^\"]*)\"")]
     private static partial Regex SummaryPattern();
+
+    [GeneratedRegex(@"error dialing\s+([^\s:]+:\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex DialFailurePattern();
+
+    [GeneratedRegex(@"unable to connect OR connection\b.*?\bwith\s+([^\s]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex OrProxyFailurePattern();
 }

@@ -113,19 +113,28 @@ public static class EntryNodeChecker
     /// </summary>
     public static string? FromBridgeLines(string fingerprint, IEnumerable<string> bridgeLines)
     {
+        string? unkeyedPlaceholder = null;
+
         foreach (var line in bridgeLines)
         {
             var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
-            if (!fields.Any(f => f.Equals(fingerprint, StringComparison.OrdinalIgnoreCase)))
-            {
-                continue;
-            }
-
-            // [transport] address:port fingerprint [arguments]
+            // [transport] address:port [fingerprint] [arguments]
             var hasTransport = fields.Length > 1 && !fields[0].Contains(':');
             var transport = hasTransport ? fields[0] : null;
             var address = hasTransport ? fields[1] : fields[0];
+
+            if (!fields.Any(f => f.Equals(fingerprint, StringComparison.OrdinalIgnoreCase)))
+            {
+                var hasAnyFingerprint = fields.Any(f => f.Length == 40 && f.All(Uri.IsHexDigit));
+                if (!hasAnyFingerprint && transport is not null &&
+                    PlaceholderTransports.Contains(transport, StringComparer.OrdinalIgnoreCase))
+                {
+                    unkeyedPlaceholder ??= transport.Replace("_lite", string.Empty, StringComparison.OrdinalIgnoreCase);
+                }
+
+                continue;
+            }
 
             if (transport is not null && PlaceholderTransports.Contains(transport, StringComparer.OrdinalIgnoreCase))
             {
@@ -135,7 +144,7 @@ public static class EntryNodeChecker
             return address;
         }
 
-        return null;
+        return unkeyedPlaceholder;
     }
 
     /// <summary>"IP:ORPort" from the "r" line of a network status entry.</summary>

@@ -22,6 +22,7 @@ internal static class Program
             Profiles(folder);
             if (settingsOnly) { Console.WriteLine("Settings verification passed."); return 0; }
             Routing(folder);
+            Bridges();
             Paths(folder);
             ConnectivityGuard(folder);
             Check(ControlCases.RunAsync(Path.Combine(folder, "control")).GetAwaiter().GetResult() == 0, "Control protocol and entry-address cases");
@@ -153,6 +154,57 @@ internal static class Program
                 Check(proc.ExitCode == 0, $"{mode}: sing-box check accepted generated configuration ({err.Trim()})");
             }
         }
+    }
+
+    /// <summary>Checks bridge fallback rotation, non-leaking bridge-only failover, early dial-failure parsing, and transport stall allowances.</summary>
+    static void Bridges()
+    {
+        var direct = new SettingsValues { BridgeMode = BridgeMode.None };
+        Check(BridgeProvider.CandidateModes(direct).SequenceEqual([BridgeMode.None]),
+            "Direct mode never switches to bridges implicitly");
+        Check(BridgeProvider.ResolveAsync(direct, CancellationToken.None, fallbackAttempt: 3).GetAwaiter().GetResult().Lines.Count == 0,
+            "Direct mode stays unbridged across retries");
+
+        var custom = new SettingsValues
+        {
+            BridgeMode = BridgeMode.Custom,
+            CustomBridges = ["webtunnel [2001:db8::1]:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example/path ver=0.0.2"]
+        };
+        var candidates = BridgeProvider.CandidateModes(custom);
+        Check(candidates.SequenceEqual([BridgeMode.Custom, BridgeMode.Snowflake, BridgeMode.Meek, BridgeMode.Obfs4]) &&
+              !candidates.Contains(BridgeMode.None),
+            "Custom bridge failover rotates through Snowflake, Meek, and Obfs4 without ever falling back to unbridged Tor");
+
+        var attempt0 = BridgeProvider.ResolveAsync(custom, CancellationToken.None, fallbackAttempt: 0).GetAwaiter().GetResult();
+        var attempt1 = BridgeProvider.ResolveAsync(custom, CancellationToken.None, fallbackAttempt: 1).GetAwaiter().GetResult();
+        var attempt2 = BridgeProvider.ResolveAsync(custom, CancellationToken.None, fallbackAttempt: 2).GetAwaiter().GetResult();
+        var attempt3 = BridgeProvider.ResolveAsync(custom, CancellationToken.None, fallbackAttempt: 3).GetAwaiter().GetResult();
+        var attempt4 = BridgeProvider.ResolveAsync(custom, CancellationToken.None, fallbackAttempt: 4).GetAwaiter().GetResult();
+
+        Check(attempt0.EffectiveMode == BridgeMode.Custom && attempt0.Lines.Count == 1 && attempt0.Lines[0].StartsWith("webtunnel ", StringComparison.Ordinal),
+            "First attempt uses the user's configured custom bridges");
+        Check(attempt1.EffectiveMode == BridgeMode.Snowflake && attempt1.Lines.All(l => l.StartsWith("snowflake ", StringComparison.OrdinalIgnoreCase)),
+            "Second attempt falls back to Snowflake bridges when custom bridges fail");
+        Check(attempt2.EffectiveMode == BridgeMode.Meek && attempt2.Lines.All(l => l.Contains("targets=", StringComparison.Ordinal)),
+            "Third attempt falls back to Meek with shuffled mixed fronts");
+        Check(attempt3.EffectiveMode == BridgeMode.Obfs4 && attempt3.Lines.All(l => l.StartsWith("obfs4 ", StringComparison.OrdinalIgnoreCase)),
+            "Fourth attempt falls back to Obfs4 bridges");
+        Check(attempt4.EffectiveMode == BridgeMode.Custom,
+            "Full fallback cycle wraps back to re-check the user's primary custom bridges");
+
+        Check(VpnService.StallAllowance(attempt0.Lines) == TimeSpan.FromSeconds(30) &&
+              VpnService.StallAllowance(attempt1.Lines) == TimeSpan.FromSeconds(90) &&
+              VpnService.StallAllowance(attempt2.Lines) == TimeSpan.FromSeconds(45),
+            "Stall allowance follows the active attempt's transport lines rather than the static profile setting");
+
+        Check(TorRunner.TryExtractFailedBridgeKey(
+                  "Dec 07 12:05:37.000 [err] Managed proxy \"lyrebird.exe\": Error dialing: error dialing bridge.example:443: dial tcp 192.0.2.10:443: connectex: timeout")
+              == "bridge.example:443",
+            "Lyrebird dial-error parser extracts distinct bridge endpoint");
+        Check(TorRunner.TryExtractFailedBridgeKey(
+                  "Dec 07 12:26:47.000 [warn] Proxy Client: unable to connect OR connection (handshaking (proxy)) with 45.145.95.6:27015 ID=<none> RSA_ID=C5B7CD6946FF10C5B3E89691A7D3F2C122D2117C")
+              == "45.145.95.6:27015",
+            "Tor OR proxy failure parser extracts distinct bridge endpoint");
     }
 
     static string? FindRepoSingBox()

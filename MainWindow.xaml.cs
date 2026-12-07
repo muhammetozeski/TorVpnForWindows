@@ -349,8 +349,11 @@ public partial class MainWindow : Window
     private void Render(VpnStatus status)
     {
         var connected = status.State == VpnState.Connected;
+        var working = status.State is VpnState.WaitingForNetwork or VpnState.Preparing
+            or VpnState.Bootstrapping or VpnState.EstablishingTunnel or VpnState.Interrupted;
 
-        PowerToggle.IsChecked = connected || status.State is VpnState.Interrupted or VpnState.WaitingForNetwork;
+        PowerToggle.IsChecked = connected || working;
+        PowerToggle.Tag = connected ? null : working ? "Working" : null;
 
         // Usable while a connection is being made, because a connect that is going nowhere is exactly
         // when it is pressed. Only the few seconds of an actual disconnect have nothing to cancel.
@@ -406,7 +409,7 @@ public partial class MainWindow : Window
             ? $"{status.BootstrapProgress}%  {status.BootstrapSummary}".TrimEnd()
             : string.Empty;
 
-        var showSession = connected || status.State == VpnState.Interrupted;
+        var showSession = connected;
         ExitCard.Visibility = showSession ? Visibility.Visible : Visibility.Collapsed;
         TrafficPanel.Visibility = showSession ? Visibility.Visible : Visibility.Collapsed;
         UdpNotice.Visibility = showSession ? Visibility.Visible : Visibility.Collapsed;

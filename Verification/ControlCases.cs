@@ -66,7 +66,8 @@ internal static class ControlCases
                 EntryNodeChecker.FromBridgeLines(Bridge, [$"snowflake 192.0.2.3:80 {Bridge} fingerprint={Bridge} url=https://x/"]) == "snowflake");
 
             Check("a meek bridge is shown as meek",
-                EntryNodeChecker.FromBridgeLines(Bridge, [$"meek_lite 192.0.2.20:80 {Bridge} url=https://x/ front=y"]) == "meek");
+                EntryNodeChecker.FromBridgeLines(Bridge, [$"meek_lite 192.0.2.20:80 {Bridge} url=https://x/ front=y"]) == "meek" &&
+                EntryNodeChecker.FromBridgeLines(Bridge, ["meek_lite 192.0.2.20:80 url=https://x/ front=y"]) == "meek");
 
             Check("a plain bridge line without a transport gives its address",
                 EntryNodeChecker.FromBridgeLines(Bridge, [$"86.94.218.55:9085 {Bridge}"]) == "86.94.218.55:9085");

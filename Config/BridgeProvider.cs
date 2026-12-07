@@ -19,7 +19,11 @@ public enum BridgeOrigin
     User
 }
 
-public sealed record BridgeSet(IReadOnlyList<string> Lines, BridgeOrigin Origin, DateTimeOffset? FetchedAt);
+public sealed record BridgeSet(
+    IReadOnlyList<string> Lines,
+    BridgeOrigin Origin,
+    DateTimeOffset? FetchedAt,
+    BridgeMode EffectiveMode = BridgeMode.None);
 
 /// <summary>
 /// Supplies the bridge lines Tor should use.
@@ -56,14 +60,47 @@ public static class BridgeProvider
     /// exists, and read from the cache here on the next run. A first run with no cache uses the
     /// compiled-in list, which is what it is for.
     /// </summary>
-    public static Task<BridgeSet> ResolveAsync(SettingsValues settings, CancellationToken cancellationToken)
+    /// <summary>
+    /// Ordered bridge modes to try across consecutive bootstrap failures. When bridges are enabled,
+    /// <see cref="BridgeMode.None"/> is never included so a failed bridge never leaks a direct Tor
+    /// connection.
+    /// </summary>
+    public static IReadOnlyList<BridgeMode> CandidateModes(SettingsValues settings)
     {
         if (settings.BridgeMode == BridgeMode.None)
         {
-            return Task.FromResult(new BridgeSet([], BridgeOrigin.User, null));
+            return [BridgeMode.None];
         }
 
-        if (settings.BridgeMode == BridgeMode.Custom)
+        var modes = new List<BridgeMode>(4) { settings.BridgeMode };
+
+        foreach (var fallback in new[] { BridgeMode.Snowflake, BridgeMode.Meek, BridgeMode.Obfs4 })
+        {
+            if (!modes.Contains(fallback))
+            {
+                modes.Add(fallback);
+            }
+        }
+
+        return modes;
+    }
+
+    public static Task<BridgeSet> ResolveAsync(
+        SettingsValues settings,
+        CancellationToken cancellationToken,
+        int fallbackAttempt = 0)
+    {
+        if (settings.BridgeMode == BridgeMode.None)
+        {
+            return Task.FromResult(new BridgeSet([], BridgeOrigin.User, null, BridgeMode.None));
+        }
+
+        var candidates = CandidateModes(settings);
+        var index = fallbackAttempt <= 0 ? 0 : fallbackAttempt % candidates.Count;
+        var selectedMode = candidates[index];
+        var isFallback = selectedMode != settings.BridgeMode;
+
+        if (selectedMode == BridgeMode.Custom)
         {
             var lines = settings.CustomBridges
                 .Select(line => line.Trim())
@@ -72,30 +109,40 @@ public static class BridgeProvider
 
             if (lines.Count == 0) throw new InvalidOperationException("Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
 
-            return Task.FromResult(new BridgeSet(lines, BridgeOrigin.User, null));
+            return Task.FromResult(new BridgeSet(lines, BridgeOrigin.User, null, BridgeMode.Custom));
         }
 
+        if (isFallback)
+        {
+            Log(
+                $"Primary {settings.BridgeMode} bridge(s) did not connect; falling back to {selectedMode} bridges",
+                isRun: IsLogEnabled);
+        }
+
+        // When falling back to meek from another mode (or retrying meek after a single front failed),
+        // hand lyrebird all verified fronts so a single blocked front does not stall the fallback.
+        var meekFront = isFallback || fallbackAttempt > 0 ? MeekFronts.Mixed : settings.MeekFront;
         var cache = ReadCache();
 
         if (cache is not null)
         {
-            var cached = Select(cache, settings.BridgeMode);
+            var cached = Select(cache, selectedMode);
             if (cached.Count > 0)
             {
                 var age = DateTimeOffset.UtcNow - cache.FetchedAt;
                 Log(
-                    $"Using cached built-in bridges from {cache.FetchedAt:yyyy-MM-dd HH:mm} UTC " +
+                    $"Using cached {selectedMode} bridges from {cache.FetchedAt:yyyy-MM-dd HH:mm} UTC " +
                     $"({age.TotalDays:0.#} day(s) old)", isRun: IsLogEnabled);
 
                 return Task.FromResult(
-                    new BridgeSet(WithChosenFront(cached, settings), BridgeOrigin.Cached, cache.FetchedAt));
+                    new BridgeSet(WithChosenFront(cached, selectedMode, meekFront), BridgeOrigin.Cached, cache.FetchedAt, selectedMode));
             }
         }
 
-        Log("No cached bridge list yet; using the built-in one until a connection can refresh it", isRun: IsLogEnabled);
+        Log($"No cached {selectedMode} bridge list yet; using the built-in one until a connection can refresh it", isRun: IsLogEnabled);
 
-        var embedded = BuiltInBridges.For(settings.BridgeMode).ToList();
-        return Task.FromResult(new BridgeSet(WithChosenFront(embedded, settings), BridgeOrigin.Embedded, null));
+        var embedded = BuiltInBridges.For(selectedMode).ToList();
+        return Task.FromResult(new BridgeSet(WithChosenFront(embedded, selectedMode, meekFront), BridgeOrigin.Embedded, null, selectedMode));
     }
 
     /// <summary>
@@ -190,9 +237,9 @@ public static class BridgeProvider
     /// Puts the user's chosen front into the meek lines. Only meek has a front, so every other mode
     /// passes through and the call costs nothing.
     /// </summary>
-    private static List<string> WithChosenFront(IReadOnlyList<string> lines, SettingsValues settings) =>
-        settings.BridgeMode == BridgeMode.Meek
-            ? MeekFronts.ApplyTo(lines, settings.MeekFront)
+    private static List<string> WithChosenFront(IReadOnlyList<string> lines, BridgeMode mode, string? meekFront) =>
+        mode == BridgeMode.Meek
+            ? MeekFronts.ApplyTo(lines, meekFront)
             : [.. lines];
 
     private static List<string> Select(BridgeCache cache, BridgeMode mode)

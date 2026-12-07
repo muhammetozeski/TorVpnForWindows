@@ -103,6 +103,14 @@ public sealed class VpnService : IAsyncDisposable
     private int _consecutiveFailures;
 
     /// <summary>
+    /// Index into <see cref="BridgeProvider.CandidateModes"/> that last succeeded on the current
+    /// network. Reset to zero whenever the network changes, settings change, or the user explicitly
+    /// retries/disconnects so the user's primary bridge mode is always preferred first on a fresh
+    /// network.
+    /// </summary>
+    private volatile int _preferredFallbackAttempt;
+
+    /// <summary>
     /// Set once the current attempt has found a usable network and gone on to start Tor, so the
     /// network watcher reporting that same network's arrival a moment later does not start it over.
     /// </summary>
@@ -261,6 +269,7 @@ public sealed class VpnService : IAsyncDisposable
         {
             if (_supervisor is { IsCompleted: false } && _wantConnected)
             {
+                _preferredFallbackAttempt = 0;
                 EndAttempt(AttemptEnd.Restart, "Restarting the connection.");
                 return;
             }
@@ -291,6 +300,7 @@ public sealed class VpnService : IAsyncDisposable
     /// <param name="reason">The setting change recorded with a connection restart.</param>
     public void ApplySettingsChanges(string reason)
     {
+        _preferredFallbackAttempt = 0;
         var options = Settings.Values;
         var binaries = ActiveBinaries ??= Binaries.Resolve();
         ApplyKillSwitchSetting(binaries, TunnelListPaths(options, binaries), options);
@@ -312,6 +322,7 @@ public sealed class VpnService : IAsyncDisposable
             }
 
             await StopSupervisorAsync().ConfigureAwait(false);
+            _preferredFallbackAttempt = 0;
 
             // An explicit disconnect is the one case where the block comes off.
             _killSwitch.Disarm();
@@ -386,6 +397,7 @@ public sealed class VpnService : IAsyncDisposable
         }
 
         _consecutiveFailures = 0;
+        _preferredFallbackAttempt = 0;
         _supervisor = Task.Run(SuperviseAsync);
     }
 
@@ -468,7 +480,7 @@ public sealed class VpnService : IAsyncDisposable
                             }
 
                             _consecutiveFailures++;
-                            delay = RetryDelay(_consecutiveFailures);
+                            delay = RetryDelay(_consecutiveFailures, BridgeProvider.CandidateModes(Settings.Values).Count);
                             break;
                     }
                 }
@@ -499,17 +511,28 @@ public sealed class VpnService : IAsyncDisposable
     }
 
     /// <summary>
-    /// Waits a little longer after each failure in a row, so an attempt that cannot work (a missing
-    /// executable, a bridge that is gone) does not spin, while the first retry still comes quickly.
+    /// Stepping to an untried fallback bridge transport within the current cycle waits only a second
+    /// so an offline primary bridge fails over promptly; exponential backoff applies across full
+    /// cycles once every candidate transport has been tried.
     /// </summary>
-    private static TimeSpan RetryDelay(int failures) => failures switch
+    private static TimeSpan RetryDelay(int failures, int candidateCount)
     {
-        <= 1 => TimeSpan.FromSeconds(2),
-        2 => TimeSpan.FromSeconds(5),
-        3 => TimeSpan.FromSeconds(10),
-        4 => TimeSpan.FromSeconds(20),
-        _ => TimeSpan.FromSeconds(30)
-    };
+        var count = Math.Max(1, candidateCount);
+        if (count > 1 && failures % count != 0)
+        {
+            return TimeSpan.FromSeconds(1);
+        }
+
+        var cycles = Math.Max(1, failures / count);
+        return cycles switch
+        {
+            1 => TimeSpan.FromSeconds(2),
+            2 => TimeSpan.FromSeconds(5),
+            3 => TimeSpan.FromSeconds(10),
+            4 => TimeSpan.FromSeconds(20),
+            _ => TimeSpan.FromSeconds(30)
+        };
+    }
 
     private CancellationToken BeginAttempt()
     {
@@ -649,8 +672,11 @@ public sealed class VpnService : IAsyncDisposable
             return Task.CompletedTask;
         };
 
+        var candidateCount = Math.Max(1, BridgeProvider.CandidateModes(options).Count);
+        var fallbackAttempt = (_preferredFallbackAttempt + _consecutiveFailures) % candidateCount;
+
         SetState(VpnState.Bootstrapping, null);
-        await _tor.StartAsync(options, binaries, token).ConfigureAwait(false);
+        await _tor.StartAsync(options, binaries, token, fallbackAttempt).ConfigureAwait(false);
         await WaitForBootstrapAsync(_tor, token).ConfigureAwait(false);
 
         Log("Tor finished bootstrapping", isRun: IsLogEnabled);
@@ -662,8 +688,8 @@ public sealed class VpnService : IAsyncDisposable
 
         // Read the machine's resolvers and physical route before the TUN takes over, otherwise the
         // answer is the tunnel's own address.
-        var upstreamDns = NetworkProbe.GetUpstreamDnsServers();
-        var defaultInterface = NetworkProbe.GetDefaultInterfaceName();
+        var upstreamDns = NetworkProbe.GetUpstreamDnsServers(options.TunInterfaceName);
+        var defaultInterface = NetworkProbe.GetDefaultInterfaceName(options.TunInterfaceName);
         Log($"Upstream DNS for excluded traffic: {string.Join(", ", upstreamDns)}", isRun: IsLogEnabled);
         Log($"Default interface before the tunnel: {defaultInterface ?? "unknown"}", isRun: IsLogEnabled);
 
@@ -687,6 +713,7 @@ public sealed class VpnService : IAsyncDisposable
 
         token.ThrowIfCancellationRequested();
 
+        _preferredFallbackAttempt = fallbackAttempt;
         _consecutiveFailures = 0;
         SetState(VpnState.Connected, null);
 
@@ -748,7 +775,7 @@ public sealed class VpnService : IAsyncDisposable
     /// </summary>
     private async Task WatchForStallAsync(TorRunner tor, CancellationToken token)
     {
-        var allowance = StallAllowance();
+        var allowance = StallAllowance(tor.BridgeLines);
         var lastProgress = _bootstrapProgress;
         var lastRead = -1L;
         var stillSince = DateTime.UtcNow;
@@ -804,16 +831,8 @@ public sealed class VpnService : IAsyncDisposable
     /// through a content delivery network and is quicker; a relay or an obfs4 bridge either answers
     /// within seconds or not at all.
     /// </summary>
-    private TimeSpan StallAllowance()
+    public static TimeSpan StallAllowance(IReadOnlyList<string> lines)
     {
-        IReadOnlyList<string> lines = Settings.Values.BridgeMode switch
-        {
-            BridgeMode.Snowflake => ["snowflake"],
-            BridgeMode.Meek => ["meek"],
-            BridgeMode.Custom => Settings.Values.CustomBridges,
-            _ => []
-        };
-
         if (lines.Any(line => line.TrimStart().StartsWith("snowflake", StringComparison.OrdinalIgnoreCase)))
         {
             return TimeSpan.FromSeconds(90);
@@ -914,6 +933,7 @@ public sealed class VpnService : IAsyncDisposable
             return;
         }
 
+        _preferredFallbackAttempt = 0;
         EndAttempt(AttemptEnd.Restart, usable ? "The network changed." : "The network went away.");
     }
 
@@ -1394,6 +1414,11 @@ public sealed class VpnService : IAsyncDisposable
         {
             tor.BootstrapChanged -= OnBootstrapChanged;
             tor.Exited -= OnTorExited;
+            if (_bootstrapProgress < 100)
+            {
+                tor.RequestImmediateStop();
+            }
+
             await tor.DisposeAsync().ConfigureAwait(false);
         }
 
@@ -1442,6 +1467,7 @@ public sealed class VpnService : IAsyncDisposable
         try
         {
             await StopSupervisorAsync().ConfigureAwait(false);
+            _preferredFallbackAttempt = 0;
         }
         catch (Exception ex)
         {

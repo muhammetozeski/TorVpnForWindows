@@ -45,6 +45,11 @@ Tor cannot reach the network. Check the log tab: the lines from Tor say what it 
 If the network filters or blocks Tor, turn bridges on in the settings. obfs4 is the usual first
 choice. The built-in lists are public, so a network that specifically blocks Tor may already block
 them; individual bridges from <https://bridges.torproject.org> can be pasted into the custom list.
+When a configured bridge mode (`Custom`, `obfs4`, `Snowflake`, or `meek`) cannot reach any relay on
+the current network, retries automatically rotate through the remaining cached/built-in bridge
+transports (`Snowflake`, `meek` with shuffled fronts, and `obfs4`) without ever falling back to an
+unbridged direct Tor connection, and return to the primary bridge mode when the network or settings
+change.
 
 If a copy of `tor.exe` on `PATH` is being used, the log says which one. Package-manager `.shim`
 launchers (such as Scoop shims that inject extra `-f` arguments) are skipped automatically, and any

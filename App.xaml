@@ -158,6 +158,12 @@
                                     <Setter TargetName="Halo" Property="Fill" Value="{StaticResource SuccessBrush}" />
                                     <Setter TargetName="Halo" Property="Opacity" Value="0.18" />
                                 </Trigger>
+                                <Trigger Property="Tag" Value="Working">
+                                    <Setter TargetName="Ring" Property="Stroke" Value="{StaticResource WarningBrush}" />
+                                    <Setter TargetName="Glyph" Property="Stroke" Value="{StaticResource WarningBrush}" />
+                                    <Setter TargetName="Halo" Property="Fill" Value="{StaticResource WarningBrush}" />
+                                    <Setter TargetName="Halo" Property="Opacity" Value="0.16" />
+                                </Trigger>
                                 <Trigger Property="IsEnabled" Value="False">
                                     <Setter Property="Opacity" Value="0.5" />
                                     <Setter Property="Cursor" Value="Arrow" />

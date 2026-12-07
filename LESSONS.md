@@ -149,3 +149,31 @@ Event 8003).
 `fMinimizeConnections = 0` / `fSoftDisconnectConnections = 0` under `WcmSvc\Local` and `GroupPolicy`
 (watched live via `RegNotifyChangeKeyValue`), and `Wlansvc` limit-detection suppression flags, then
 restores the exact prior state on disconnect/exit or on next startup after an unclean termination.
+
+## Offline or carrier-blocked primary bridges caused endless 2% reconnect loops and UI Connected/Disconnected thrashing
+
+**Symptom:** on a mobile hotspot where the sole configured `Custom` `webtunnel` bridge was offline
+(timed out both directly and from inside Tor), `tor.exe` repeatedly stalled at `2%` while the main
+window alternated every ~30 seconds between a green power button with session/map/traffic cards and
+an unchecked grey power button with collapsed cards, keeping all traffic blocked under the kill
+switch and never connecting.
+
+**Cause:** three bugs compounded each other:
+1. `BridgeProvider.ResolveAsync` refreshed `bridges-cache.json` while connected in `Custom` mode,
+   but never rotated to cached/built-in fallback bridge transports (`Snowflake`, `Meek`, `Obfs4`)
+   when the configured bridge set failed to bootstrap; `VpnService.StallAllowance` also read the
+   static profile `BridgeMode` instead of the active attempt's `TorRunner.BridgeLines`.
+2. `TorRunner` waited for the full 30-second stall watchdog even after `lyrebird.exe` had already
+   logged `Error dialing` for every configured bridge line below `10%`, and `TearDownCoreAsync`
+   used graceful `SIGNAL HALT` on unbootstrapped Tor processes.
+3. `MainWindow.Render` set `PowerToggle.IsChecked = true` (which styled the button with green
+   `SuccessBrush`) and `showSession = true` during `VpnState.Interrupted`, while setting both to
+   `false` during `Preparing` and `Bootstrapping`, visually mimicking repeated connects and
+   immediate disconnects on every retry cycle.
+
+**Fix:** rotate failed bridged attempts through `BridgeProvider.CandidateModes` (`Snowflake` ->
+`Meek` with `Mixed` fronts -> `Obfs4`, never `BridgeMode.None`), abort `< 10%` attempts as soon as
+every configured bridge line fails to dial, remember the working fallback index until the network or
+settings change, compute `StallAllowance` from `tor.BridgeLines`, and keep `PowerToggle` in a steady
+amber `"Working"` state across all connecting/reconnecting states while showing session cards and
+green `SuccessBrush` strictly in `VpnState.Connected`.

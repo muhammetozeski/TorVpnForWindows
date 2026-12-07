@@ -202,7 +202,10 @@ public sealed class NetworkWatcher : IDisposable
 
                 // An adapter with no gateway is not carrying internet traffic: a virtual switch, a
                 // cable to another machine, a Wi-Fi that has associated but not yet got an address.
-                if (!(gateways4.Length > 0 && addresses4.Length > 0) && !(gateways6.Length > 0 && hasGlobal6))
+                // Point-to-point cellular/PPP links are the exception, as Windows often reports an
+                // on-link 0.0.0.0 gateway for them.
+                var isPppUp = nic.NetworkInterfaceType == NetworkInterfaceType.Ppp && addresses4.Length > 0;
+                if (!(gateways4.Length > 0 && addresses4.Length > 0) && !(gateways6.Length > 0 && hasGlobal6) && !isPppUp)
                 {
                     continue;
                 }

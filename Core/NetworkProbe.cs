@@ -15,7 +15,7 @@ public static class NetworkProbe
     /// DNS servers configured on the interface that currently carries the default route.
     /// Used to give excluded applications working name resolution while the tunnel is up.
     /// </summary>
-    public static IReadOnlyList<string> GetUpstreamDnsServers()
+    public static IReadOnlyList<string> GetUpstreamDnsServers(string? excludeAdapterName = null)
     {
         var result = new List<string>();
 
@@ -24,16 +24,16 @@ public static class NetworkProbe
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                    nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
+                    (!string.IsNullOrEmpty(excludeAdapterName) && nic.Name.Equals(excludeAdapterName, StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
 
                 var properties = nic.GetIPProperties();
 
-                // An interface with no gateway is not carrying general internet traffic.
-                if (properties.GatewayAddresses.Count == 0)
+                // An interface with no gateway (other than point-to-point cellular/PPP links) is not carrying general internet traffic.
+                if (properties.GatewayAddresses.Count == 0 && nic.NetworkInterfaceType != NetworkInterfaceType.Ppp)
                 {
                     continue;
                 }
@@ -218,14 +218,18 @@ public static class NetworkProbe
         }
     }
 
-    /// <summary>Name of the interface that currently owns the default route, for diagnostics.</summary>
-    public static string? GetDefaultInterfaceName()
+    /// <summary>Name of the physical/tethered interface that currently owns the default route.</summary>
+    public static string? GetDefaultInterfaceName(string? excludeAdapterName = null)
     {
         try
         {
+            string? fallback = null;
+
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
-                if (nic.OperationalStatus != OperationalStatus.Up)
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
+                    (!string.IsNullOrEmpty(excludeAdapterName) && nic.Name.Equals(excludeAdapterName, StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
@@ -238,8 +242,22 @@ public static class NetworkProbe
                     {
                         return nic.Name;
                     }
+
+                    if (gateway.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                        !gateway.Address.Equals(IPAddress.IPv6Any))
+                    {
+                        fallback ??= nic.Name;
+                    }
+                }
+
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Ppp &&
+                    properties.UnicastAddresses.Any(u => u.Address.AddressFamily == AddressFamily.InterNetwork))
+                {
+                    fallback ??= nic.Name;
                 }
             }
+
+            return fallback;
         }
         catch (Exception ex)
         {
