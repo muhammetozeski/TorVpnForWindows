@@ -342,6 +342,9 @@ public sealed class VpnService : IAsyncDisposable
         }
     }
 
+    [ShowInUI(Min = 0, Max = 30, Order = 4)]
+    public static TimeSpan NewIdentityDelay = TimeSpan.FromSeconds(3);
+
     /// <summary>Asks Tor for fresh circuits, then re-checks the exit address.</summary>
     public async Task<bool> NewIdentityAsync()
     {
@@ -368,7 +371,7 @@ public sealed class VpnService : IAsyncDisposable
         // once a fresh circuit is built. A short pause avoids reporting the old address again.
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(3), token).ConfigureAwait(false);
+            await Task.Delay(NewIdentityDelay, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -543,7 +546,7 @@ public sealed class VpnService : IAsyncDisposable
                             {
                                 Log($"Active session dropped; returning priority to primary selection ({options.BridgeMode})", isRun: IsLogEnabled);
                                 ResetChainToPrimary();
-                                delay = TimeSpan.FromSeconds(1);
+                                delay = StageSwitchDelay;
                                 break;
                             }
 
@@ -554,7 +557,7 @@ public sealed class VpnService : IAsyncDisposable
                             if (stageBudget is { } budget && stageTimer is not null)
                             {
                                 var remaining = budget - stageTimer.Elapsed;
-                                if (remaining <= nextBackoff + TimeSpan.FromSeconds(4))
+                                if (remaining <= nextBackoff + MinStageRemainingSlice)
                                 {
                                     // Current step's time budget is exhausted — advance the conditional chain.
                                     stageTimer = null;
@@ -564,7 +567,7 @@ public sealed class VpnService : IAsyncDisposable
                                     {
                                         stageIndex++;
                                         var nextStage = plan.Stages[stageIndex];
-                                        delay = TimeSpan.FromSeconds(1);
+                                        delay = StageSwitchDelay;
                                         Log(
                                             $"Fallback rule: {activeMode} did not connect within {budget.TotalSeconds:0}s; " +
                                             $"advancing to step {nextStage.StepNumber}/{nextStage.TotalSteps} ({nextStage.Mode}, budget {nextStage.Timeout.TotalSeconds:0}s)",
@@ -573,7 +576,7 @@ public sealed class VpnService : IAsyncDisposable
                                     else if (plan.TerminalStayMode is { } stay)
                                     {
                                         inTerminalStay = true;
-                                        delay = TimeSpan.FromSeconds(1);
+                                        delay = StageSwitchDelay;
                                         Log(
                                             $"Fallback rule reached end action ({plan.EndAction}): staying on {stay} indefinitely with resilience backoff",
                                             isRun: IsLogEnabled);
@@ -649,15 +652,27 @@ public sealed class VpnService : IAsyncDisposable
         return Stopwatch.StartNew();
     }
 
+    [ShowInUI(Min = 0.5, Max = 600, UnitKey = nameof(Localization.Strings.AdvUnitSeconds), Order = 1)]
+    public static double[] RetryBackoffSeconds = [2, 5, 10, 20, 30];
+
+    [ShowInUI(Min = 0, Max = 60, Order = 2)]
+    public static TimeSpan StageSwitchDelay = TimeSpan.FromSeconds(1);
+
+    [ShowInUI(Min = 1, Max = 120, Order = 3)]
+    public static TimeSpan MinStageRemainingSlice = TimeSpan.FromSeconds(4);
+
     /// <summary>Standard resilience backoff between retries of the same stage or full chain cycles.</summary>
-    private static TimeSpan BackoffFor(int failures) => failures switch
+    private static TimeSpan BackoffFor(int failures)
     {
-        <= 1 => TimeSpan.FromSeconds(2),
-        2 => TimeSpan.FromSeconds(5),
-        3 => TimeSpan.FromSeconds(10),
-        4 => TimeSpan.FromSeconds(20),
-        _ => TimeSpan.FromSeconds(30)
-    };
+        var steps = RetryBackoffSeconds;
+        if (steps is not { Length: > 0 })
+        {
+            return TimeSpan.FromSeconds(2);
+        }
+
+        var index = Math.Clamp(failures - 1, 0, steps.Length - 1);
+        return TimeSpan.FromSeconds(Math.Max(0, steps[index]));
+    }
 
     private CancellationToken BeginAttempt()
     {
@@ -946,6 +961,9 @@ public sealed class VpnService : IAsyncDisposable
     /// while snowflake is still finding a peer. Only when both have been still for the whole
     /// allowance is the attempt really going nowhere.
     /// </summary>
+    [ShowInUI(Min = 1, Max = 60, Order = 5)]
+    public static TimeSpan StallPollInterval = TimeSpan.FromSeconds(5);
+
     private async Task WatchForStallAsync(TorRunner tor, CancellationToken token)
     {
         var allowance = StallAllowance(tor.BridgeLines);
@@ -955,7 +973,7 @@ public sealed class VpnService : IAsyncDisposable
 
         while (true)
         {
-            await Task.Delay(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            await Task.Delay(StallPollInterval, token).ConfigureAwait(false);
 
             var progress = _bootstrapProgress;
             var read = await ReadBytesReceivedAsync(tor, token).ConfigureAwait(false);
@@ -996,7 +1014,17 @@ public sealed class VpnService : IAsyncDisposable
     }
 
     /// <summary>A few kilobytes: less than that can be a handshake that went nowhere.</summary>
-    private const long StallByteThreshold = 2048;
+    [ShowInUI(Min = 128, Max = 1048576, UnitKey = nameof(Localization.Strings.AdvUnitBytes), Order = 6)]
+    public static long StallByteThreshold = 2048;
+
+    [ShowInUI(Min = 5, Max = 600, Order = 7)]
+    public static TimeSpan DefaultStallAllowance = TimeSpan.FromSeconds(30);
+
+    [ShowInUI(Min = 5, Max = 600, Order = 8)]
+    public static TimeSpan MeekStallAllowance = TimeSpan.FromSeconds(45);
+
+    [ShowInUI(Min = 10, Max = 600, Order = 9)]
+    public static TimeSpan SnowflakeStallAllowance = TimeSpan.FromSeconds(90);
 
     /// <summary>
     /// How long an attempt may stand still before it is started over. Snowflake has to find a
@@ -1008,15 +1036,15 @@ public sealed class VpnService : IAsyncDisposable
     {
         if (lines.Any(line => line.TrimStart().StartsWith("snowflake", StringComparison.OrdinalIgnoreCase)))
         {
-            return TimeSpan.FromSeconds(90);
+            return SnowflakeStallAllowance;
         }
 
         if (lines.Any(line => line.TrimStart().StartsWith("meek", StringComparison.OrdinalIgnoreCase)))
         {
-            return TimeSpan.FromSeconds(45);
+            return MeekStallAllowance;
         }
 
-        return TimeSpan.FromSeconds(30);
+        return DefaultStallAllowance;
     }
 
     /// <summary>Bytes Tor has read so far, or -1 while that cannot be asked yet.</summary>
@@ -1060,6 +1088,9 @@ public sealed class VpnService : IAsyncDisposable
     /// network watcher starts the attempt over the moment a network settles; the poll here is only a
     /// backstop in case that event never arrives.
     /// </summary>
+    [ShowInUI(Min = 1, Max = 60, Order = 10)]
+    public static TimeSpan NetworkWaitPollInterval = TimeSpan.FromSeconds(5);
+
     private async Task WaitForNetworkAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -1075,7 +1106,7 @@ public sealed class VpnService : IAsyncDisposable
 
         while (!_network.HasUsableNetwork)
         {
-            await Task.Delay(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+            await Task.Delay(NetworkWaitPollInterval, token).ConfigureAwait(false);
         }
 
         _attemptHasNetwork = true;
@@ -1170,6 +1201,15 @@ public sealed class VpnService : IAsyncDisposable
         return new(policy.TunnelPaths, policy.DirectPaths, policy.TunnelOnlyPaths);
     }
 
+    [ShowInUI(Min = 1, Max = 60, Order = 21)]
+    public static TimeSpan DiscoveryFastWindow = TimeSpan.FromSeconds(5);
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 50, Max = 5000, Order = 22)]
+    public static TimeSpan DiscoveryFastPollInterval = TimeSpan.FromMilliseconds(200);
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 200, Max = 10000, Order = 23)]
+    public static TimeSpan DiscoverySlowPollInterval = TimeSpan.FromMilliseconds(1000);
+
     /// <summary>Discovers launcher children once and publishes the same exact images to every consumer.</summary>
     /// <param name="binaries">The authority associated with this session's verified tools.</param>
     /// <param name="rootProcessId">The process started in this session's Windows job.</param>
@@ -1186,7 +1226,7 @@ public sealed class VpnService : IAsyncDisposable
                 _killSwitch.PermitProgram(path);
                 _firewall.PermitProgram(path);
             }
-            await Task.Delay(timer.Elapsed < TimeSpan.FromSeconds(5) ? 200 : 1000, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(timer.Elapsed < DiscoveryFastWindow ? DiscoveryFastPollInterval : DiscoverySlowPollInterval, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1199,13 +1239,16 @@ public sealed class VpnService : IAsyncDisposable
     /// single relay, and the session sat there showing green for four hours and forty minutes while
     /// nothing worked. Tor knows whether it has a usable circuit, so it is asked.
     /// </summary>
+    [ShowInUI(Min = 2, Max = 300, Order = 11)]
+    public static TimeSpan HealthCheckInterval = TimeSpan.FromSeconds(15);
+
     private async Task MonitorHealthAsync(CancellationToken cancellationToken)
     {
         var consecutiveFailures = 0;
 
         while (true)
         {
-            await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+            await Task.Delay(HealthCheckInterval, cancellationToken).ConfigureAwait(false);
 
             // Asking Tor is not enough on its own. When the machine loses its address the adapter
             // stays up, Tor keeps reporting an established circuit from the ones it already had, and
@@ -1249,13 +1292,15 @@ public sealed class VpnService : IAsyncDisposable
     }
 
     /// <summary>Three checks fifteen seconds apart, so a brief hiccup is not treated as a failure.</summary>
-    private const int HealthFailuresBeforeGivingUp = 3;
+    [ShowInUI(Min = 1, Max = 50, Order = 12)]
+    public static int HealthFailuresBeforeGivingUp = 3;
 
     /// <summary>
     /// A single relay that cannot be reached is normal and produces one of these. A machine with no
     /// route produces hundreds a minute, so the line between the two is not a fine one.
     /// </summary>
-    private const int RouteFailuresBeforeGivingUp = 10;
+    [ShowInUI(Min = 1, Max = 500, Order = 13)]
+    public static int RouteFailuresBeforeGivingUp = 10;
 
     /// <summary>
     /// Confirms that traffic really is flowing through the tunnel, and explains it when it is not.
@@ -1330,12 +1375,28 @@ public sealed class VpnService : IAsyncDisposable
         "Tor is working, but traffic sent through the tunnel is being dropped before it leaves the machine. " +
         "Another security product is filtering it.";
 
+    [ShowInUI(Order = 14)]
+    public static string[] TunnelProbeUrls = ["https://9.9.9.9/", "https://1.1.1.1/"];
+
+    [ShowInUI(Min = 1, Max = 10, Order = 15)]
+    public static int TunnelProbeAttempts = 3;
+
+    [ShowInUI(Min = 2, Max = 120, Order = 16)]
+    public static TimeSpan TunnelProbeConnectTimeout = TimeSpan.FromSeconds(15);
+
+    [ShowInUI(Min = 3, Max = 180, Order = 17)]
+    public static TimeSpan TunnelProbeRequestTimeout = TimeSpan.FromSeconds(30);
+
+    [ShowInUI(Min = 0.5, Max = 60, Order = 18)]
+    public static TimeSpan TunnelProbeRetryDelay = TimeSpan.FromSeconds(4);
+
     private static async Task<bool> ReachableWithoutProxyAsync(CancellationToken cancellationToken)
     {
         // Addressed by IP so a broken resolver cannot be mistaken for a blocked tunnel. Quad9
         // (9.9.9.9) and Cloudflare (1.1.1.1) both answer TLS by numeric IP from Tor exits.
-        string[] probeUrls = ["https://9.9.9.9/", "https://1.1.1.1/"];
-        for (var attempt = 0; attempt < 3; attempt++)
+        var probeUrls = TunnelProbeUrls is { Length: > 0 } configured ? configured : ["https://9.9.9.9/"];
+        var attempts = Math.Max(1, TunnelProbeAttempts);
+        for (var attempt = 0; attempt < attempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var url = probeUrls[attempt % probeUrls.Length];
@@ -1346,9 +1407,9 @@ public sealed class VpnService : IAsyncDisposable
                 {
                     UseProxy = false,
                     AllowAutoRedirect = false,
-                    ConnectTimeout = TimeSpan.FromSeconds(15)
+                    ConnectTimeout = TunnelProbeConnectTimeout
                 };
-                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+                using var http = new HttpClient(handler) { Timeout = TunnelProbeRequestTimeout };
                 http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
 
                 using var response = await http.GetAsync(url, cancellationToken).ConfigureAwait(false);
@@ -1366,7 +1427,7 @@ public sealed class VpnService : IAsyncDisposable
                 Log($"Tunnel verification attempt {attempt + 1} failed: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
             }
 
-            await Task.Delay(4000, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(TunnelProbeRetryDelay, cancellationToken).ConfigureAwait(false);
         }
 
         return false;
@@ -1435,6 +1496,12 @@ public sealed class VpnService : IAsyncDisposable
         }
     }
 
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 200, Max = 10000, Order = 19)]
+    public static TimeSpan StatsPollInterval = TimeSpan.FromMilliseconds(1000);
+
+    [ShowInUI(Min = 1, Max = 60, Order = 20)]
+    public static TimeSpan StatsErrorDelay = TimeSpan.FromSeconds(5);
+
     private void StartStatsLoop(CancellationToken cancellationToken)
     {
         _statsTask = Task.Run(async () =>
@@ -1449,7 +1516,7 @@ public sealed class VpnService : IAsyncDisposable
             {
                 try
                 {
-                    await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+                    await Task.Delay(StatsPollInterval, cancellationToken).ConfigureAwait(false);
 
                     var control = _tor?.Control;
                     if (control is not { IsConnected: true })
@@ -1495,7 +1562,7 @@ public sealed class VpnService : IAsyncDisposable
 
                     try
                     {
-                        await Task.Delay(5000, cancellationToken).ConfigureAwait(false);
+                        await Task.Delay(StatsErrorDelay, cancellationToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
                     {

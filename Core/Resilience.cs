@@ -10,17 +10,44 @@ internal static class Resilience
 {
     const bool IsLogEnabled = true;
 
+    [ShowInUI(Min = 0, Max = 10, Order = 1)]
+    public static int SyncMaxRetries = 2;
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 10, Max = 5000, Order = 2)]
+    public static TimeSpan SyncRetryDelay = TimeSpan.FromMilliseconds(100);
+
+    [ShowInUI(Min = 0, Max = 10, Order = 3)]
+    public static int AsyncDefaultRetries = 2;
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 20, Max = 10000, Order = 4)]
+    public static TimeSpan AsyncRetryDelay = TimeSpan.FromMilliseconds(200);
+
+    [ShowInUI(Min = 1, Max = 300, Order = 5)]
+    public static TimeSpan DefaultAttemptTimeout = TimeSpan.FromSeconds(15);
+
+    [ShowInUI(Min = 2, Max = 600, Order = 6)]
+    public static TimeSpan DefaultTotalTimeout = TimeSpan.FromSeconds(60);
+
     /// <summary>Retries replay-safe synchronous operations without abandoning a partially completed write.</summary>
     public static T ExecuteResiliently<T>(Func<T> operation, Func<Exception, bool> shouldRetry,
-        [CallerMemberName] string operationName = "") => new ResiliencePipelineBuilder()
-        .AddRetry(new RetryStrategyOptions
+        [CallerMemberName] string operationName = "")
+    {
+        var builder = new ResiliencePipelineBuilder();
+        var retries = Math.Max(0, SyncMaxRetries);
+        if (retries > 0)
         {
-            MaxRetryAttempts = 2,
-            Delay = TimeSpan.FromMilliseconds(100),
-            BackoffType = DelayBackoffType.Exponential,
-            ShouldHandle = arguments => ValueTask.FromResult(arguments.Outcome.Exception is Exception error && shouldRetry(error)),
-            OnRetry = arguments => { LogSafely($"{operationName}: {arguments.Outcome.Exception}", isRun: IsLogEnabled); return ValueTask.CompletedTask; }
-        }).Build().Execute(operation);
+            builder.AddRetry(new RetryStrategyOptions
+            {
+                MaxRetryAttempts = retries,
+                Delay = SyncRetryDelay,
+                BackoffType = DelayBackoffType.Exponential,
+                ShouldHandle = arguments => ValueTask.FromResult(arguments.Outcome.Exception is Exception error && shouldRetry(error)),
+                OnRetry = arguments => { LogSafely($"{operationName}: {arguments.Outcome.Exception}", isRun: IsLogEnabled); return ValueTask.CompletedTask; }
+            });
+        }
+
+        return builder.Build().Execute(operation);
+    }
 
     /// <summary>Executes an operation whose explicitly selected failures are safe to retry.</summary>
     /// <typeparam name="T">The successful result type.</typeparam>
@@ -37,7 +64,7 @@ internal static class Resilience
         Func<CancellationToken, Task<T>> operation,
         Func<Exception, bool> shouldRetry,
         CancellationToken cancellationToken = default,
-        int retryCount = 2,
+        int? retryCount = null,
         TimeSpan? attemptTimeout = null,
         TimeSpan? totalTimeout = null,
         TimeSpan? retryDelay = null,
@@ -45,17 +72,18 @@ internal static class Resilience
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(shouldRetry);
-        ArgumentOutOfRangeException.ThrowIfNegative(retryCount);
+        var effectiveRetries = retryCount ?? Math.Max(0, AsyncDefaultRetries);
+        ArgumentOutOfRangeException.ThrowIfNegative(effectiveRetries);
 
         var builder = new ResiliencePipelineBuilder()
-            .AddTimeout(totalTimeout ?? TimeSpan.FromSeconds(60));
+            .AddTimeout(totalTimeout ?? DefaultTotalTimeout);
 
-        if (retryCount > 0)
+        if (effectiveRetries > 0)
         {
             builder.AddRetry(new RetryStrategyOptions
             {
-                MaxRetryAttempts = retryCount,
-                Delay = retryDelay ?? TimeSpan.FromMilliseconds(200),
+                MaxRetryAttempts = effectiveRetries,
+                Delay = retryDelay ?? AsyncRetryDelay,
                 BackoffType = DelayBackoffType.Exponential,
                 UseJitter = true,
                 ShouldHandle = arguments => ValueTask.FromResult(
@@ -72,7 +100,7 @@ internal static class Resilience
         }
 
         ResiliencePipeline pipeline = builder
-            .AddTimeout(attemptTimeout ?? TimeSpan.FromSeconds(15))
+            .AddTimeout(attemptTimeout ?? DefaultAttemptTimeout)
             .Build();
 
         int attemptNumber = 0;
@@ -132,7 +160,7 @@ internal static class Resilience
         Func<CancellationToken, Task> operation,
         Func<Exception, bool> shouldRetry,
         CancellationToken cancellationToken = default,
-        int retryCount = 2,
+        int? retryCount = null,
         TimeSpan? attemptTimeout = null,
         TimeSpan? totalTimeout = null,
         TimeSpan? retryDelay = null,

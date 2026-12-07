@@ -11,6 +11,18 @@ namespace TorVpnForWindows.Core;
 public sealed class SingBoxRunner : IAsyncDisposable
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(Min = 1, Max = 120, Order = 1)]
+    public static TimeSpan AdapterGoneTimeout = TimeSpan.FromSeconds(15);
+
+    [ShowInUI(Min = 3, Max = 180, Order = 2)]
+    public static TimeSpan AdapterUpTimeout = TimeSpan.FromSeconds(30);
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 50, Max = 5000, Order = 3)]
+    public static TimeSpan AdapterPollInterval = TimeSpan.FromMilliseconds(250);
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 0, Max = 5000, Order = 4)]
+    public static TimeSpan AdapterAddressSettleDelay = TimeSpan.FromMilliseconds(500);
     private readonly JobObject _job;
     private Process? _process;
     private bool _stopRequested;
@@ -55,10 +67,10 @@ public sealed class SingBoxRunner : IAsyncDisposable
         // A leftover adapter from a previous session makes the address configuration fail, so give
         // Wintun a chance to finish removing it before asking for a new one with the same name.
         if (!await NetworkProbe.WaitForAdapterGoneAsync(
-                settings.TunInterfaceName, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false))
+                settings.TunInterfaceName, AdapterGoneTimeout, cancellationToken).ConfigureAwait(false))
         {
             Log(
-                $"An adapter named {settings.TunInterfaceName} is still present after 15 s. " +
+                $"An adapter named {settings.TunInterfaceName} is still present after {AdapterGoneTimeout.TotalSeconds:0.#} s. " +
                 "Starting anyway; if this fails, the previous adapter has to be removed first.", isRun: IsLogEnabled);
         }
 
@@ -78,7 +90,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
             _ipv6ConfigurationFailed = false;
 
             await NetworkProbe.WaitForAdapterGoneAsync(
-                settings.TunInterfaceName, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+                settings.TunInterfaceName, AdapterGoneTimeout, cancellationToken).ConfigureAwait(false);
 
             await StartOnceAsync(settings, binaries, endpoints, tunnelPaths, upstreamDnsServers, defaultInterface,
                 forceIpv4Only: true, cancellationToken).ConfigureAwait(false);
@@ -148,7 +160,8 @@ public sealed class SingBoxRunner : IAsyncDisposable
     private async Task WaitUntilServingAsync(string adapterName, CancellationToken cancellationToken)
     {
         var started = _started ?? throw new InvalidOperationException("The process was not started.");
-        var deadline = DateTime.UtcNow.AddSeconds(30);
+        var timeout = AdapterUpTimeout;
+        var deadline = DateTime.UtcNow + timeout;
 
         while (DateTime.UtcNow < deadline)
         {
@@ -164,16 +177,20 @@ public sealed class SingBoxRunner : IAsyncDisposable
             if (started.Task.IsCompletedSuccessfully || NetworkProbe.AdapterExists(adapterName))
             {
                 // The adapter can report up a fraction before its addresses are usable.
-                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                if (AdapterAddressSettleDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(AdapterAddressSettleDelay, cancellationToken).ConfigureAwait(false);
+                }
+
                 Log($"The tunnel adapter {adapterName} is up", isRun: IsLogEnabled);
                 return;
             }
 
-            await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(AdapterPollInterval, cancellationToken).ConfigureAwait(false);
         }
 
         throw new TimeoutException(
-            $"The tunnel adapter {adapterName} did not come up within 30 seconds.");
+            $"The tunnel adapter {adapterName} did not come up within {timeout.TotalSeconds:0.#} seconds.");
     }
 
     /// <summary>

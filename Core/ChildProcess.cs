@@ -7,6 +7,18 @@ internal static class ChildProcess
 {
     const bool IsLogEnabled = true;
 
+    [ShowInUI(Min = 0.5, Max = 60, Order = 1)]
+    public static TimeSpan GracefulStopTimeout = TimeSpan.FromSeconds(3);
+
+    [ShowInUI(Min = 0.5, Max = 60, Order = 2)]
+    public static TimeSpan KillAttemptTimeout = TimeSpan.FromSeconds(3);
+
+    [ShowInUI(Min = 1, Max = 120, Order = 3)]
+    public static TimeSpan KillTotalTimeout = TimeSpan.FromSeconds(10);
+
+    [ShowInUI(Min = 0.5, Max = 60, Order = 4)]
+    public static TimeSpan JobTerminateTimeout = TimeSpan.FromSeconds(3);
+
     /// <summary>Starts only a process whose lifetime is secured by the application's Windows job.</summary>
     public static Process Start(JobObject job, ProcessStartInfo startInfo, DataReceivedEventHandler output, EventHandler exited)
     {
@@ -44,7 +56,7 @@ internal static class ChildProcess
         {
             if (!process.HasExited && graceful)
             {
-                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+                try { await process.WaitForExitAsync().WaitAsync(GracefulStopTimeout).ConfigureAwait(false); }
                 catch (TimeoutException) { Log($"Helper PID {process.Id} did not finish its graceful shutdown", isRun: IsLogEnabled); }
             }
             if (!process.HasExited)
@@ -53,13 +65,13 @@ internal static class ChildProcess
                     if (!process.HasExited) process.Kill(entireProcessTree: true);
                     await process.WaitForExitAsync(token).ConfigureAwait(false);
                 }, error => error is System.ComponentModel.Win32Exception,
-                    attemptTimeout: TimeSpan.FromSeconds(3), totalTimeout: TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                    attemptTimeout: KillAttemptTimeout, totalTimeout: KillTotalTimeout).ConfigureAwait(false);
             ChildProcessRegistry.Forget(process.Id);
         }
         catch (Exception primaryError)
         {
             Log("Individual helper shutdown failed; terminating its owned job", primaryError, isRun: IsLogEnabled);
-            try { job.TerminateAll(); await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+            try { job.TerminateAll(); await process.WaitForExitAsync().WaitAsync(JobTerminateTimeout).ConfigureAwait(false); }
             catch (Exception recoveryError) { throw new AggregateException("Helper shutdown recovery failed.", primaryError, recoveryError); }
             ChildProcessRegistry.Forget(process.Id);
         }

@@ -21,6 +21,12 @@ public sealed record ExitInfo(string IpAddress, string? CountryCode, bool Confir
 public static class ExitIpChecker
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(Min = 3, Max = 120, Order = 1)]
+    public static TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
+
+    [ShowInUI(Min = 5, Max = 180, Order = 2)]
+    public static TimeSpan RequestTimeout = TimeSpan.FromSeconds(45);
     /// <summary>
     /// The Tor Project's endpoint is tried first because it is the only one that can confirm the
     /// request really arrived over Tor. The plain-text services after it only report an address,
@@ -93,10 +99,10 @@ public static class ExitIpChecker
             Proxy = new WebProxy($"socks5://127.0.0.1:{socksPort}"),
             UseProxy = true,
             UseCookies = false,
-            ConnectTimeout = TimeSpan.FromSeconds(15)
+            ConnectTimeout = ConnectTimeout
         };
 
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(45) };
+        using var http = new HttpClient(handler) { Timeout = RequestTimeout };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
 
         var body = (await http.GetStringAsync(url, cancellationToken).ConfigureAwait(false)).Trim();

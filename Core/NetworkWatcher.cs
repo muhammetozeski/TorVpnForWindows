@@ -32,7 +32,8 @@ public sealed class NetworkWatcher : IDisposable
     /// produces a burst of address events over a second or two; acting on the first one would start
     /// the session over while the address is still being configured.
     /// </summary>
-    private static readonly TimeSpan SettleTime = TimeSpan.FromSeconds(3);
+    [ShowInUI(Min = 0.2, Max = 30, Order = 1)]
+    public static TimeSpan SettleTime = TimeSpan.FromSeconds(3);
 
     private readonly Func<string> _tunnelName;
     private readonly Lock _gate = new();

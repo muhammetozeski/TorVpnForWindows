@@ -15,6 +15,18 @@ namespace TorVpnForWindows.Core;
 public sealed partial class TorRunner : IAsyncDisposable
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(Min = 0.2, Max = 30, Order = 1)]
+    public static TimeSpan BootstrapPollInterval = TimeSpan.FromSeconds(2);
+
+    [ShowInUI(Min = 1, Max = 100, UnitKey = nameof(Localization.Strings.AdvUnitPercent), Order = 2)]
+    public static int EarlyBridgeFailureMaxProgress = 10;
+
+    [ShowInUI(Min = 3, Max = 180, Order = 3)]
+    public static TimeSpan ControlPortTimeout = TimeSpan.FromSeconds(30);
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 20, Max = 2000, Order = 4)]
+    public static TimeSpan ControlPortPollInterval = TimeSpan.FromMilliseconds(100);
     private readonly JobObject _job;
     private Process? _process;
     private TorControlClient? _control;
@@ -179,8 +191,8 @@ public sealed partial class TorRunner : IAsyncDisposable
             while (!completion.Task.IsCompleted)
             {
                 var finished = earlyFailure is not null
-                    ? await Task.WhenAny(completion.Task, earlyFailure, Task.Delay(2000, cancellationToken)).ConfigureAwait(false)
-                    : await Task.WhenAny(completion.Task, Task.Delay(2000, cancellationToken)).ConfigureAwait(false);
+                    ? await Task.WhenAny(completion.Task, earlyFailure, Task.Delay(BootstrapPollInterval, cancellationToken)).ConfigureAwait(false)
+                    : await Task.WhenAny(completion.Task, Task.Delay(BootstrapPollInterval, cancellationToken)).ConfigureAwait(false);
 
                 if (finished == completion.Task)
                 {
@@ -190,7 +202,7 @@ public sealed partial class TorRunner : IAsyncDisposable
                 if (earlyFailure is not null && finished == earlyFailure)
                 {
                     var reason = await earlyFailure.ConfigureAwait(false);
-                    if (_lastReportedProgress < 10)
+                    if (_lastReportedProgress < EarlyBridgeFailureMaxProgress)
                     {
                         throw new TimeoutException(reason);
                     }
@@ -345,7 +357,8 @@ public sealed partial class TorRunner : IAsyncDisposable
 
     private static async Task WaitForControlPortAsync(int port, CancellationToken cancellationToken)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(30);
+        var timeout = ControlPortTimeout;
+        var deadline = DateTime.UtcNow + timeout;
 
         while (DateTime.UtcNow < deadline)
         {
@@ -360,10 +373,10 @@ public sealed partial class TorRunner : IAsyncDisposable
                 }
             }
 
-            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(ControlPortPollInterval, cancellationToken).ConfigureAwait(false);
         }
 
-        throw new TimeoutException($"Tor did not open its control port on 127.0.0.1:{port} within 30 seconds.");
+        throw new TimeoutException($"Tor did not open its control port on 127.0.0.1:{port} within {timeout.TotalSeconds:0.#} seconds.");
     }
 
     private void ReportBootstrap(BootstrapStatus status)
@@ -411,7 +424,8 @@ public sealed partial class TorRunner : IAsyncDisposable
     private void NoteBridgeFailure(string line)
     {
         var totalBridges = BridgeLines.Count;
-        if (totalBridges == 0 || _lastReportedProgress >= 10)
+        var maxProgress = EarlyBridgeFailureMaxProgress;
+        if (totalBridges == 0 || _lastReportedProgress >= maxProgress)
         {
             return;
         }
@@ -436,7 +450,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             failedCount = _failedBridges.Count;
         }
 
-        if (failedCount >= totalBridges && _lastReportedProgress < 10)
+        if (failedCount >= totalBridges && _lastReportedProgress < maxProgress)
         {
             _earlyBridgeFailure?.TrySetResult(
                 $"All {totalBridges} configured bridge(s) failed to connect (stuck at {Math.Max(0, _lastReportedProgress)}%).");

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Linq.Expressions;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using TorVpnForWindows.Core;
 
 namespace TorVpnForWindows.Config;
@@ -232,6 +233,205 @@ public sealed record ProgramLists
     /// <returns>Unique, nonempty locations.</returns>
     static ImmutableArray<string> Clean(ImmutableArray<string> entries) => entries.IsDefault ? [] :
         [.. entries.Select(entry => entry?.Trim() ?? string.Empty).Where(entry => entry.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)];
+
+    public bool Equals(ProgramLists? other)
+    {
+        if (ReferenceEquals(this, other)) return true;
+        if (other is null) return false;
+        var aw = Whitelist.IsDefault ? ImmutableArray<string>.Empty : Whitelist;
+        var bw = other.Whitelist.IsDefault ? ImmutableArray<string>.Empty : other.Whitelist;
+        var ab = Blacklist.IsDefault ? ImmutableArray<string>.Empty : Blacklist;
+        var bb = other.Blacklist.IsDefault ? ImmutableArray<string>.Empty : other.Blacklist;
+        return Mode == other.Mode &&
+               aw.SequenceEqual(bw, StringComparer.OrdinalIgnoreCase) &&
+               ab.SequenceEqual(bb, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Mode);
+        if (!Whitelist.IsDefault) foreach (var item in Whitelist) hash.Add(item, StringComparer.OrdinalIgnoreCase);
+        if (!Blacklist.IsDefault) foreach (var item in Blacklist) hash.Add(item, StringComparer.OrdinalIgnoreCase);
+        return hash.ToHashCode();
+    }
+}
+
+/// <summary>
+/// Sparse per-profile overrides for static <see cref="ShowInUIAttribute"/> values. Entries equal to
+/// their compiled code default are never stored, so future default updates take effect automatically.
+/// </summary>
+[JsonConverter(typeof(AdvancedSettingsJsonConverter))]
+public sealed record AdvancedSettings
+{
+    public static AdvancedSettings Empty { get; } = new(ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal));
+
+    public ImmutableDictionary<string, string> Entries { get; }
+
+    [JsonIgnore]
+    public bool IsEmpty => Entries.Count == 0;
+
+    [JsonIgnore]
+    public int Count => Entries.Count;
+
+    public AdvancedSettings()
+        : this(ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal))
+    {
+    }
+
+    internal AdvancedSettings(ImmutableDictionary<string, string> entries)
+    {
+        Entries = entries.WithComparers(StringComparer.Ordinal);
+    }
+
+    public bool HasOverride(string key) => Entries.ContainsKey(key);
+
+    public object GetEffectiveValue(ShowInUIEntry entry)
+    {
+        if (Entries.TryGetValue(entry.Key, out var rawJson))
+        {
+            using var doc = JsonDocument.Parse(rawJson);
+            if (entry.TryDeserializeJson(doc.RootElement, out var parsed))
+            {
+                return parsed;
+            }
+        }
+
+        return entry.CodeDefault;
+    }
+
+    public AdvancedSettings WithValue(ShowInUIEntry entry, object value)
+    {
+        var clean = entry.NormalizeObject(value);
+        if (entry.IsAtDefault(clean))
+        {
+            return WithoutKey(entry.Key);
+        }
+
+        var json = entry.SerializeCanonicalJson(clean);
+        return Entries.TryGetValue(entry.Key, out var existing) && existing == json
+            ? this
+            : new AdvancedSettings(Entries.SetItem(entry.Key, json));
+    }
+
+    public AdvancedSettings WithoutKey(string key) =>
+        Entries.ContainsKey(key) ? new AdvancedSettings(Entries.Remove(key)) : this;
+
+    internal AdvancedSettings Normalized()
+    {
+        if (Entries.IsEmpty)
+        {
+            return Empty;
+        }
+
+        var builder = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
+        foreach (var (key, rawJson) in Entries)
+        {
+            var entry = ShowInUIRegistry.Find(key);
+            if (entry is null) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(rawJson);
+                if (entry.TryDeserializeJson(doc.RootElement, out var parsed) && !entry.IsAtDefault(parsed))
+                {
+                    builder[entry.Key] = entry.SerializeCanonicalJson(parsed);
+                }
+            }
+            catch (JsonException)
+            {
+                // Drop unreadable entry rather than corrupting the profile.
+            }
+        }
+
+        return builder.Count == 0 ? Empty : new AdvancedSettings(builder.ToImmutable());
+    }
+
+    internal static SettingsEffect EffectsBetween(AdvancedSettings? before, AdvancedSettings? after)
+    {
+        var a = before ?? Empty;
+        var b = after ?? Empty;
+        if (a.IsEmpty && b.IsEmpty) return SettingsEffect.None;
+
+        var effect = SettingsEffect.None;
+        foreach (var key in a.Entries.Keys.Union(b.Entries.Keys, StringComparer.Ordinal))
+        {
+            var va = a.Entries.GetValueOrDefault(key);
+            var vb = b.Entries.GetValueOrDefault(key);
+            if (va != vb && ShowInUIRegistry.Find(key) is { } entry)
+            {
+                effect |= entry.Attribute.Effect;
+            }
+        }
+
+        return effect;
+    }
+
+    public bool Equals(AdvancedSettings? other)
+    {
+        if (ReferenceEquals(this, other)) return true;
+        if (other is null) return false;
+        if (Entries.Count != other.Entries.Count) return false;
+        foreach (var (key, value) in Entries)
+        {
+            if (!other.Entries.TryGetValue(key, out var otherValue) || value != otherValue)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        foreach (var (key, value) in Entries.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            hash.Add(key, StringComparer.Ordinal);
+            hash.Add(value, StringComparer.Ordinal);
+        }
+
+        return hash.ToHashCode();
+    }
+}
+
+internal sealed class AdvancedSettingsJsonConverter : JsonConverter<AdvancedSettings>
+{
+    public override AdvancedSettings Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return AdvancedSettings.Empty;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new JsonException("Advanced settings must be a JSON object.");
+        }
+
+        using var doc = JsonDocument.ParseValue(ref reader);
+        var map = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            map[prop.Name] = prop.Value;
+        }
+
+        var normalized = ShowInUIRegistry.NormalizeMap(map);
+        return normalized.IsEmpty ? AdvancedSettings.Empty : new AdvancedSettings(normalized);
+    }
+
+    public override void Write(Utf8JsonWriter writer, AdvancedSettings value, JsonSerializerOptions options)
+    {
+        writer.WriteStartObject();
+        foreach (var (key, rawJson) in value.Entries.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            writer.WritePropertyName(key);
+            using var doc = JsonDocument.Parse(rawJson);
+            doc.RootElement.WriteTo(writer);
+        }
+
+        writer.WriteEndObject();
+    }
 }
 
 /// <summary>The single set of values belonging to a profile; a connection captures this immutable value.</summary>
@@ -256,6 +456,7 @@ public record SettingsValues
     public int TorSocksPort { get; init; } = 9250;
     public int TorDnsPort { get; init; } = 9253;
     public int TorControlPort { get; init; } = 9251;
+    public AdvancedSettings Advanced { get; init; } = AdvancedSettings.Empty;
 
     /// <summary>Validates data at the file boundary without silently disabling an empty custom bridge mode.</summary>
     /// <returns>Preferences safe to present and apply.</returns>
@@ -279,8 +480,63 @@ public record SettingsValues
             TunInterfaceName = string.IsNullOrWhiteSpace(TunInterfaceName) ? defaults.TunInterfaceName : TunInterfaceName.Trim(),
             TorSocksPort = TorSocksPort is > 0 and <= 65535 ? TorSocksPort : defaults.TorSocksPort,
             TorDnsPort = TorDnsPort is > 0 and <= 65535 ? TorDnsPort : defaults.TorDnsPort,
-            TorControlPort = TorControlPort is > 0 and <= 65535 ? TorControlPort : defaults.TorControlPort
+            TorControlPort = TorControlPort is > 0 and <= 65535 ? TorControlPort : defaults.TorControlPort,
+            Advanced = (Advanced ?? AdvancedSettings.Empty).Normalized()
         };
+    }
+
+    public virtual bool Equals(SettingsValues? other)
+    {
+        if (ReferenceEquals(this, other)) return true;
+        if (other is null) return false;
+        var aBridges = CustomBridges.IsDefault ? ImmutableArray<string>.Empty : CustomBridges;
+        var bBridges = other.CustomBridges.IsDefault ? ImmutableArray<string>.Empty : other.CustomBridges;
+        return string.Equals(Language, other.Language, StringComparison.Ordinal) &&
+               string.Equals(ExitCountry, other.ExitCountry, StringComparison.Ordinal) &&
+               BridgeMode == other.BridgeMode &&
+               string.Equals(MeekFront, other.MeekFront, StringComparison.Ordinal) &&
+               aBridges.SequenceEqual(bBridges, StringComparer.Ordinal) &&
+               Equals(BridgeFallbacks, other.BridgeFallbacks) &&
+               KillSwitch == other.KillSwitch &&
+               StrictRoute == other.StrictRoute &&
+               AllowLan == other.AllowLan &&
+               Equals(InternetLists, other.InternetLists) &&
+               Equals(TunnelLists, other.TunnelLists) &&
+               AutoConnect == other.AutoConnect &&
+               MinimizeToTray == other.MinimizeToTray &&
+               StartMinimized == other.StartMinimized &&
+               string.Equals(TunInterfaceName, other.TunInterfaceName, StringComparison.Ordinal) &&
+               Mtu == other.Mtu &&
+               TorSocksPort == other.TorSocksPort &&
+               TorDnsPort == other.TorDnsPort &&
+               TorControlPort == other.TorControlPort &&
+               Equals(Advanced, other.Advanced);
+    }
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Language, StringComparer.Ordinal);
+        hash.Add(ExitCountry, StringComparer.Ordinal);
+        hash.Add(BridgeMode);
+        hash.Add(MeekFront, StringComparer.Ordinal);
+        if (!CustomBridges.IsDefault) foreach (var b in CustomBridges) hash.Add(b, StringComparer.Ordinal);
+        hash.Add(BridgeFallbacks);
+        hash.Add(KillSwitch);
+        hash.Add(StrictRoute);
+        hash.Add(AllowLan);
+        hash.Add(InternetLists);
+        hash.Add(TunnelLists);
+        hash.Add(AutoConnect);
+        hash.Add(MinimizeToTray);
+        hash.Add(StartMinimized);
+        hash.Add(TunInterfaceName, StringComparer.Ordinal);
+        hash.Add(Mtu);
+        hash.Add(TorSocksPort);
+        hash.Add(TorDnsPort);
+        hash.Add(TorControlPort);
+        hash.Add(Advanced);
+        return hash.ToHashCode();
     }
 }
 
@@ -364,10 +620,14 @@ public static class SettingDefinitions
     public static readonly SettingDefinition<int> TorSocksPort = new(v => v.TorSocksPort, (v, x) => v with { TorSocksPort = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<int> TorDnsPort = new(v => v.TorDnsPort, (v, x) => v with { TorDnsPort = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<int> TorControlPort = new(v => v.TorControlPort, (v, x) => v with { TorControlPort = x }, SettingsEffect.Connection);
+    public static readonly SettingDefinition<AdvancedSettings> Advanced = new(v => v.Advanced, (v, x) => v with { Advanced = x });
 
     /// <summary>Computes changes using the same definitions used by every editor.</summary>
-    internal static SettingsEffect Effects(SettingsValues before, SettingsValues after) => SettingDefinition.Definitions
-        .Where(setting => setting.Changed(before, after)).Aggregate(SettingsEffect.None, (effect, setting) => effect | setting.Effect);
+    internal static SettingsEffect Effects(SettingsValues before, SettingsValues after) =>
+        SettingDefinition.Definitions
+            .Where(setting => setting.Changed(before, after))
+            .Aggregate(SettingsEffect.None, (effect, setting) => effect | setting.Effect)
+        | AdvancedSettings.EffectsBetween(before.Advanced, after.Advanced);
 }
 
 /// <summary>Owns profile identity, protected defaults and persist-before-publish settings transactions.</summary>
@@ -376,7 +636,41 @@ public sealed class AppSettings
     const bool IsLogEnabled = true;
     public const string DefaultProfileName = "Default";
     static readonly JsonSerializerOptions SerializerOptions = new()
-    { WriteIndented = true, Converters = { new JsonStringEnumConverter() }, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() },
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver { Modifiers = { OmitDefaultSettingsProperties } }
+    };
+
+    /// <summary>
+    /// Omits every property of <see cref="SettingsValues"/> whose value equals the compiled default
+    /// in <see cref="SettingDefinitions.Defaults"/> (<c>O(1)</c> per property), so untouched preferences
+    /// follow future code default updates instead of freezing old defaults in <c>settings.json</c>.
+    /// </summary>
+    static void OmitDefaultSettingsProperties(JsonTypeInfo typeInfo)
+    {
+        if (typeInfo.Type != typeof(SettingsValues)) return;
+        foreach (var property in typeInfo.Properties)
+        {
+            if (property.Get is null) continue;
+            var defaultValue = property.Get(SettingDefinitions.Defaults);
+            property.ShouldSerialize = (_, currentValue) => !SettingPropertyValueEquals(currentValue, defaultValue);
+        }
+    }
+
+    static bool SettingPropertyValueEquals(object? currentValue, object? defaultValue)
+    {
+        if (ReferenceEquals(currentValue, defaultValue)) return true;
+        if (currentValue is ImmutableArray<string> curArr && defaultValue is ImmutableArray<string> defArr)
+        {
+            var a = curArr.IsDefault ? ImmutableArray<string>.Empty : curArr;
+            var b = defArr.IsDefault ? ImmutableArray<string>.Empty : defArr;
+            return a.SequenceEqual(b, StringComparer.Ordinal);
+        }
+
+        return Equals(currentValue, defaultValue);
+    }
     readonly Lock Gate = new();
     readonly string FilePath;
     SettingsDocument Document;
@@ -410,7 +704,11 @@ public sealed class AppSettings
     {
         filePath ??= AppPaths.SettingsFile;
         if (!File.Exists(filePath))
-            return new(new([new("Profile 1", SettingDefinitions.Defaults)], "Profile 1"), filePath, true);
+        {
+            var initial = new AppSettings(new([new("Profile 1", SettingDefinitions.Defaults)], "Profile 1"), filePath, true);
+            ShowInUIRegistry.Apply(initial.Values.Advanced);
+            return initial;
+        }
         SettingsDocument document;
         bool needsMigration = false;
         try { document = ExecuteResiliently(() => Read(filePath, out needsMigration), IsSharingViolation); }
@@ -420,6 +718,7 @@ public sealed class AppSettings
             throw;
         }
         var loaded = new AppSettings(document, filePath);
+        ShowInUIRegistry.Apply(loaded.Values.Advanced);
         if (needsMigration) loaded.Save();
         return loaded;
     }
@@ -507,8 +806,44 @@ public sealed class AppSettings
     {
         EnsureEditable();
         if (!setting.CanReset) return false;
-        Update(setting.Reset(Values), setting.Effect);
+        var nextValues = setting.Reset(Values);
+        var effect = setting.Effect | AdvancedSettings.EffectsBetween(Values.Advanced, nextValues.Advanced);
+        Update(nextValues, effect);
         return true;
+    }
+
+    /// <summary>Sets or clears one <see cref="ShowInUIAttribute"/> override on the active profile.</summary>
+    public void SetAdvanced(ShowInUIEntry entry, object value)
+    {
+        lock (Gate)
+        {
+            var nextAdvanced = Values.Advanced.WithValue(entry, value);
+            var effect = AdvancedSettings.EffectsBetween(Values.Advanced, nextAdvanced);
+            Update(Values with { Advanced = nextAdvanced }, effect);
+        }
+    }
+
+    /// <summary>Restores one <see cref="ShowInUIAttribute"/> setting to its compiled default and removes it from JSON.</summary>
+    public void ResetAdvanced(ShowInUIEntry entry)
+    {
+        lock (Gate)
+        {
+            var nextAdvanced = Values.Advanced.WithoutKey(entry.Key);
+            var effect = AdvancedSettings.EffectsBetween(Values.Advanced, nextAdvanced);
+            Update(Values with { Advanced = nextAdvanced }, effect);
+        }
+    }
+
+    /// <summary>Restores all <see cref="ShowInUIAttribute"/> overrides on the active profile to compiled defaults.</summary>
+    public void ResetAllAdvanced()
+    {
+        lock (Gate)
+        {
+            EnsureEditable();
+            if (Values.Advanced.IsEmpty) return;
+            var effect = AdvancedSettings.EffectsBetween(Values.Advanced, AdvancedSettings.Empty);
+            Update(Values with { Advanced = AdvancedSettings.Empty }, effect);
+        }
     }
 
     /// <summary>Replaces only the selected profile's immutable settings.</summary>
@@ -531,7 +866,12 @@ public sealed class AppSettings
     /// <param name="effect">Required consumers' refreshes after persistence.</param>
     void Commit(SettingsDocument next, SettingsEffect effect)
     {
-        lock (Gate) { Write(next); Document = next; }
+        lock (Gate)
+        {
+            Write(next);
+            Document = next;
+            ShowInUIRegistry.Apply(Values.Advanced);
+        }
         foreach (Action<SettingsEffect> handler in Changed?.GetInvocationList() ?? [])
             RunSafely(() => handler(effect), operationName: "Settings committed notification");
     }

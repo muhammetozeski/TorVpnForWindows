@@ -28,7 +28,8 @@ public static class EncryptedDns
     /// Alternative Name, ordered with Quad9 first and Cloudflare as last-resort fallback. All of
     /// them speak standard RFC 8484 binary DNS wireformat (<c>application/dns-message</c>).
     /// </summary>
-    private static readonly string[] DefaultResolvers =
+    [ShowInUI(Effect = TorVpnForWindows.Config.SettingsEffect.Connection, Order = 1)]
+    public static string[] DefaultResolvers =
     [
         "9.9.9.9",
         "149.112.112.112",
@@ -39,9 +40,6 @@ public static class EncryptedDns
         "1.1.1.1",
         "1.0.0.1"
     ];
-
-    private static readonly HashSet<string> KnownDohAddresses =
-        new(DefaultResolvers, StringComparer.Ordinal);
 
     private static readonly HashSet<string> Quad9Addresses = new(StringComparer.Ordinal)
     {
@@ -61,18 +59,19 @@ public static class EncryptedDns
     /// </summary>
     public static IReadOnlyList<string> OrderedResolvers(IReadOnlyList<string>? upstreamDnsServers = null)
     {
+        var configuredResolvers = DefaultResolvers is { Length: > 0 } current ? current : ["9.9.9.9"];
         var upstream = upstreamDnsServers ?? NetworkProbe.GetUpstreamDnsServers();
-        var ordered = new List<string>(DefaultResolvers.Length);
+        var ordered = new List<string>(configuredResolvers.Length);
 
         foreach (var candidate in upstream)
         {
-            if (KnownDohAddresses.Contains(candidate) && !ordered.Contains(candidate, StringComparer.Ordinal))
+            if (configuredResolvers.Contains(candidate, StringComparer.Ordinal) && !ordered.Contains(candidate, StringComparer.Ordinal))
             {
                 ordered.Add(candidate);
             }
         }
 
-        foreach (var fallback in DefaultResolvers)
+        foreach (var fallback in configuredResolvers)
         {
             if (!ordered.Contains(fallback, StringComparer.Ordinal))
             {
@@ -112,10 +111,18 @@ public static class EncryptedDns
             }
         }
 
-        return "9.9.9.9";
+        return DefaultResolvers.FirstOrDefault(r => Quad9Addresses.Contains(r))
+            ?? (DefaultResolvers.Length > 0 ? DefaultResolvers[0] : "9.9.9.9");
     }
 
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    [ShowInUI(Min = 2, Max = 60, Order = 2)]
+    public static TimeSpan Timeout = TimeSpan.FromSeconds(10);
+
+    [ShowInUI(Min = 0, Max = 5, Order = 3)]
+    public static int QueryRetryCount = 1;
+
+    [ShowInUI(Min = 3, Max = 120, Order = 4)]
+    public static TimeSpan TotalTimeout = TimeSpan.FromSeconds(21);
 
     /// <summary>
     /// Looks the name up and returns its addresses, or an empty list when every resolver failed.
@@ -141,8 +148,8 @@ public static class EncryptedDns
                 var addresses = await ExecuteResilientlyAsync(
                     token => QueryAsync(resolver, hostname, token),
                     static exception => exception is HttpRequestException or IOException or Polly.Timeout.TimeoutRejectedException,
-                    cancellationToken, retryCount: 1, attemptTimeout: Timeout,
-                    totalTimeout: TimeSpan.FromSeconds(21)).ConfigureAwait(false);
+                    cancellationToken, retryCount: Math.Max(0, QueryRetryCount), attemptTimeout: Timeout,
+                    totalTimeout: TotalTimeout).ConfigureAwait(false);
 
                 if (addresses.Count > 0)
                 {

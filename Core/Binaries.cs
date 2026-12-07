@@ -28,6 +28,9 @@ public sealed record ResolvedBinary(string Path, BinarySource Source, string? Ve
 public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, ResolvedBinary SingBox)
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(Min = 1, Max = 60, Order = 1)]
+    public static TimeSpan VersionProbeTimeout = TimeSpan.FromSeconds(8);
     readonly Lock RuntimeGate = new();
     readonly HashSet<string> RuntimePaths = new(StringComparer.OrdinalIgnoreCase);
     static readonly Lock ExtractionGate = new();
@@ -325,11 +328,11 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 return null;
             }
 
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            using var timeout = new CancellationTokenSource(VersionProbeTimeout);
             var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
             var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
 
-            if (!process.WaitForExit(8000))
+            if (!process.WaitForExit((int)Math.Clamp(VersionProbeTimeout.TotalMilliseconds, 500, 120000)))
             {
                 try
                 {

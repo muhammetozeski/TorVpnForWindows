@@ -17,7 +17,8 @@ public sealed record SessionEndpoints(int SocksPort, int DnsPort, int ControlPor
     /// excluded from the tunnel when the user allows local network access. 198.18.0.0/15 is
     /// reserved for benchmarking and is not used on real networks.
     /// </summary>
-    public const string OnionMapRange = "198.18.0.0/15";
+    [ShowInUI(Effect = SettingsEffect.Connection, Order = 1)]
+    public static string OnionMapRange = "198.18.0.0/15";
 }
 
 public static class TorRcBuilder

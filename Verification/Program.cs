@@ -20,6 +20,7 @@ internal static class Program
             if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any())
                 throw new ArgumentException("The fixture directory must already exist and be empty.");
             Profiles(folder);
+            SparseAndAdvancedSettings(folder);
             if (settingsOnly) { Console.WriteLine("Settings verification passed."); return 0; }
             Routing(folder);
             Bridges();
@@ -92,6 +93,134 @@ internal static class Program
         Check(effect == SettingsEffect.Language, "Language effect is defined in the setting, not an editor");
         migrated.Set(SettingDefinitions.KillSwitch, false);
         Check(effect == SettingsEffect.Connection, "Connection effect follows the same typed definition");
+    }
+
+    /// <summary>Checks sparse default-omitting JSON persistence, [ShowInUI] reflection discovery, live static synchronization across profiles, and reset removal.</summary>
+    static void SparseAndAdvancedSettings(string folder)
+    {
+        var entries = ShowInUIRegistry.Entries;
+        Check(entries.Count >= 65, $"[ShowInUI] reflection discovers all {entries.Count} central settings across classes");
+        Check(entries.All(e => !string.IsNullOrWhiteSpace(e.DisplayTitle) && e.DisplayTitle != e.FallbackTitle),
+            "Every [ShowInUI] entry resolves an explicit localized Turkish label");
+
+        using (var enStream = typeof(App).Assembly.GetManifestResourceStream("TorVpnForWindows.lang.en.xml")!)
+        {
+            var enDoc = System.Xml.Linq.XDocument.Load(enStream);
+            var enNames = enDoc.Root!.Elements("s")
+                .Select(x => x.Attribute("name")?.Value ?? string.Empty)
+                .ToHashSet(StringComparer.Ordinal);
+            Check(entries.All(e => enNames.Contains("Adv" + e.TypeName + e.MemberName)),
+                "Every [ShowInUI] entry has a matching English translation in lang.en.xml");
+        }
+
+        string file = Path.Combine(folder, "sparse-settings.json");
+        var settings = AppSettings.Load(file);
+        settings.Save();
+
+        using (var initialDoc = JsonDocument.Parse(File.ReadAllText(file)))
+        {
+            var profileSettings = initialDoc.RootElement.GetProperty("Profiles")[0].GetProperty("Settings");
+            Check(!profileSettings.EnumerateObject().Any(),
+                "Untouched profile serializes an empty Settings object with zero default bloat");
+        }
+
+        // Non-default boolean whose default is true (KillSwitch = true -> false) must be written,
+        // and removed again once restored to true.
+        settings.Set(SettingDefinitions.KillSwitch, false);
+        using (var ksOffDoc = JsonDocument.Parse(File.ReadAllText(file)))
+        {
+            var profileSettings = ksOffDoc.RootElement.GetProperty("Profiles")[0].GetProperty("Settings");
+            Check(profileSettings.TryGetProperty("KillSwitch", out var ksProp) && !ksProp.GetBoolean() &&
+                  profileSettings.EnumerateObject().Count() == 1,
+                "Sparse JSON writes only the single non-default preference (KillSwitch=false)");
+        }
+
+        settings.Set(SettingDefinitions.KillSwitch, true);
+        using (var ksRestoredDoc = JsonDocument.Parse(File.ReadAllText(file)))
+        {
+            var profileSettings = ksRestoredDoc.RootElement.GetProperty("Profiles")[0].GetProperty("Settings");
+            Check(!profileSettings.TryGetProperty("KillSwitch", out _),
+                "Restoring a preference to its compiled default deletes it from settings.json");
+        }
+
+        var settleEntry = ShowInUIRegistry.Find("NetworkWatcher.SettleTime")!;
+        var asyncDelayEntry = ShowInUIRegistry.Find("Resilience.AsyncRetryDelay")!;
+        var cacheLifeEntry = ShowInUIRegistry.Find("BridgeProvider.CacheLifetime")!;
+        var backoffEntry = ShowInUIRegistry.Find("VpnService.RetryBackoffSeconds")!;
+        var tunIpv4Entry = ShowInUIRegistry.Find("SingBoxConfigBuilder.TunIpv4")!;
+
+        SettingsEffect observedEffect = SettingsEffect.None;
+        settings.Changed += e => observedEffect = e;
+
+        // TimeSpan (seconds, milliseconds, days) + double[] + connection-effect string:
+        Check(settleEntry.TryParseInput("7.5", out var settleParsed), "TimeSpan seconds entry parses float seconds");
+        settings.SetAdvanced(settleEntry, settleParsed);
+        Check(NetworkWatcher.SettleTime == TimeSpan.FromSeconds(7.5) && observedEffect == SettingsEffect.None,
+            "[ShowInUI] updates live static TimeSpan (seconds) immediately without unnecessary connection restart");
+
+        Check(asyncDelayEntry.TryParseInput("450", out var msParsed), "TimeSpan FromMilliseconds entry parses milliseconds");
+        settings.SetAdvanced(asyncDelayEntry, msParsed);
+        Check(BridgeProvider.CacheLifetime == TimeSpan.FromDays(3), "Unchanged [ShowInUI] entry keeps its compiled default");
+
+        Check(cacheLifeEntry.TryParseInput("5", out var daysParsed), "TimeSpan FromDays entry parses days");
+        settings.SetAdvanced(cacheLifeEntry, daysParsed);
+        Check(BridgeProvider.CacheLifetime == TimeSpan.FromDays(5), "[ShowInUI] FromDays updates live TimeSpan in days");
+
+        Check(backoffEntry.TryParseInput("1, 3, 9", out var backoffParsed), "Array [ShowInUI] entry parses comma-separated numbers");
+        settings.SetAdvanced(backoffEntry, backoffParsed);
+        Check(VpnService.RetryBackoffSeconds.SequenceEqual([1d, 3d, 9d]), "[ShowInUI] updates live static array");
+
+        observedEffect = SettingsEffect.None;
+        settings.SetAdvanced(tunIpv4Entry, "172.19.0.5/30");
+        Check(SingBoxConfigBuilder.TunIpv4 == "172.19.0.5/30" && observedEffect == SettingsEffect.Connection,
+            "[ShowInUI] entry with Connection effect signals connection refresh");
+
+        using (var advDoc = JsonDocument.Parse(File.ReadAllText(file)))
+        {
+            var advObj = advDoc.RootElement.GetProperty("Profiles")[0].GetProperty("Settings").GetProperty("Advanced");
+            Check(advObj.GetProperty("NetworkWatcher.SettleTime").GetDouble() == 7.5 &&
+                  advObj.GetProperty("Resilience.AsyncRetryDelay").GetDouble() == 450 &&
+                  advObj.GetProperty("BridgeProvider.CacheLifetime").GetDouble() == 5 &&
+                  advObj.GetProperty("SingBoxConfigBuilder.TunIpv4").GetString() == "172.19.0.5/30" &&
+                  advObj.EnumerateObject().Count() == 5,
+                "Sparse Advanced JSON stores only overridden keys in their declared units");
+        }
+
+        // Setting an overridden [ShowInUI] value back to its code default (3 s) must delete the key from JSON.
+        settings.SetAdvanced(settleEntry, TimeSpan.FromSeconds(3));
+        using (var afterDefaultSetDoc = JsonDocument.Parse(File.ReadAllText(file)))
+        {
+            var advObj = afterDefaultSetDoc.RootElement.GetProperty("Profiles")[0].GetProperty("Settings").GetProperty("Advanced");
+            Check(!advObj.TryGetProperty("NetworkWatcher.SettleTime", out _) && NetworkWatcher.SettleTime == TimeSpan.FromSeconds(3),
+                "Assigning the compiled default value removes the key from Advanced JSON");
+        }
+
+        // Switching to a fresh profile or Default must isolate static fields back to compiled defaults,
+        // and switching back to Profile 1 must re-apply Profile 1's overrides!
+        settings.CreateProfile();
+        Check(BridgeProvider.CacheLifetime == TimeSpan.FromDays(3) &&
+              SingBoxConfigBuilder.TunIpv4 == "172.19.0.1/30" &&
+              VpnService.RetryBackoffSeconds.SequenceEqual([2d, 5d, 10d, 20d, 30d]),
+            "Switching to a clean profile restores live [ShowInUI] static fields to compiled defaults");
+
+        settings.SelectProfile("Profile 1");
+        var reloaded = AppSettings.Load(file);
+        Check(reloaded.ActiveProfileName == "Profile 1" &&
+              BridgeProvider.CacheLifetime == TimeSpan.FromDays(5) &&
+              SingBoxConfigBuilder.TunIpv4 == "172.19.0.5/30" &&
+              VpnService.RetryBackoffSeconds.SequenceEqual([1d, 3d, 9d]),
+            "Reloading from disk restores active profile's [ShowInUI] overrides into live static fields");
+
+        reloaded.ResetAllAdvanced();
+        using (var clearedDoc = JsonDocument.Parse(File.ReadAllText(file)))
+        {
+            var profileSettings = clearedDoc.RootElement.GetProperty("Profiles")[0].GetProperty("Settings");
+            Check(!profileSettings.TryGetProperty("Advanced", out _) &&
+                  BridgeProvider.CacheLifetime == TimeSpan.FromDays(3) &&
+                  SingBoxConfigBuilder.TunIpv4 == "172.19.0.1/30" &&
+                  VpnService.RetryBackoffSeconds.SequenceEqual([2d, 5d, 10d, 20d, 30d]),
+                "ResetAllAdvanced restores every live static field and omits the Advanced block from settings.json");
+        }
     }
 
     /// <summary>Checks exact image permissions, Conflux suppression, and encrypted DNS/routing contracts for all list modes.</summary>

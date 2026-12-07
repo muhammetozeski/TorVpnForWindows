@@ -23,8 +23,12 @@ public sealed record LogEntry(DateTime Timestamp, LogSource Source, string Messa
 public static partial class Logger
 {
     const bool IsLogEnabled = true;
-    private const int MaxInMemory = 2000;
-    private const long MaxFileBytes = 4 * 1024 * 1024;
+
+    [ShowInUI(Min = 100, Max = 50000, UnitKey = nameof(Localization.Strings.AdvUnitLines), Order = 1)]
+    public static int MaxInMemory = 2000;
+
+    [ShowInUI(Min = 262144, Max = 104857600, UnitKey = nameof(Localization.Strings.AdvUnitBytes), Order = 2)]
+    public static long MaxFileBytes = 4 * 1024 * 1024;
 
     private static readonly ConcurrentQueue<LogEntry> Buffer = new();
     private static readonly Lock FileGate = new();
@@ -103,8 +107,11 @@ public static partial class Logger
     // The first ten are written as they arrive. After that the message becomes a single running line
     // carrying the count and the span it covers, rewritten as the count grows, so the information is
     // all still there and takes one line instead of hundreds of thousands.
-    private const int RepeatsBeforeCollapsing = 10;
-    private static readonly TimeSpan RepeatSummaryInterval = TimeSpan.FromSeconds(5);
+    [ShowInUI(Min = 2, Max = 1000, Order = 3)]
+    public static int RepeatsBeforeCollapsing = 10;
+
+    [ShowInUI(Min = 1, Max = 120, Order = 4)]
+    public static TimeSpan RepeatSummaryInterval = TimeSpan.FromSeconds(5);
 
     private static string? _lastKey;
     private static string? _lastText;

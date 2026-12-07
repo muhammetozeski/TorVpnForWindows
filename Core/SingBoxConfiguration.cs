@@ -131,9 +131,18 @@ public sealed class RouteRule
 public static class SingBoxConfigBuilder
 {
     public const string TunTag = "tun-in";
-    public const string TunIpv4 = "172.19.0.1/30";
-    public const string TunIpv6 = "fdfe:dcba:9876::1/126";
-    static readonly string[] PrivateRanges =
+
+    [ShowInUI(Effect = SettingsEffect.Connection, Order = 1)]
+    public static string TunIpv4 = "172.19.0.1/30";
+
+    [ShowInUI(Effect = SettingsEffect.Connection, Order = 2)]
+    public static string TunIpv6 = "fdfe:dcba:9876::1/126";
+
+    [ShowInUI(Effect = SettingsEffect.Connection, Order = 3)]
+    public static string LogLevel = "warn";
+
+    [ShowInUI(Effect = SettingsEffect.Connection, Order = 4)]
+    public static string[] PrivateRanges =
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10"];
     public static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -191,6 +200,7 @@ public static class SingBoxConfigBuilder
 
         var document = new SingBoxConfiguration
         {
+            Log = new() { Level = string.IsNullOrWhiteSpace(LogLevel) ? "warn" : LogLevel.Trim() },
             Dns = new()
             {
                 Servers =

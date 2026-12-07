@@ -190,6 +190,116 @@ internal static class Strings
     public static string SettingMtu = "MTU";
     public static string SettingRestartNeeded = "Değişiklikler bir sonraki bağlantıda geçerli olur.";
 
+    // ---- settings: detailed [ShowInUI] panel ----
+    public static string AdvancedCardTitle = "Ayrıntılı ayarlar";
+    public static string AdvancedCardHint =
+        "Dayanıklılık, zaman aşımı ve ağ eşikleri. Yalnızca değiştirdiğiniz değerler profile yazılır.";
+    public static string AdvancedResetAll = "Tümünü sıfırla";
+    public static string AdvancedModifiedCountFormat = "{0} özel";
+    public static string AdvancedSearchPlaceholder = "Ayar veya değişken ara…";
+    public static string AdvancedNoMatch = "Aramaya uyan ayar yok.";
+    public static string AdvancedDefaultTooltipFormat = "Varsayılan: {0}";
+    public static string AdvancedRangeTooltipFormat = "Aralık: {0} – {1}";
+    public static string AdvancedSectionConnection = "BAĞLANTI VE DAYANIKLILIK";
+    public static string AdvancedSectionTor = "TOR VE KÖPRÜLER";
+    public static string AdvancedSectionTunnel = "TÜNEL VE ŞİFRELİ DNS";
+    public static string AdvancedSectionProcesses = "SÜREÇLER VE GÜNLÜK";
+
+    public static string AdvUnitSeconds = "sn";
+    public static string AdvUnitMilliseconds = "ms";
+    public static string AdvUnitMinutes = "dk";
+    public static string AdvUnitHours = "sa";
+    public static string AdvUnitDays = "gün";
+    public static string AdvUnitBytes = "B";
+    public static string AdvUnitPercent = "%";
+    public static string AdvUnitLines = "satır";
+
+    public static string AdvVpnServiceRetryBackoffSeconds = "Yeniden deneme bekleme basamakları";
+    public static string AdvVpnServiceStageSwitchDelay = "Köprü adımları arası geçiş beklemesi";
+    public static string AdvVpnServiceMinStageRemainingSlice = "Yeni deneme için gereken en az kalan adım süresi";
+    public static string AdvVpnServiceNewIdentityDelay = "Yeni devre sonrası çıkış kontrol beklemesi";
+    public static string AdvVpnServiceStallPollInterval = "Bootstrap takılma kontrol aralığı";
+    public static string AdvVpnServiceStallByteThreshold = "İlerleme sayılacak en az okunan veri";
+    public static string AdvVpnServiceDefaultStallAllowance = "Standart / obfs4 takılma zaman aşımı";
+    public static string AdvVpnServiceMeekStallAllowance = "meek takılma zaman aşımı";
+    public static string AdvVpnServiceSnowflakeStallAllowance = "Snowflake takılma zaman aşımı";
+    public static string AdvVpnServiceNetworkWaitPollInterval = "Ağ yokken yoklama aralığı";
+    public static string AdvVpnServiceHealthCheckInterval = "Canlı devre sağlık kontrol aralığı";
+    public static string AdvVpnServiceHealthFailuresBeforeGivingUp = "Yeniden başlatma öncesi ardışık devre hatası";
+    public static string AdvVpnServiceRouteFailuresBeforeGivingUp = "Yeniden başlatma öncesi sing-box rota hatası";
+    public static string AdvVpnServiceTunnelProbeUrls = "Tünel doğrulama hedef adresleri";
+    public static string AdvVpnServiceTunnelProbeAttempts = "Tünel doğrulama deneme sayısı";
+    public static string AdvVpnServiceTunnelProbeConnectTimeout = "Tünel doğrulama bağlantı zaman aşımı";
+    public static string AdvVpnServiceTunnelProbeRequestTimeout = "Tünel doğrulama istek zaman aşımı";
+    public static string AdvVpnServiceTunnelProbeRetryDelay = "Tünel doğrulama denemeler arası bekleme";
+    public static string AdvVpnServiceStatsPollInterval = "Trafik hız sayacı yenileme aralığı";
+    public static string AdvVpnServiceStatsErrorDelay = "Trafik sayacı hata sonrası bekleme";
+    public static string AdvVpnServiceDiscoveryFastWindow = "Alt süreç hızlı keşif süresi";
+    public static string AdvVpnServiceDiscoveryFastPollInterval = "Alt süreç hızlı keşif yoklama aralığı";
+    public static string AdvVpnServiceDiscoverySlowPollInterval = "Alt süreç normal keşif yoklama aralığı";
+
+    public static string AdvNetworkWatcherSettleTime = "Ağ değişimi durulma beklemesi";
+
+    public static string AdvResilienceSyncMaxRetries = "Senkron dosya işlemi yeniden deneme sayısı";
+    public static string AdvResilienceSyncRetryDelay = "Senkron yeniden deneme taban gecikmesi";
+    public static string AdvResilienceAsyncDefaultRetries = "Asenkron işlem varsayılan yeniden deneme sayısı";
+    public static string AdvResilienceAsyncRetryDelay = "Asenkron yeniden deneme taban gecikmesi";
+    public static string AdvResilienceDefaultAttemptTimeout = "Asenkron tek deneme zaman aşımı";
+    public static string AdvResilienceDefaultTotalTimeout = "Asenkron toplam işlem zaman aşımı";
+
+    public static string AdvTorRunnerBootstrapPollInterval = "Tor bootstrap yoklama aralığı";
+    public static string AdvTorRunnerEarlyBridgeFailureMaxProgress = "Ölü köprüyü erken kesme tavan yüzdesi";
+    public static string AdvTorRunnerControlPortTimeout = "Tor kontrol portu açılış zaman aşımı";
+    public static string AdvTorRunnerControlPortPollInterval = "Tor kontrol portu açılış yoklama aralığı";
+
+    public static string AdvTorControlClientCookiePollAttempts = "Kontrol çerezi okuma azami deneme sayısı";
+    public static string AdvTorControlClientCookiePollInterval = "Kontrol çerezi okuma aralığı";
+    public static string AdvTorControlClientCommandTimeout = "Kontrol portu komut yanıt zaman aşımı";
+    public static string AdvTorControlClientReaderStopTimeout = "Kontrol okuyucu kapanış beklemesi";
+
+    public static string AdvBridgeProviderCacheLifetime = "İndirilen köprü önbelleği geçerlilik süresi";
+    public static string AdvBridgeProviderDirectPlanTimeout = "Doğrudan Tor bağlantı adım süresi";
+    public static string AdvBridgeProviderRefreshConnectTimeout = "Köprü listesi yenileme bağlantı zaman aşımı";
+    public static string AdvBridgeProviderRefreshRequestTimeout = "Köprü listesi yenileme toplam zaman aşımı";
+
+    public static string AdvSessionEndpointsOnionMapRange = ".onion sanal IPv4 eşleme aralığı";
+
+    public static string AdvSingBoxRunnerAdapterGoneTimeout = "Eski sanal bağdaştırıcı silinme beklemesi";
+    public static string AdvSingBoxRunnerAdapterUpTimeout = "Sanal bağdaştırıcı açılış zaman aşımı";
+    public static string AdvSingBoxRunnerAdapterPollInterval = "Sanal bağdaştırıcı açılış yoklama aralığı";
+    public static string AdvSingBoxRunnerAdapterAddressSettleDelay = "Sanal bağdaştırıcı adres oturma payı";
+
+    public static string AdvSingBoxConfigBuilderTunIpv4 = "Tünel IPv4 adresi (CIDR)";
+    public static string AdvSingBoxConfigBuilderTunIpv6 = "Tünel IPv6 adresi (CIDR)";
+    public static string AdvSingBoxConfigBuilderLogLevel = "sing-box günlük seviyesi";
+    public static string AdvSingBoxConfigBuilderPrivateRanges = "Yerel ağ (LAN) dışlama CIDR aralıkları";
+
+    public static string AdvEncryptedDnsDefaultResolvers = "Şifreli DoH sunucu IP sırası";
+    public static string AdvEncryptedDnsTimeout = "Şifreli DNS tek sorgu zaman aşımı";
+    public static string AdvEncryptedDnsQueryRetryCount = "Şifreli DNS sunucu başına yeniden deneme";
+    public static string AdvEncryptedDnsTotalTimeout = "Şifreli DNS sunucu başına toplam zaman aşımı";
+
+    public static string AdvNetworkProbeAdapterGonePollInterval = "Bağdaştırıcı kapanış kontrol aralığı";
+
+    public static string AdvExitIpCheckerConnectTimeout = "Çıkış IP kontrolü bağlantı zaman aşımı";
+    public static string AdvExitIpCheckerRequestTimeout = "Çıkış IP kontrolü toplam zaman aşımı";
+
+    public static string AdvChildProcessGracefulStopTimeout = "Alt süreç nazik kapanış beklemesi";
+    public static string AdvChildProcessKillAttemptTimeout = "Alt süreç zorla sonlandırma deneme süresi";
+    public static string AdvChildProcessKillTotalTimeout = "Alt süreç zorla sonlandırma toplam süresi";
+    public static string AdvChildProcessJobTerminateTimeout = "Windows Job sonlandırma beklemesi";
+
+    public static string AdvChildProcessRegistryLeftoverKillTimeout = "Kalıntı alt süreç sonlandırma beklemesi";
+
+    public static string AdvBinariesVersionProbeTimeout = "Yardımcı araç sürüm sorgu zaman aşımı";
+
+    public static string AdvLoggerMaxInMemory = "Bellekte tutulan azami günlük satırı";
+    public static string AdvLoggerMaxFileBytes = "Günlük dosyası döndürme boyutu";
+    public static string AdvLoggerRepeatsBeforeCollapsing = "Tekrarlayan günlük satırı özetleme eşiği";
+    public static string AdvLoggerRepeatSummaryInterval = "Tekrarlayan günlük özeti yenileme aralığı";
+
+    public static string AdvAppExitShutdownTimeout = "Uygulama kapanışında tünel temizleme süresi";
+
     // ---- log tab ----
     public static string LogCopy = "Kopyala";
     public static string LogClear = "Temizle";

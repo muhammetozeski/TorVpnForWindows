@@ -43,6 +43,9 @@ public partial class MainWindow : Window
         InternetListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.InternetLists, lists));
         TunnelListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunnelLists, lists));
         BridgeFallbacksCardControl.FallbacksChanged += fallbacks => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeFallbacks, fallbacks));
+        AdvancedSettingsCardControl.ValueSubmitted += (entry, value) => _ = RunUserActionAsync(() => _settings.SetAdvanced(entry, value));
+        AdvancedSettingsCardControl.ValueReset += entry => _ = RunUserActionAsync(() => _settings.ResetAdvanced(entry));
+        AdvancedSettingsCardControl.ResetAllRequested += () => _ = RunUserActionAsync(() => _settings.ResetAllAdvanced());
 
         foreach (var entry in Logger.Snapshot())
         {
@@ -169,6 +172,7 @@ public partial class MainWindow : Window
             Strings.ListWindowTunnelBlackHint));
 
         BridgeFallbacksCardControl.ApplyStrings();
+        AdvancedSettingsCardControl.ApplyStrings();
 
         AutoConnectLabel.Text = Strings.SettingAutoConnect;
         MinimizeToTrayLabel.Text = Strings.SettingMinimizeToTray;
@@ -285,6 +289,7 @@ public partial class MainWindow : Window
 
             InternetListsCard.Bind(_settings.Values.InternetLists);
             TunnelListsCard.Bind(_settings.Values.TunnelLists);
+            AdvancedSettingsCardControl.Bind(_settings.Values, !_settings.IsDefaultProfile);
         }
         finally
         {
@@ -670,7 +675,7 @@ public partial class MainWindow : Window
     {
         _logEntries.Add(entry);
 
-        while (_logEntries.Count > 2000)
+        while (_logEntries.Count > Math.Max(100, Logger.MaxInMemory))
         {
             _logEntries.RemoveAt(0);
         }
@@ -962,6 +967,7 @@ public partial class MainWindow : Window
             ProfileShortcutButton.Content = Strings.ProfileShortcut;
             ProfileNameBox.IsEnabled = !_settings.IsDefaultProfile;
             SettingsEditor.IsEnabled = !_settings.IsDefaultProfile;
+            AdvancedSettingsCardControl.Bind(_settings.Values, !_settings.IsDefaultProfile);
             ProfileNameBox.ToolTip = Strings.ProfileName;
         }
         finally

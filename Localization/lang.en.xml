@@ -151,6 +151,114 @@
   <s name="SettingMtu">MTU</s>
   <s name="SettingRestartNeeded">Changes apply the next time you connect.</s>
 
+  <s name="AdvancedCardTitle">Detailed settings</s>
+  <s name="AdvancedCardHint">Resilience, timeout and network thresholds. Only values changed from defaults are saved to the profile.</s>
+  <s name="AdvancedResetAll">Reset all</s>
+  <s name="AdvancedModifiedCountFormat">{0} custom</s>
+  <s name="AdvancedSearchPlaceholder">Search setting or variable…</s>
+  <s name="AdvancedNoMatch">No setting matches the search.</s>
+  <s name="AdvancedDefaultTooltipFormat">Default: {0}</s>
+  <s name="AdvancedRangeTooltipFormat">Range: {0} – {1}</s>
+  <s name="AdvancedSectionConnection">CONNECTION &amp; RESILIENCE</s>
+  <s name="AdvancedSectionTor">TOR &amp; BRIDGES</s>
+  <s name="AdvancedSectionTunnel">TUNNEL &amp; ENCRYPTED DNS</s>
+  <s name="AdvancedSectionProcesses">PROCESSES &amp; LOGGING</s>
+
+  <s name="AdvUnitSeconds">s</s>
+  <s name="AdvUnitMilliseconds">ms</s>
+  <s name="AdvUnitMinutes">min</s>
+  <s name="AdvUnitHours">h</s>
+  <s name="AdvUnitDays">d</s>
+  <s name="AdvUnitBytes">B</s>
+  <s name="AdvUnitPercent">%</s>
+  <s name="AdvUnitLines">lines</s>
+
+  <s name="AdvVpnServiceRetryBackoffSeconds">Retry backoff steps</s>
+  <s name="AdvVpnServiceStageSwitchDelay">Bridge stage switch delay</s>
+  <s name="AdvVpnServiceMinStageRemainingSlice">Minimum remaining stage time for retry</s>
+  <s name="AdvVpnServiceNewIdentityDelay">New circuit exit-check delay</s>
+  <s name="AdvVpnServiceStallPollInterval">Bootstrap stall check interval</s>
+  <s name="AdvVpnServiceStallByteThreshold">Minimum bytes read to count as progress</s>
+  <s name="AdvVpnServiceDefaultStallAllowance">Standard / obfs4 stall allowance</s>
+  <s name="AdvVpnServiceMeekStallAllowance">meek stall allowance</s>
+  <s name="AdvVpnServiceSnowflakeStallAllowance">Snowflake stall allowance</s>
+  <s name="AdvVpnServiceNetworkWaitPollInterval">Offline network wait poll interval</s>
+  <s name="AdvVpnServiceHealthCheckInterval">Live circuit health check interval</s>
+  <s name="AdvVpnServiceHealthFailuresBeforeGivingUp">Consecutive circuit failures before restart</s>
+  <s name="AdvVpnServiceRouteFailuresBeforeGivingUp">sing-box route failures before restart</s>
+  <s name="AdvVpnServiceTunnelProbeUrls">Tunnel verification target URLs</s>
+  <s name="AdvVpnServiceTunnelProbeAttempts">Tunnel verification attempts</s>
+  <s name="AdvVpnServiceTunnelProbeConnectTimeout">Tunnel verification connect timeout</s>
+  <s name="AdvVpnServiceTunnelProbeRequestTimeout">Tunnel verification request timeout</s>
+  <s name="AdvVpnServiceTunnelProbeRetryDelay">Tunnel verification retry delay</s>
+  <s name="AdvVpnServiceStatsPollInterval">Traffic counter refresh interval</s>
+  <s name="AdvVpnServiceStatsErrorDelay">Traffic counter delay after error</s>
+  <s name="AdvVpnServiceDiscoveryFastWindow">Helper process fast-discovery window</s>
+  <s name="AdvVpnServiceDiscoveryFastPollInterval">Helper process fast-discovery interval</s>
+  <s name="AdvVpnServiceDiscoverySlowPollInterval">Helper process steady-discovery interval</s>
+
+  <s name="AdvNetworkWatcherSettleTime">Network change settle time</s>
+
+  <s name="AdvResilienceSyncMaxRetries">Synchronous file retry count</s>
+  <s name="AdvResilienceSyncRetryDelay">Synchronous retry base delay</s>
+  <s name="AdvResilienceAsyncDefaultRetries">Asynchronous default retry count</s>
+  <s name="AdvResilienceAsyncRetryDelay">Asynchronous retry base delay</s>
+  <s name="AdvResilienceDefaultAttemptTimeout">Asynchronous single-attempt timeout</s>
+  <s name="AdvResilienceDefaultTotalTimeout">Asynchronous total timeout</s>
+
+  <s name="AdvTorRunnerBootstrapPollInterval">Tor bootstrap poll interval</s>
+  <s name="AdvTorRunnerEarlyBridgeFailureMaxProgress">Early dead-bridge cutoff max progress</s>
+  <s name="AdvTorRunnerControlPortTimeout">Tor control port open timeout</s>
+  <s name="AdvTorRunnerControlPortPollInterval">Tor control port poll interval</s>
+
+  <s name="AdvTorControlClientCookiePollAttempts">Control cookie read max attempts</s>
+  <s name="AdvTorControlClientCookiePollInterval">Control cookie poll interval</s>
+  <s name="AdvTorControlClientCommandTimeout">Control port command reply timeout</s>
+  <s name="AdvTorControlClientReaderStopTimeout">Control reader stop timeout</s>
+
+  <s name="AdvBridgeProviderCacheLifetime">Cached bridge list lifetime</s>
+  <s name="AdvBridgeProviderDirectPlanTimeout">Direct Tor connect step timeout</s>
+  <s name="AdvBridgeProviderRefreshConnectTimeout">Bridge list refresh connect timeout</s>
+  <s name="AdvBridgeProviderRefreshRequestTimeout">Bridge list refresh total timeout</s>
+
+  <s name="AdvSessionEndpointsOnionMapRange">.onion virtual IPv4 map range</s>
+
+  <s name="AdvSingBoxRunnerAdapterGoneTimeout">Previous virtual adapter removal timeout</s>
+  <s name="AdvSingBoxRunnerAdapterUpTimeout">Virtual adapter startup timeout</s>
+  <s name="AdvSingBoxRunnerAdapterPollInterval">Virtual adapter startup poll interval</s>
+  <s name="AdvSingBoxRunnerAdapterAddressSettleDelay">Virtual adapter address settle delay</s>
+
+  <s name="AdvSingBoxConfigBuilderTunIpv4">Tunnel IPv4 address (CIDR)</s>
+  <s name="AdvSingBoxConfigBuilderTunIpv6">Tunnel IPv6 address (CIDR)</s>
+  <s name="AdvSingBoxConfigBuilderLogLevel">sing-box log level</s>
+  <s name="AdvSingBoxConfigBuilderPrivateRanges">Local network (LAN) excluded CIDR ranges</s>
+
+  <s name="AdvEncryptedDnsDefaultResolvers">Encrypted DoH resolver IP order</s>
+  <s name="AdvEncryptedDnsTimeout">Encrypted DNS single-query timeout</s>
+  <s name="AdvEncryptedDnsQueryRetryCount">Encrypted DNS retries per resolver</s>
+  <s name="AdvEncryptedDnsTotalTimeout">Encrypted DNS total timeout per resolver</s>
+
+  <s name="AdvNetworkProbeAdapterGonePollInterval">Adapter removal poll interval</s>
+
+  <s name="AdvExitIpCheckerConnectTimeout">Exit IP check connect timeout</s>
+  <s name="AdvExitIpCheckerRequestTimeout">Exit IP check total timeout</s>
+
+  <s name="AdvChildProcessGracefulStopTimeout">Helper graceful shutdown timeout</s>
+  <s name="AdvChildProcessKillAttemptTimeout">Helper forced kill attempt timeout</s>
+  <s name="AdvChildProcessKillTotalTimeout">Helper forced kill total timeout</s>
+  <s name="AdvChildProcessJobTerminateTimeout">Windows Job termination timeout</s>
+
+  <s name="AdvChildProcessRegistryLeftoverKillTimeout">Leftover helper process kill timeout</s>
+
+  <s name="AdvBinariesVersionProbeTimeout">Helper binary version probe timeout</s>
+
+  <s name="AdvLoggerMaxInMemory">Maximum in-memory log lines</s>
+  <s name="AdvLoggerMaxFileBytes">Log file rotation size</s>
+  <s name="AdvLoggerRepeatsBeforeCollapsing">Repeated log lines before collapsing</s>
+  <s name="AdvLoggerRepeatSummaryInterval">Repeated log summary refresh interval</s>
+
+  <s name="AdvAppExitShutdownTimeout">Application exit tunnel teardown timeout</s>
+
   <s name="LogCopy">Copy</s>
   <s name="LogClear">Clear</s>
   <s name="LogOpenFolder">Open folder</s>

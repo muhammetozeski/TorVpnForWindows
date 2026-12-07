@@ -15,6 +15,9 @@ namespace TorVpnForWindows.Core;
 public static class ChildProcessRegistry
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(Min = 0.5, Max = 30, Order = 1)]
+    public static TimeSpan LeftoverKillTimeout = TimeSpan.FromSeconds(3);
     private sealed record Entry(int Id, string Name, long StartTicks);
 
     private static readonly Lock Gate = new();
@@ -115,7 +118,7 @@ public static class ChildProcessRegistry
 
                 Log($"Stopping {entry.Name} (PID {entry.Id}) left behind by a previous run", isRun: IsLogEnabled);
                 process.Kill(entireProcessTree: true);
-                process.WaitForExit(3000);
+                process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000));
             }
             catch (ArgumentException)
             {

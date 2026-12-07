@@ -10,6 +10,9 @@ namespace TorVpnForWindows;
 public partial class App : Application
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(Min = 2, Max = 120, Order = 1)]
+    public static TimeSpan ExitShutdownTimeout = TimeSpan.FromSeconds(15);
     private Mutex? _singleInstance;
     private VpnService? _vpn;
 
@@ -148,7 +151,7 @@ public partial class App : Application
         try
         {
             // Tearing the session down here is what removes the routes and the adapter.
-            _vpn?.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(15));
+            _vpn?.DisposeAsync().AsTask().Wait(ExitShutdownTimeout);
         }
         catch (Exception ex)
         {

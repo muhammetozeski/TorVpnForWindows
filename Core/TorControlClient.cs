@@ -22,6 +22,18 @@ public sealed record BootstrapStatus(int Progress, string Tag, string Summary);
 public sealed partial class TorControlClient : IAsyncDisposable
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(Min = 10, Max = 1000, Order = 1)]
+    public static int CookiePollAttempts = 100;
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 20, Max = 2000, Order = 2)]
+    public static TimeSpan CookiePollInterval = TimeSpan.FromMilliseconds(100);
+
+    [ShowInUI(Min = 2, Max = 120, Order = 3)]
+    public static TimeSpan CommandTimeout = TimeSpan.FromSeconds(20);
+
+    [ShowInUI(Min = 0.5, Max = 30, Order = 4)]
+    public static TimeSpan ReaderStopTimeout = TimeSpan.FromSeconds(2);
     private readonly SemaphoreSlim _commandGate = new(1, 1);
     private readonly Queue<TaskCompletionSource<TorReply>> _pending = new();
     private readonly Lock _pendingGate = new();
@@ -79,7 +91,8 @@ public sealed partial class TorControlClient : IAsyncDisposable
     private static async Task<byte[]> ReadCookieAsync(string path, CancellationToken cancellationToken)
     {
         // Tor writes the cookie as it finishes starting up, so the file can lag the port opening.
-        for (var attempt = 0; attempt < 100; attempt++)
+        var maxAttempts = Math.Max(1, CookiePollAttempts);
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -99,7 +112,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 // Tor still has the file open for writing; try again shortly.
             }
 
-            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(CookiePollInterval, cancellationToken).ConfigureAwait(false);
         }
 
         throw new FileNotFoundException($"Tor did not create its control cookie at {path}.", path);
@@ -141,7 +154,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
             await writer.WriteLineAsync(command).ConfigureAwait(false);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            timeout.CancelAfter(CommandTimeout);
 
             // An abandoned entry deliberately stays in the queue. A late reply then dequeues it,
             // TrySetResult returns false and the reply is dropped, which keeps replies and
@@ -484,7 +497,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         {
             if (_readerTask is not null)
             {
-                await _readerTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                await _readerTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)

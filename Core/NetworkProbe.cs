@@ -11,6 +11,9 @@ namespace TorVpnForWindows.Core;
 public static class NetworkProbe
 {
     const bool IsLogEnabled = true;
+
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 50, Max = 5000, Order = 1)]
+    public static TimeSpan AdapterGonePollInterval = TimeSpan.FromMilliseconds(500);
     /// <summary>
     /// DNS servers configured on the interface that currently carries the default route.
     /// Used to give excluded applications working name resolution while the tunnel is up.
@@ -65,10 +68,11 @@ public static class NetworkProbe
 
         if (result.Count == 0)
         {
-            // Nothing usable was found; fall back to a public resolver so excluded applications
-            // are not left without name resolution.
-            Log("No upstream DNS server detected, falling back to 1.1.1.1", isRun: IsLogEnabled);
-            result.Add("1.1.1.1");
+            // Nothing usable was found; fall back to the primary configured encrypted resolver so
+            // excluded applications are not left without name resolution.
+            var fallbackResolver = EncryptedDns.ResolverAddresses.Count > 0 ? EncryptedDns.ResolverAddresses[0] : "9.9.9.9";
+            Log($"No upstream DNS server detected, falling back to {fallbackResolver}", isRun: IsLogEnabled);
+            result.Add(fallbackResolver);
         }
 
         return result;
@@ -155,7 +159,7 @@ public static class NetworkProbe
                 reported = true;
             }
 
-            await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(AdapterGonePollInterval, cancellationToken).ConfigureAwait(false);
         }
 
         return false;

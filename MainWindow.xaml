@@ -487,6 +487,8 @@
                         <TextBlock x:Name="RestartNeededText" Style="{StaticResource Muted}"
                                    Margin="0,8,0,0" FontSize="11" />
                         </StackPanel>
+
+                        <ui:AdvancedSettingsCard x:Name="AdvancedSettingsCardControl" Margin="0,14,0,0" />
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

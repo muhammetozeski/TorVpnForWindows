@@ -42,7 +42,18 @@ public static class BridgeProvider
 {
     const bool IsLogEnabled = true;
     private const string BuiltinUrl = "https://bridges.torproject.org/moat/circumvention/builtin";
-    private static readonly TimeSpan CacheLifetime = TimeSpan.FromDays(3);
+
+    [ShowInUI(nameof(TimeSpan.FromDays), Min = 0.1, Max = 90, Order = 1)]
+    public static TimeSpan CacheLifetime = TimeSpan.FromDays(3);
+
+    [ShowInUI(Min = 10, Max = 600, Order = 2)]
+    public static TimeSpan DirectPlanTimeout = TimeSpan.FromSeconds(45);
+
+    [ShowInUI(Min = 3, Max = 120, Order = 3)]
+    public static TimeSpan RefreshConnectTimeout = TimeSpan.FromSeconds(15);
+
+    [ShowInUI(Min = 5, Max = 300, Order = 4)]
+    public static TimeSpan RefreshRequestTimeout = TimeSpan.FromSeconds(60);
 
     private static string CacheFile => Path.Combine(AppPaths.UserCache, "bridges-cache.json");
 
@@ -74,7 +85,7 @@ public static class BridgeProvider
         if (settings.BridgeMode == BridgeMode.None)
         {
             return new BridgePlan(
-                [new BridgeStage(BridgeMode.None, TimeSpan.FromSeconds(45), IsPrimary: true, StepNumber: 1, TotalSteps: 1)],
+                [new BridgeStage(BridgeMode.None, DirectPlanTimeout, IsPrimary: true, StepNumber: 1, TotalSteps: 1)],
                 BridgeFallbackEndAction.RestartChain,
                 TerminalStayMode: null);
         }
@@ -241,10 +252,10 @@ public static class BridgeProvider
                 Proxy = new System.Net.WebProxy($"socks5://127.0.0.1:{socksPort}"),
                 UseProxy = true,
                 UseCookies = false,
-                ConnectTimeout = TimeSpan.FromSeconds(15)
+                ConnectTimeout = RefreshConnectTimeout
             };
 
-            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+            using var http = new HttpClient(handler) { Timeout = RefreshRequestTimeout };
             http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
 
             var json = await http.GetStringAsync(BuiltinUrl, cancellationToken).ConfigureAwait(false);
