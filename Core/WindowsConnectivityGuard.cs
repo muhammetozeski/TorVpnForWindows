@@ -159,9 +159,10 @@ public sealed class WindowsConnectivityGuard : IDisposable
                 var state = CaptureBaseline(_rootKey);
                 PersistState(_stateFilePath, state);
 
+                int appliedCount;
                 try
                 {
-                    ApplyRules(_rootKey);
+                    appliedCount = ApplyRules(_rootKey, state);
                 }
                 catch
                 {
@@ -170,8 +171,19 @@ public sealed class WindowsConnectivityGuard : IDisposable
                     throw;
                 }
 
+                if (appliedCount == 0)
+                {
+                    RestoreStateCore(_rootKey, state);
+                    DeleteStateFile(_stateFilePath);
+                    Log("Windows connectivity guard could not write any registry protection keys (locked by security policy)", isRun: IsLogEnabled);
+                    return false;
+                }
+
+                // Persist the exact subset of rules that were actually writable so Release only
+                // touches keys we truly modified.
+                PersistState(_stateFilePath, state);
                 _activeState = state;
-                Log("Windows connectivity guard engaged; Wi-Fi auto-disconnect and blocked active probes suppressed", isRun: IsLogEnabled);
+                Log($"Windows connectivity guard engaged ({appliedCount}/{Rules.Length} rule(s) active); Wi-Fi auto-disconnect and blocked active probes suppressed", isRun: IsLogEnabled);
                 return true;
             }
             catch (Exception ex)
@@ -240,11 +252,18 @@ public sealed class WindowsConnectivityGuard : IDisposable
                     continue;
                 }
 
-                using var existing = rootKey.OpenSubKey(ancestor, writable: false);
-                if (existing is null)
+                try
                 {
-                    createdSet.Add(ancestor);
-                    createdKeys.Add(ancestor);
+                    using var existing = rootKey.OpenSubKey(ancestor, writable: false);
+                    if (existing is null)
+                    {
+                        createdSet.Add(ancestor);
+                        createdKeys.Add(ancestor);
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    Log($"Skipping read-locked registry ancestor '{ancestor}' ({ex.GetType().Name})", isRun: IsLogEnabled);
                 }
             }
         }
@@ -252,58 +271,106 @@ public sealed class WindowsConnectivityGuard : IDisposable
         var values = new List<SavedValue>(Rules.Length);
         foreach (var rule in Rules)
         {
-            using var subKey = rootKey.OpenSubKey(rule.SubKeyPath, writable: false);
-            if (subKey is null)
+            try
             {
-                values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: false, RegistryValueKind.DWord, RawData: null));
-                continue;
-            }
+                using var subKey = rootKey.OpenSubKey(rule.SubKeyPath, writable: false);
+                if (subKey is null)
+                {
+                    values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: false, RegistryValueKind.DWord, RawData: null));
+                    continue;
+                }
 
-            var raw = subKey.GetValue(rule.ValueName, defaultValue: null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-            if (raw is null)
+                var raw = subKey.GetValue(rule.ValueName, defaultValue: null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                if (raw is null)
+                {
+                    values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: false, RegistryValueKind.DWord, RawData: null));
+                    continue;
+                }
+
+                var kind = subKey.GetValueKind(rule.ValueName);
+                values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: true, kind, SerializeRegistryValue(kind, raw)));
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
             {
-                values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: false, RegistryValueKind.DWord, RawData: null));
-                continue;
+                Log($"Skipping read-locked registry rule '{rule.SubKeyPath}\\{rule.ValueName}' ({ex.GetType().Name})", isRun: IsLogEnabled);
             }
-
-            var kind = subKey.GetValueKind(rule.ValueName);
-            values.Add(new SavedValue(rule.SubKeyPath, rule.ValueName, Existed: true, kind, SerializeRegistryValue(kind, raw)));
         }
 
         return new GuardState(createdKeys, values);
     }
 
-    private static void ApplyRules(RegistryKey rootKey)
+    private static int ApplyRules(RegistryKey rootKey, GuardState state)
     {
+        var applied = new HashSet<(string SubKey, string Name)>();
         foreach (var group in Rules.GroupBy(r => r.SubKeyPath, StringComparer.OrdinalIgnoreCase))
         {
-            using var subKey = rootKey.CreateSubKey(group.Key, writable: true)
-                ?? throw new IOException($"Could not open or create registry subkey '{group.Key}'.");
-
-            foreach (var rule in group)
+            RegistryKey? subKey = null;
+            try
             {
-                subKey.SetValue(rule.ValueName, rule.GuardValue, RegistryValueKind.DWord);
+                subKey = rootKey.CreateSubKey(group.Key, writable: true);
+                if (subKey is null)
+                {
+                    Log($"Could not open writable registry subkey '{group.Key}'; skipping group", isRun: IsLogEnabled);
+                    continue;
+                }
+
+                foreach (var rule in group)
+                {
+                    if (!state.Values.Any(v => v.SubKeyPath.Equals(rule.SubKeyPath, StringComparison.OrdinalIgnoreCase) &&
+                                               v.ValueName.Equals(rule.ValueName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        subKey.SetValue(rule.ValueName, rule.GuardValue, RegistryValueKind.DWord);
+                        applied.Add((rule.SubKeyPath.ToUpperInvariant(), rule.ValueName.ToUpperInvariant()));
+                    }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+                    {
+                        Log($"Registry rule '{rule.SubKeyPath}\\{rule.ValueName}' is write-protected ({ex.GetType().Name}); continuing with remaining protections", isRun: IsLogEnabled);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                Log($"Registry key '{group.Key}' is write-protected ({ex.GetType().Name}); continuing with remaining protections", isRun: IsLogEnabled);
+            }
+            finally
+            {
+                subKey?.Dispose();
             }
         }
+
+        state.Values.RemoveAll(v => !applied.Contains((v.SubKeyPath.ToUpperInvariant(), v.ValueName.ToUpperInvariant())));
+        return applied.Count;
     }
 
     private static void RestoreStateCore(RegistryKey rootKey, GuardState state)
     {
         foreach (var entry in state.Values)
         {
-            using var subKey = rootKey.OpenSubKey(entry.SubKeyPath, writable: true);
-            if (subKey is null)
+            try
             {
-                continue;
-            }
+                using var subKey = rootKey.OpenSubKey(entry.SubKeyPath, writable: true);
+                if (subKey is null)
+                {
+                    continue;
+                }
 
-            if (!entry.Existed)
-            {
-                subKey.DeleteValue(entry.ValueName, throwOnMissingValue: false);
+                if (!entry.Existed)
+                {
+                    subKey.DeleteValue(entry.ValueName, throwOnMissingValue: false);
+                }
+                else
+                {
+                    subKey.SetValue(entry.ValueName, DeserializeRegistryValue(entry.Kind, entry.RawData), entry.Kind);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                subKey.SetValue(entry.ValueName, DeserializeRegistryValue(entry.Kind, entry.RawData), entry.Kind);
+                Log($"Could not restore registry value '{entry.SubKeyPath}\\{entry.ValueName}' ({ex.GetType().Name}); continuing cleanup", isRun: IsLogEnabled);
             }
         }
 
@@ -312,13 +379,20 @@ public sealed class WindowsConnectivityGuard : IDisposable
                      .OrderByDescending(path => path.Count(ch => ch == '\\'))
                      .ThenByDescending(path => path.Length))
         {
-            using var candidate = rootKey.OpenSubKey(created, writable: false);
-            if (candidate is null || candidate.ValueCount > 0 || candidate.SubKeyCount > 0)
+            try
             {
-                continue;
-            }
+                using var candidate = rootKey.OpenSubKey(created, writable: false);
+                if (candidate is null || candidate.ValueCount > 0 || candidate.SubKeyCount > 0)
+                {
+                    continue;
+                }
 
-            rootKey.DeleteSubKey(created, throwOnMissingSubKey: false);
+                rootKey.DeleteSubKey(created, throwOnMissingSubKey: false);
+            }
+            catch (Exception ex)
+            {
+                Log($"Could not delete empty temporary registry key '{created}' ({ex.GetType().Name})", isRun: IsLogEnabled);
+            }
         }
     }
 
@@ -337,7 +411,8 @@ public sealed class WindowsConnectivityGuard : IDisposable
     {
         RegistryValueKind.DWord => Convert.ToInt32(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
         RegistryValueKind.QWord => Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
-        RegistryValueKind.Binary => Convert.ToBase64String((byte[])value),
+        RegistryValueKind.Binary or RegistryValueKind.None => Convert.ToBase64String((byte[])value),
+        RegistryValueKind.Unknown when value is byte[] bytes => "base64:" + Convert.ToBase64String(bytes),
         RegistryValueKind.MultiString => JsonSerializer.Serialize((string[])value),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
     };
@@ -346,7 +421,8 @@ public sealed class WindowsConnectivityGuard : IDisposable
     {
         RegistryValueKind.DWord => int.Parse(data ?? "0", CultureInfo.InvariantCulture),
         RegistryValueKind.QWord => long.Parse(data ?? "0", CultureInfo.InvariantCulture),
-        RegistryValueKind.Binary => string.IsNullOrEmpty(data) ? Array.Empty<byte>() : Convert.FromBase64String(data),
+        RegistryValueKind.Binary or RegistryValueKind.None => string.IsNullOrEmpty(data) ? Array.Empty<byte>() : Convert.FromBase64String(data),
+        RegistryValueKind.Unknown when data is not null && data.StartsWith("base64:", StringComparison.Ordinal) => Convert.FromBase64String(data["base64:".Length..]),
         RegistryValueKind.MultiString => string.IsNullOrEmpty(data) ? Array.Empty<string>() : (JsonSerializer.Deserialize<string[]>(data) ?? []),
         _ => data ?? string.Empty
     };

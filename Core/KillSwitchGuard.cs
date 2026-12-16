@@ -30,6 +30,7 @@ public sealed class KillSwitchGuard : IDisposable
     private const byte WeightPermitApp = 12;
 
     private readonly List<ulong> _tunnelFilterIds = [];
+    private readonly HashSet<string> _permittedInSession = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _gate = new();
 
     private WfpSession? _session;
@@ -88,11 +89,15 @@ public sealed class KillSwitchGuard : IDisposable
                 // failure part way through leaves the machine blocked rather than half open.
                 next.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionBlock, WeightBlock, "block all IPv4");
                 next.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionBlock, WeightBlock, "block all IPv6");
+                var allWhitelistBlocksInstalled = true;
                 if (blockOnly is not null)
                 {
                     foreach (var executable in blockOnly)
                     {
-                        AddApplicationBlock(next, executable);
+                        if (!AddApplicationBlock(next, executable))
+                        {
+                            allWhitelistBlocksInstalled = false;
+                        }
                     }
                 }
 
@@ -113,9 +118,13 @@ public sealed class KillSwitchGuard : IDisposable
                     }
                 }
 
+                var newlyPermitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var executable in permittedExecutables)
                 {
-                    AddApplicationPermit(next, executable);
+                    if (newlyPermitted.Add(executable))
+                    {
+                        AddApplicationPermit(next, executable);
+                    }
                 }
 
                 // Only now does the previous set go. Closing a dynamic session removes its filters.
@@ -125,8 +134,16 @@ public sealed class KillSwitchGuard : IDisposable
                 previous?.Dispose();
 
                 _tunnelFilterIds.Clear();
+                _permittedInSession.Clear();
+                foreach (var item in newlyPermitted)
+                {
+                    _permittedInSession.Add(item);
+                }
+
                 _armedConfiguration = configuration;
-                _allowDirectWithTunnel = blockOnly is not null;
+                // Fail-closed: if any whitelist target could not be converted into a WFP AppId,
+                // keep direct non-tunnel bypass disabled so that unreadable target cannot leak.
+                _allowDirectWithTunnel = blockOnly is not null && allWhitelistBlocksInstalled;
 
                 Log(blockOnly is null
                     ? $"Kill switch {(wasArmed ? "rebuilt" : "armed")}; {permittedExecutables.Count} executable(s) permitted"
@@ -213,9 +230,18 @@ public sealed class KillSwitchGuard : IDisposable
     {
         lock (_gate)
         {
-            if (_session is null) return;
-            AddApplicationPermit(_session, executablePath);
-            Log($"Kill switch: also permitting {executablePath}", isRun: IsLogEnabled);
+            if (_session is null || string.IsNullOrWhiteSpace(executablePath)) return;
+            if (!_permittedInSession.Add(executablePath)) return;
+            try
+            {
+                AddApplicationPermit(_session, executablePath);
+                Log($"Kill switch: also permitting {executablePath}", isRun: IsLogEnabled);
+            }
+            catch (Exception ex)
+            {
+                _permittedInSession.Remove(executablePath);
+                Log($"Kill switch: permitting {executablePath} failed", ex, isRun: IsLogEnabled);
+            }
         }
     }
 
@@ -256,10 +282,12 @@ public sealed class KillSwitchGuard : IDisposable
     // ------------------------------------------------------------------ internals
 
     private static string DescribeConfiguration(IReadOnlyList<string> permitted, IReadOnlyList<string>? blockOnly) =>
-        string.Join("|", permitted.Select(p => p.ToUpperInvariant()).Order(StringComparer.Ordinal)) + "#" +
+        string.Join("|", permitted.Select(p => $"{p.ToUpperInvariant()}:{File.Exists(p)}").Order(StringComparer.Ordinal)) + "#" +
         (blockOnly is null
             ? "all"
-            : string.Join("|", blockOnly.Select(p => p.ToUpperInvariant()).Order(StringComparer.Ordinal)));
+            : string.Join("|", blockOnly.Select(p => $"{p.ToUpperInvariant()}:{File.Exists(p)}").Order(StringComparer.Ordinal))) + "#" +
+        string.Join("|", EncryptedDns.ResolverAddresses.Select(r => r.ToUpperInvariant()).Order(StringComparer.Ordinal)) + "#" +
+        (Environment.ProcessPath?.ToUpperInvariant() ?? string.Empty);
 
     /// <summary>
     /// Lets one named program reach one numeric address on the HTTPS port, and nothing else.
@@ -270,10 +298,9 @@ public sealed class KillSwitchGuard : IDisposable
     /// </summary>
     private static void AddEncryptedDnsPermit(WfpSession session, string executablePath, string resolverAddress)
     {
-        if (!IPAddress.TryParse(resolverAddress, out var parsed) ||
-            parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        if (!IPAddress.TryParse(resolverAddress, out var parsed))
         {
-            Log($"Kill switch: '{resolverAddress}' is not an IPv4 address, no permit added", isRun: IsLogEnabled);
+            Log($"Kill switch: '{resolverAddress}' is not a valid IP address, no permit added", isRun: IsLogEnabled);
             return;
         }
 
@@ -283,33 +310,47 @@ public sealed class KillSwitchGuard : IDisposable
             return;
         }
 
-        session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionPermit, WeightPermitEncryptedDns,
-            $"permit encrypted DNS to {resolverAddress}",
-            appId.Condition, WfpSession.RemoteAddressV4(parsed), WfpSession.RemotePort(HttpsPort));
+        if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionPermit, WeightPermitEncryptedDns,
+                $"permit encrypted DNS to {resolverAddress}",
+                appId.Condition, WfpSession.RemoteAddressV4(parsed), WfpSession.RemotePort(HttpsPort));
+        }
+        else if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        {
+            using var remoteV6 = new WfpSession.AddressV6(parsed);
+            session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermitEncryptedDns,
+                $"permit encrypted IPv6 DNS to {resolverAddress}",
+                appId.Condition, remoteV6.Condition, WfpSession.RemotePort(HttpsPort));
+        }
     }
 
     /// <summary>
     /// Blocks one executable everywhere except where a heavier permit applies: loopback, and the
     /// tunnel adapter once it is open. Used for the tunnel white list.
     /// </summary>
-    private static void AddApplicationBlock(WfpSession session, string executablePath)
+    private static bool AddApplicationBlock(WfpSession session, string executablePath)
     {
         if (!File.Exists(executablePath))
         {
             // Nothing can run from a path with no file behind it; the next arm picks it up if the
             // program comes back.
-            return;
+            return true;
         }
 
-        using var appId = WfpSession.AppId.For(executablePath)
-            ?? throw new InvalidOperationException(
-                $"Could not build an application identifier for {executablePath}, so it cannot be kept to the tunnel.");
+        using var appId = WfpSession.AppId.For(executablePath);
+        if (appId is null)
+        {
+            Log($"Kill switch: WFP could not build an AppId for '{executablePath}'; keeping direct non-tunnel bypass disabled so it cannot leak", isRun: IsLogEnabled);
+            return false;
+        }
 
         var name = Path.GetFileName(executablePath);
         session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionBlock, WeightBlockWhitelist,
             $"keep {name} to the tunnel (IPv4)", appId.Condition);
         session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionBlock, WeightBlockWhitelist,
             $"keep {name} to the tunnel (IPv6)", appId.Condition);
+        return true;
     }
 
     private static void AddApplicationPermit(WfpSession session, string executablePath)
@@ -352,6 +393,7 @@ public sealed class KillSwitchGuard : IDisposable
     private void DisarmCore()
     {
         _tunnelFilterIds.Clear();
+        _permittedInSession.Clear();
         _armedConfiguration = null;
         _allowDirectWithTunnel = false;
 

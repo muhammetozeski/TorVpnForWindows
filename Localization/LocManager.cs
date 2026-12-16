@@ -127,13 +127,35 @@ internal static class LocManager
                 return;
             }
 
-            var saved = XDocument.Load(path);
+            XDocument? saved = null;
+            try
+            {
+                saved = XDocument.Load(path);
+            }
+            catch (Exception corruptEx)
+            {
+                Log($"Existing {Path.GetFileName(path)} was malformed ({corruptEx.GetType().Name}); rewriting clean baseline", isRun: IsLogEnabled);
+            }
+
             write();
+            if (saved is null)
+            {
+                return;
+            }
+
             var updated = XDocument.Load(path);
-            var existing = saved.Root?.Elements("s").ToDictionary(element => element.Attribute("name")?.Value ?? string.Empty);
+            var existing = saved.Root?.Elements("s")
+                .Where(static e => !string.IsNullOrEmpty(e.Attribute("name")?.Value))
+                .ToDictionary(static element => element.Attribute("name")!.Value, StringComparer.Ordinal);
             foreach (var element in updated.Root?.Elements("s") ?? [])
-                if (existing?.TryGetValue(element.Attribute("name")?.Value ?? string.Empty, out var previous) == true)
+            {
+                var key = element.Attribute("name")?.Value ?? string.Empty;
+                if (existing?.TryGetValue(key, out var previous) == true &&
+                    HasCompatibleFormatPlaceholders(element.Value, previous.Value))
+                {
                     element.Value = previous.Value;
+                }
+            }
             updated.Save(path);
             Log($"Updated {Path.GetFileName(path)} from {stamped ?? "unknown"}; preserved existing translations and added new keys", isRun: IsLogEnabled);
         }
@@ -279,7 +301,14 @@ internal static class LocManager
                 var name = element.Attribute("name")?.Value;
                 if (name is not null && map.TryGetValue(name, out var field))
                 {
-                    field.SetValue(null, Unescape(element.Value));
+                    var candidate = Unescape(element.Value);
+                    if (!HasCompatibleFormatPlaceholders(Baseline[field], candidate))
+                    {
+                        Log($"Ignoring incompatible format placeholders in {Path.GetFileName(path)} key '{name}'", isRun: IsLogEnabled);
+                        continue;
+                    }
+
+                    field.SetValue(null, candidate);
                     count++;
                 }
             }
@@ -325,4 +354,65 @@ internal static class LocManager
     private static string Escape(string s) => s.Replace("\r\n", "\n").Replace("\n", "\\n");
 
     private static string Unescape(string s) => s.Replace("\\n", "\n");
+
+    private static bool HasCompatibleFormatPlaceholders(string baseline, string candidate)
+    {
+        var maxBaseline = HighestPlaceholderIndex(baseline);
+        var maxCandidate = HighestPlaceholderIndex(candidate);
+        if (maxCandidate == -2)
+        {
+            return false; // Unbalanced unescaped braces that would throw FormatException.
+        }
+
+        return maxCandidate <= maxBaseline;
+    }
+
+    private static int HighestPlaceholderIndex(string text)
+    {
+        var maxIndex = -1;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '{')
+            {
+                if (i + 1 < text.Length && text[i + 1] == '{')
+                {
+                    i++;
+                    continue;
+                }
+
+                var close = text.IndexOf('}', i + 1);
+                if (close < 0)
+                {
+                    return -2;
+                }
+
+                var token = text[(i + 1)..close];
+                var commaOrColon = token.IndexOfAny([',', ':']);
+                var indexPart = commaOrColon >= 0 ? token[..commaOrColon] : token;
+                if (!int.TryParse(indexPart, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
+                {
+                    return -2;
+                }
+
+                if (parsed > maxIndex)
+                {
+                    maxIndex = parsed;
+                }
+
+                i = close;
+            }
+            else if (text[i] == '}')
+            {
+                if (i + 1 < text.Length && text[i + 1] == '}')
+                {
+                    i++;
+                    continue;
+                }
+
+                return -2;
+            }
+        }
+
+        return maxIndex;
+    }
 }

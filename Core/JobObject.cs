@@ -14,13 +14,19 @@ public sealed partial class JobObject : IDisposable
     private const int JobObjectExtendedLimitInformationClass = 9;
     private const uint JobObjectLimitKillOnJobClose = 0x2000;
 
+    private readonly Lock _gate = new();
     private nint _handle;
     private bool _disposed;
 
     public JobObject()
     {
-        _handle = CreateJobObjectW(nint.Zero, null);
-        if (_handle == nint.Zero)
+        _handle = CreateConfiguredHandle();
+    }
+
+    private static nint CreateConfiguredHandle()
+    {
+        var handle = CreateJobObjectW(nint.Zero, null);
+        if (handle == nint.Zero)
         {
             throw new InvalidOperationException(
                 $"CreateJobObject failed (Win32 error {Marshal.GetLastWin32Error()}).");
@@ -41,13 +47,14 @@ public sealed partial class JobObject : IDisposable
         {
             Marshal.StructureToPtr(info, buffer, fDeleteOld: false);
 
-            if (!SetInformationJobObject(_handle, JobObjectExtendedLimitInformationClass, buffer, (uint)size))
+            if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformationClass, buffer, (uint)size))
             {
                 var error = Marshal.GetLastWin32Error();
-                CloseHandle(_handle);
-                _handle = nint.Zero;
+                CloseHandle(handle);
                 throw new InvalidOperationException($"SetInformationJobObject failed (Win32 error {error}).");
             }
+
+            return handle;
         }
         finally
         {
@@ -57,60 +64,89 @@ public sealed partial class JobObject : IDisposable
 
     public bool Assign(System.Diagnostics.Process process)
     {
-        if (_handle == nint.Zero)
+        lock (_gate)
         {
-            return false;
-        }
-
-        try
-        {
-            if (AssignProcessToJobObject(_handle, process.Handle))
+            if (_disposed || _handle == nint.Zero)
             {
-                return true;
+                return false;
             }
 
-            Log($"AssignProcessToJobObject failed for PID {process.Id} (Win32 error {Marshal.GetLastWin32Error()}).", isRun: IsLogEnabled);
-            return false;
-        }
-        catch (Exception ex)
-        {
-            Log($"Could not assign PID {process.Id} to the job object", ex, isRun: IsLogEnabled);
-            return false;
+            try
+            {
+                if (AssignProcessToJobObject(_handle, process.Handle))
+                {
+                    return true;
+                }
+
+                Log($"AssignProcessToJobObject failed for PID {process.Id} (Win32 error {Marshal.GetLastWin32Error()}).", isRun: IsLogEnabled);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log($"Could not assign PID {process.Id} to the job object", ex, isRun: IsLogEnabled);
+                return false;
+            }
         }
     }
 
-    /// <summary>Terminates all owned helpers if an individual shutdown fails; the job remains reusable.</summary>
+    /// <summary>
+    /// Terminates all owned helpers if an individual shutdown fails, then replaces the underlying
+    /// Win32 job handle because Windows permanently rejects new assignments to a terminated job.
+    /// </summary>
     public void TerminateAll()
     {
-        if (_handle == nint.Zero || !TerminateJobObject(_handle, 1))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Could not terminate the application's helper job.");
+        lock (_gate)
+        {
+            if (_disposed || _handle == nint.Zero)
+            {
+                throw new ObjectDisposedException(nameof(JobObject));
+            }
+
+            var previous = _handle;
+            var terminated = TerminateJobObject(previous, 1);
+            var win32Error = terminated ? 0 : Marshal.GetLastWin32Error();
+            CloseHandle(previous);
+            _handle = CreateConfiguredHandle();
+
+            if (!terminated)
+            {
+                throw new System.ComponentModel.Win32Exception(win32Error, "Could not terminate the application's helper job.");
+            }
+        }
     }
 
     /// <summary>Checks native job membership before granting a discovered descendant permission.</summary>
     public bool Contains(int processId)
     {
-        try
+        lock (_gate)
         {
-            using var process = Process.GetProcessById(processId);
-            return _handle != nint.Zero && IsProcessInJob(process.Handle, _handle, out bool owned) && owned;
+            try
+            {
+                if (_disposed || _handle == nint.Zero) return false;
+                using var process = Process.GetProcessById(processId);
+                return IsProcessInJob(process.Handle, _handle, out bool owned) && owned;
+            }
+            catch (ArgumentException) { return false; }
+            catch (Exception error) { Log($"Could not verify helper PID {processId}", error, isRun: IsLogEnabled); return false; }
         }
-        catch (ArgumentException) { return false; }
-        catch (Exception error) { Log($"Could not verify helper PID {processId}", error, isRun: IsLogEnabled); return false; }
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
+            _disposed = true;
 
-        if (_handle != nint.Zero)
-        {
-            CloseHandle(_handle);
-            _handle = nint.Zero;
+            if (_handle != nint.Zero)
+            {
+                CloseHandle(_handle);
+                _handle = nint.Zero;
+            }
         }
 
         GC.SuppressFinalize(this);

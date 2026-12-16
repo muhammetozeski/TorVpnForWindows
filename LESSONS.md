@@ -182,3 +182,99 @@ connected session later drops, abort `< 10%` attempts once every configured brid
 dial, compute `StallAllowance` from `tor.BridgeLines`, log all UI render/button transitions, and
 keep `PowerToggle` in a steady amber `"Working"` state while showing green `SuccessBrush`, session
 cards, and a non-empty `MapCard` strictly in `VpnState.Connected`.
+
+## Self-routed `sing-box.exe` IPv6 UDP storm saturated CPU when IPv6 existed only on a virtual switch
+
+**Symptom:** `sing-box.exe` consumed ~4.5 CPU cores continuously, held 2,776 open dual-stack (`::`)
+UDP sockets, and transmitted ~313,000 IPv6 UDP datagrams/s (~50 MB/s, ~160 B/packet; >807 million
+packets in one session) into the `TorVPN` Wintun adapter while physical `Wi-Fi` traffic stayed idle.
+
+**Cause:** three mechanisms combined into a self-amplifying feedback loop:
+1. `NetworkProbe.HasUsableIpv6` inspected every active non-loopback adapter, including gateway-less
+   virtual switches (`vEthernet (Default Switch)` with `fe80::` link-local IPv6), while physical
+   `Wi-Fi` had IPv6 completely unbound (`Supports(IPv6) == false`). `SingBoxConfigBuilder.Build`
+   therefore assigned `fdfe:dcba:9876::1/126` (`::/0` and `ff00::/8` at metric 0) to `TorVPN`.
+2. Tunnel-blacklisted applications (`direct-out`) sent IPv6/multicast UDP datagrams (such as 160-byte
+   mDNS queries to `ff02::fb:5353`), which Windows routed into `TorVPN`. `sing-box` forwarded them to
+   `direct-out`, opened a new `::` UDP socket, and sent the packet back to Windows; because `Wi-Fi`
+   could not carry IPv6, Windows routed `sing-box.exe`'s own datagram right back into `TorVPN`.
+3. `SingBoxConfigBuilder.Build` placed `policy.InfrastructurePaths` (which included `sing-box.exe`
+   itself) into an `outbound: "direct-out"` rule (and in `Whitelist` mode `route.final` is also
+   `direct-out`), so `sing-box.exe` matched its own looping packet on `tun-in`, opened another `::`
+   UDP socket on every pass, and sustained an immortal packet storm.
+
+**Fix:** `NetworkPolicy` separates `SingBoxPaths` from `TunnelInfrastructurePaths` while retaining
+`sing-box.exe` in `InfrastructurePaths` for WFP (`KillSwitchGuard`, `InternetFirewall`);
+`SingBoxConfigBuilder.Build` places a top-priority `action: "reject", method: "drop"` rule for
+`SingBoxPaths`, drops multicast/broadcast ranges (`224.0.0.0/4`, `255.255.255.255/32`, `ff00::/8`) on
+`tun-in` before `direct-out` rules (and adds `ff00::/8` to `PrivateRanges`), rejects `::/0` for
+`direct-out` traffic when `NetworkProbe.HasGlobalIpv6` is false, and restricts
+`NetworkProbe.HasUsableIpv6` to real gateway/PPP physical adapters excluding the tunnel itself.
+Verified in `Verification\Program.cs` (`Routing`) and live on the IPv4-only `Wi-Fi` + Hyper-V machine
+(`sing-box` UDP sockets dropped from 2,776 to 0 and CPU delta from +4.56 s/s to +0.016 s/s).
+
+## Hyper-V `HNS` subnet allocation collided with fixed `TunIpv4` (`172.19.0.1/30`) and poisoned the bridge fallback chain
+
+**Symptom:** Tor reached `Bootstrapped 100% (done)` via `Custom` WebTunnel bridges in ~4 seconds, but
+`sing-box.exe` immediately exited with code `1` logging
+`FATAL[0000] start service: start inbound/tun[tun-in]: configure tun interface: set ipv4 address: Bu nesne zaten var.`
+(`ERROR_OBJECT_ALREADY_EXISTS`). `VpnService` treated each local `sing-box` failure as a failed
+connection attempt against the active bridge stage's time budget, rotating away from working
+`Custom` bridges through `Obfs4`, `Meek`, and 90-second `Snowflake` timeouts in an endless loop while
+the kill switch kept all traffic blocked.
+
+**Cause:** Windows Host Network Service (`HNS`, Event `1014` `HNS-Network-Create` `ICS`) recreates its
+layered `vEthernet (Default Switch)` network across boots using `/20` subnets from `172.16.0.0/12`,
+and assigned `172.19.0.1/20` (`255.255.240.0`) to `vEthernet (Default Switch)`. Because
+`SingBoxConfigBuilder.TunIpv4` passed `"172.19.0.1/30"` unchecked, Windows rejected assigning an
+overlapping IPv4 address to Wintun. Compounding this, `VpnService.RunSessionAsync` ran `sing-box`
+inside the bridge stage's `connectBudgetCts` and `SuperviseAsync` advanced `stageIndex` even after
+Tor had completed 100% bootstrap, while `SingBoxRunner.WaitUntilServingAsync` checked only
+`OperationalStatus.Up` rather than verifying that the expected IPv4 address had actually been bound.
+
+**Fix:** `NetworkProbe.GetOccupiedIpv4Subnets` and `SelectConflictFreeTunIpv4Cidr` (alongside
+`SelectConflictFreeTunIpv6Cidr` and `SelectFallbackInterfaceName`) inspect all host interfaces (Up
+and Down) plus `SessionEndpoints.OnionMapRange` before `sing-box` starts, preserving the preferred
+`TunIpv4` when free and automatically relocating to a non-overlapping `/30` when occupied;
+`SingBoxRunner.StartAsync` also recovers in-place without stopping Tor if `sing-box` reports
+`set ipv4 address`, `set ipv6 address`, or Wintun adapter-creation errors, and
+`WaitUntilServingAsync` verifies `NetworkProbe.AdapterHasIpv4Address` and process liveness after
+`AdapterAddressSettleDelay`. `VpnService` scopes `connectBudgetCts` strictly to Tor bootstrap, keeps
+the active bridge mode when `_torBootstrappedDuringAttempt` is true, and purges transient session/Tor
+cache files (`PurgeTransientSessionState`, `TorRunner.PurgeTransientTorCache`,
+`ChildProcessRegistry.KillLeftovers` orphaned bundled-helper sweep) on repeated local startup
+failures. Verified in `Verification\Program.cs` (`Routing`) and live with `vEthernet (Default Switch)`
+holding `172.19.0.1/20` (`TorVPN` relocated to `172.19.240.1/30`, connected on step `1/4` via
+`Custom`, and passed proxy-less tunnel verification).
+
+## Partial bridge DNS failure, shared helper jobs, and single-key HIPS/GPO locks broke multi-item resilience
+
+**Symptom:** four subtle failure modes remained across multi-bridge, helper-process, and registry
+hardening paths:
+1. A single expired or NXDOMAIN bridge hostname, CDN front, or STUN server inside a multi-item
+   `Custom` / `MeekFronts.Mixed` / `Snowflake` set caused `BridgeNameResolver.PrepareAsync` to throw
+   `IOException` before `tor.exe` launched, discarding every healthy sibling bridge.
+2. `SessionEndpoints.OnionMapRange` (`198.18.0.0/15`), IPv6 ULA prefixes (`fdfe:dcba:9876::1/126`),
+   and space-containing `ClientTransportPlugin` paths on NTFS volumes with `8.3` short names disabled
+   had no dynamic conflict relocation or space-free fallback alias.
+3. `TorRunner` and `SingBoxRunner` shared a single `JobObject` (and Win32 permanently forbids
+   assigning new processes after `TerminateJobObject`), so a timeout fallback in `SingBoxRunner`
+   shutdown could terminate a live `tor.exe` and poison subsequent `JobObject.Assign` calls;
+   meanwhile, `TorControlClient` had an unguarded `_closed` / `_pending` race and `StartStatsLoop` /
+   `ExitIpChecker` exited on single `HttpClient` / `CommandTimeout` `TaskCanceledException`s.
+4. `WindowsConnectivityGuard`, `KillSwitchGuard`, and `InternetFirewall` aborted all protections if
+   one policy subkey was locked by HIPS/GPO or one user-listed executable could not yield a WFP
+   `AppId`, and `ExecutablePaths.Canonicalize` requested `FILE_READ_DATA` instead of zero-access
+   metadata (`dwDesiredAccess = 0`).
+
+**Fix:** `BridgeNameResolver.FilterAndWriteResolvedBridges` resolves unique names over `EncryptedDns`
+(with CNAME following, `AAAA` fallback, IPv6 DoH formatting, and unhealthy-resolver cooldown), strips
+only dead optional fronts/STUN servers or individual dead bridge lines while guaranteeing zero
+unresolved hostnames ever enter `torrc`, and raises `HostsFileLockedException` (or keeps IP-only
+bridges) when `hosts` is locked. `NetworkProbe` adds `SelectConflictFreeOnionMapRange`, `UInt128`
+IPv6 prefix-overlap detection, `IsGlobalUnicastIpv6` ULA filtering, wildcard/UDP listener checks in
+`IsPortFreeForTor`, and `TorRcBuilder.ExecutablePathForTor` creates a space-free alias when `8.3`
+names are disabled. `VpnService` isolates `_torJob` and `_singBoxJob` (with handle recreation in
+`JobObject.TerminateAll`), tracks all active/teardown tunnel names in `NetworkWatcher`, preserves
+explicit disconnect disarming across unrelated setting edits, and isolates per-rule registry and WFP
+`AppId` failures (`CreateFileW` metadata canonicalization in `ExecutablePaths`).

@@ -93,6 +93,30 @@ internal static class Program
         Check(effect == SettingsEffect.Language, "Language effect is defined in the setting, not an editor");
         migrated.Set(SettingDefinitions.KillSwitch, false);
         Check(effect == SettingsEffect.Connection, "Connection effect follows the same typed definition");
+
+        effect = SettingsEffect.None;
+        migrated.Set(SettingDefinitions.BridgeFallbacks, BridgeFallbacks.Default);
+        Check(effect == SettingsEffect.None, "Editing bridge fallback timers does not force an active session to tear down");
+
+        // Equal CustomBridges across separately deserialized profiles must not emit spurious Connection effects.
+        migrated.SelectProfile("Work");
+        migrated.Set(SettingDefinitions.Mtu, 1320);
+        migrated.Set(SettingDefinitions.KillSwitch, true);
+        migrated.Set(SettingDefinitions.Language, "system");
+        migrated.Set(SettingDefinitions.CustomBridges, ["obfs4 192.0.2.9:443 example"]);
+        migrated.SelectProfile("Work 2");
+        migrated.Set(SettingDefinitions.Mtu, 1320);
+        migrated.Set(SettingDefinitions.KillSwitch, true);
+        migrated.Set(SettingDefinitions.Language, "system");
+        migrated.Set(SettingDefinitions.CustomBridges, ["obfs4 192.0.2.9:443 example"]);
+        var reloadedForBridgeEq = AppSettings.Load(file);
+        reloadedForBridgeEq.SelectProfile("Work");
+        reloadedForBridgeEq.Set(SettingDefinitions.AutoConnect, true);
+        SettingsEffect profileSwitchEffect = SettingsEffect.All;
+        reloadedForBridgeEq.Changed += value => profileSwitchEffect = value;
+        reloadedForBridgeEq.SelectProfile("Work 2");
+        Check(profileSwitchEffect == SettingsEffect.None,
+            "Switching between deserialized profiles with identical CustomBridges emits no false Connection reconnect");
     }
 
     /// <summary>Checks sparse default-omitting JSON persistence, [ShowInUI] reflection discovery, live static synchronization across profiles, and reset removal.</summary>
@@ -232,14 +256,61 @@ internal static class Program
 
         var binaries = new Binaries(new("C:\\Tools\\tor.exe", BinarySource.Bundled, null),
             new("C:\\Tools\\lyrebird.exe", BinarySource.Bundled, null), new("C:\\Tools\\sing-box.exe", BinarySource.Bundled, null));
+        string? singBoxExe = FindRepoSingBox();
         foreach (ProgramListMode mode in Enum.GetValues<ProgramListMode>())
         {
             var values = new SettingsValues { TunnelLists = new() { Mode = mode,
                 Whitelist = ["C:\\Programs\\browser.exe"], Blacklist = ["C:\\Programs\\direct.exe"] } };
             var policy = new NetworkPolicy(values, binaries);
-            string json = SingBoxConfigBuilder.Build(values, endpoints, policy, ["10.227.120.82"], defaultInterface: "Wi-Fi");
+            Check(policy.InfrastructurePaths.Any(p => p.EndsWith("sing-box.exe", StringComparison.OrdinalIgnoreCase)) &&
+                  policy.SingBoxPaths.Any(p => p.EndsWith("sing-box.exe", StringComparison.OrdinalIgnoreCase)) &&
+                  !policy.TunnelInfrastructurePaths.Any(p => p.EndsWith("sing-box.exe", StringComparison.OrdinalIgnoreCase)) &&
+                  policy.TunnelInfrastructurePaths.Any(p => p.EndsWith("tor.exe", StringComparison.OrdinalIgnoreCase)),
+                $"{mode}: WFP infrastructure retains sing-box.exe while TUN direct-out infrastructure excludes sing-box.exe");
+
+            string json = SingBoxConfigBuilder.Build(values, endpoints, policy, ["10.227.120.82"], defaultInterface: "Wi-Fi",
+                hasUsableIpv6: true, hasGlobalIpv6: false);
             using var document = JsonDocument.Parse(json);
             Check(!json.Contains("process_name") && json.Contains("process_path_regex"), $"{mode}: routing is based only on exact image locations");
+            var routeRules = document.RootElement.GetProperty("route").GetProperty("rules").EnumerateArray().ToArray();
+            var selfDropRule = routeRules[0];
+            Check(selfDropRule.GetProperty("action").GetString() == "reject" &&
+                  selfDropRule.GetProperty("method").GetString() == "drop" &&
+                  selfDropRule.GetProperty("process_path_regex").EnumerateArray()
+                      .Any(x => Regex.IsMatch("C:\\Tools\\sing-box.exe", x.GetString()!, RegexOptions.CultureInvariant)),
+                $"{mode}: first route rule drops any self-routed sing-box.exe packet entering tun-in");
+            Check(!routeRules.Where(r => r.TryGetProperty("outbound", out var ob) && ob.GetString() == "direct-out" && r.TryGetProperty("process_path_regex", out _))
+                      .SelectMany(r => r.GetProperty("process_path_regex").EnumerateArray())
+                      .Any(x => Regex.IsMatch("C:\\Tools\\sing-box.exe", x.GetString()!, RegexOptions.CultureInvariant)),
+                $"{mode}: sing-box.exe never matches a direct-out route rule");
+            Check(routeRules.Any(r => r.GetProperty("action").GetString() == "reject" &&
+                                      r.TryGetProperty("method", out var m) && m.GetString() == "drop" &&
+                                      r.TryGetProperty("ip_cidr", out var cidrs) &&
+                                      cidrs.EnumerateArray().Select(c => c.GetString()).SequenceEqual(["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"])),
+                $"{mode}: multicast and broadcast ranges are dropped on tun-in before direct-out rules");
+            Check(routeRules.Any(r => r.GetProperty("action").GetString() == "reject" &&
+                                      r.TryGetProperty("ip_cidr", out var v6) &&
+                                      v6.EnumerateArray().Select(c => c.GetString()).SequenceEqual(["::/0"])),
+                $"{mode}: direct IPv6 is rejected when TUN holds ::/0 without physical global IPv6");
+
+            string ipv4OnlyJson = SingBoxConfigBuilder.Build(values with { AllowLan = true }, endpoints, policy, ["10.227.120.82"],
+                defaultInterface: "Wi-Fi", hasUsableIpv6: false, hasGlobalIpv6: false);
+            using var ipv4Doc = JsonDocument.Parse(ipv4OnlyJson);
+            var ipv4Tun = ipv4Doc.RootElement.GetProperty("inbounds")[0];
+            Check(ipv4Tun.GetProperty("address").EnumerateArray().Select(a => a.GetString()).SequenceEqual(["172.19.0.1/30"]),
+                $"{mode}: TUN omits IPv6 address when no physical gateway adapter has IPv6 bound");
+            Check(ipv4Tun.GetProperty("route_exclude_address").EnumerateArray().Any(a => a.GetString() == "ff00::/8"),
+                $"{mode}: AllowLan excludes IPv6 multicast ff00::/8 alongside private ranges");
+
+            string dualStackJson = SingBoxConfigBuilder.Build(values, endpoints, policy, ["10.227.120.82"],
+                defaultInterface: "Wi-Fi", hasUsableIpv6: true, hasGlobalIpv6: true);
+            using var dualDoc = JsonDocument.Parse(dualStackJson);
+            Check(!dualDoc.RootElement.GetProperty("route").GetProperty("rules").EnumerateArray()
+                      .Any(r => r.GetProperty("action").GetString() == "reject" &&
+                                r.TryGetProperty("ip_cidr", out var v6) &&
+                                v6.EnumerateArray().Select(c => c.GetString()).SequenceEqual(["::/0"])),
+                $"{mode}: direct IPv6 is permitted when physical global IPv6 connectivity is present");
+
             var dns = document.RootElement.GetProperty("dns");
             Check(dns.GetProperty("final").GetString() == "tor-dns", $"{mode}: default DNS resolver stays inside Tor");
             var servers = dns.GetProperty("servers").EnumerateArray().ToArray();
@@ -265,23 +336,142 @@ internal static class Program
                 $"{mode}: physical default interface is recorded in route configuration");
             Check(!NetworkPolicy.PathPatterns(policy.InfrastructurePaths).Any(pattern => Regex.IsMatch("C:\\Untrusted\\tor.exe", pattern)), $"{mode}: a copied tor.exe name grants no permission");
 
-            string? singBoxExe = FindRepoSingBox();
             if (singBoxExe is not null)
             {
-                string configPath = Path.Combine(folder, $"sing-box-{mode}.json");
-                File.WriteAllText(configPath, json);
-                using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                foreach (var (variantName, variantJson) in new[] { ("linklocal6", json), ("ipv4only", ipv4OnlyJson), ("dualstack", dualStackJson) })
                 {
-                    FileName = singBoxExe,
-                    ArgumentList = { "check", "-c", configPath },
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardError = true
-                })!;
-                string err = proc.StandardError.ReadToEnd();
-                proc.WaitForExit(10000);
-                Check(proc.ExitCode == 0, $"{mode}: sing-box check accepted generated configuration ({err.Trim()})");
+                    string configPath = Path.Combine(folder, $"sing-box-{mode}-{variantName}.json");
+                    File.WriteAllText(configPath, variantJson);
+                    using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = singBoxExe,
+                        ArgumentList = { "check", "-c", configPath },
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardError = true
+                    })!;
+                    string err = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit(10000);
+                    Check(proc.ExitCode == 0, $"{mode} ({variantName}): sing-box check accepted generated configuration ({err.Trim()})");
+                }
             }
+        }
+
+        // Dynamic TUN subnet collision avoidance (e.g. Hyper-V Default Switch randomly claiming 172.19.0.1/20 at boot):
+        Check(NetworkProbe.TryParseIpv4Cidr("172.19.0.1/20", out _, out _, out var hvStart, out var hvEnd),
+            "CIDR parser computes Hyper-V /20 network bounds");
+        Check(NetworkProbe.TryParseIpv4Cidr("10.240.137.70/24", out _, out _, out var lanStart, out var lanEnd),
+            "CIDR parser computes physical LAN /24 network bounds");
+        var nonConflictingOccupied = new[]
+        {
+            new NetworkProbe.OccupiedIpv4Range(lanStart, lanEnd, "Wi-Fi", "10.240.137.70/24")
+        };
+        Check(NetworkProbe.SelectConflictFreeTunIpv4Cidr("172.19.0.1/30", occupiedOverride: nonConflictingOccupied) == "172.19.0.1/30",
+            "Preferred TUN IPv4 CIDR is preserved when no adapter subnet overlaps it");
+
+        var hyperVConflict = new[]
+        {
+            new NetworkProbe.OccupiedIpv4Range(lanStart, lanEnd, "Wi-Fi", "10.240.137.70/24"),
+            new NetworkProbe.OccupiedIpv4Range(hvStart, hvEnd, "vEthernet (Default Switch)", "172.19.0.1/20")
+        };
+        string relocated = NetworkProbe.SelectConflictFreeTunIpv4Cidr("172.19.0.1/30", occupiedOverride: hyperVConflict);
+        Check(relocated != "172.19.0.1/30" &&
+              NetworkProbe.TryParseIpv4Cidr(relocated, out _, out var relPrefix, out var relStart, out var relEnd) &&
+              relPrefix == 30 &&
+              (relStart > hvEnd || relEnd < hvStart),
+            $"Hyper-V 172.19.0.1/20 collision automatically relocates TUN IPv4 to non-overlapping /30 ({relocated})");
+
+        NetworkProbe.TryParseIpv4Cidr("172.16.0.0/12", out _, out _, out var rfc172Start, out var rfc172End);
+        NetworkProbe.TryParseIpv4Cidr("10.0.0.0/8", out _, out _, out var rfc10Start, out var rfc10End);
+        NetworkProbe.TryParseIpv4Cidr("192.168.0.0/16", out _, out _, out var rfc192Start, out var rfc192End);
+        NetworkProbe.TryParseIpv4Cidr("198.18.0.0/15", out _, out _, out var onionRangeStart, out var onionRangeEnd);
+        var partialRfc1918 = new[]
+        {
+            new NetworkProbe.OccupiedIpv4Range(rfc172Start, rfc172End, "Corp172", "172.16.0.0/12"),
+            new NetworkProbe.OccupiedIpv4Range(rfc10Start, rfc10End, "Corp10", "10.0.0.0/8"),
+            new NetworkProbe.OccupiedIpv4Range(onionRangeStart, onionRangeEnd, "Tor OnionMapRange", "198.18.0.0/15")
+        };
+        Check(NetworkProbe.SelectConflictFreeTunIpv4Cidr("172.19.0.1/30", occupiedOverride: partialRfc1918) == "192.168.240.1/30",
+            "When 172.16/12 and 10/8 are occupied, TUN selects remaining RFC 1918 space (192.168.240.1/30) before CGNAT");
+
+        var saturatedRfc1918 = new[]
+        {
+            new NetworkProbe.OccupiedIpv4Range(rfc172Start, rfc172End, "Corp172", "172.16.0.0/12"),
+            new NetworkProbe.OccupiedIpv4Range(rfc10Start, rfc10End, "Corp10", "10.0.0.0/8"),
+            new NetworkProbe.OccupiedIpv4Range(rfc192Start, rfc192End, "Corp192", "192.168.0.0/16"),
+            new NetworkProbe.OccupiedIpv4Range(onionRangeStart, onionRangeEnd, "Tor OnionMapRange", "198.18.0.0/15")
+        };
+        var rejectedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "100.100.240.1/30" };
+        string cgnatFallback = NetworkProbe.SelectConflictFreeTunIpv4Cidr("172.19.0.1/30", rejectedCidrs: rejectedSet, occupiedOverride: saturatedRfc1918);
+        Check(cgnatFallback.StartsWith("100.", StringComparison.Ordinal) && cgnatFallback != "100.100.240.1/30",
+            $"When all RFC 1918 ranges are occupied and a candidate is rejected, TUN falls back cleanly to CGNAT ({cgnatFallback})");
+
+        var liveOccupied = NetworkProbe.GetOccupiedIpv4Subnets("TorVPN");
+        string liveSelected = NetworkProbe.SelectConflictFreeTunIpv4Cidr(SingBoxConfigBuilder.TunIpv4, "TorVPN", occupiedOverride: liveOccupied);
+        Check(NetworkProbe.TryParseIpv4Cidr(liveSelected, out _, out _, out var liveStart, out var liveEnd) &&
+              liveOccupied.All(o => liveStart > o.End || liveEnd < o.Start),
+            $"Live host adapter scan selects zero-overlap TUN IPv4 ({liveSelected})");
+
+        // Dynamic OnionMapRange collision avoidance (e.g. WARP/Fake-IP claiming 198.18.0.0/15 or user typing RFC 1918):
+        var onionOccupied = new[]
+        {
+            new NetworkProbe.OccupiedIpv4Range(onionRangeStart, onionRangeEnd, "FakeIPAdapter", "198.18.0.0/15")
+        };
+        string relocatedOnion = NetworkProbe.SelectConflictFreeOnionMapRange("198.18.0.0/15", occupiedOverride: onionOccupied);
+        Check(relocatedOnion != "198.18.0.0/15" &&
+              NetworkProbe.TryParseIpv4Cidr(relocatedOnion, out _, out var relOnionPrefix, out var relOnionStart, out var relOnionEnd) &&
+              relOnionPrefix <= 16 &&
+              (relOnionStart > onionRangeEnd || relOnionEnd < onionRangeStart),
+            $"Conflicting 198.18.0.0/15 adapter relocates OnionMapRange to non-RFC1918 /<=16 block ({relocatedOnion})");
+        Check(NetworkProbe.SelectConflictFreeOnionMapRange("10.0.0.0/15", occupiedOverride: []) == "198.18.0.0/15",
+            "RFC 1918 OnionMapRange override is rejected so AllowLan never bypasses .onion traffic");
+        var customOnionEndpoints = new SessionEndpoints(9250, 9253, 9251, relocatedOnion);
+        var relocatedTorRc = TorRcBuilder.Build(new SettingsValues(), customOnionEndpoints, [], "C:\\Tools\\lyrebird.exe");
+        Check(relocatedTorRc.Contains($"VirtualAddrNetworkIPv4 {relocatedOnion}", StringComparison.Ordinal),
+            "torrc uses session-resolved conflict-free OnionMapRange");
+
+        // Dynamic IPv6 ULA prefix collision avoidance + ULA exclusion from global IPv6 check:
+        Check(!NetworkProbe.IsGlobalUnicastIpv6(System.Net.IPAddress.Parse("fd00::1")) &&
+              NetworkProbe.IsGlobalUnicastIpv6(System.Net.IPAddress.Parse("2620:fe::fe")),
+            "Global IPv6 check excludes fc00::/7 Unique Local Addresses while accepting public IPv6");
+        Check(NetworkProbe.TryParseIpv6Cidr("fdfe:dcba:9876::/48", out _, out _, out var ula48Start, out var ula48End),
+            "IPv6 CIDR parser computes /48 ULA bounds");
+        var occupiedV6 = new[]
+        {
+            new NetworkProbe.OccupiedIpv6Range(ula48Start, ula48End, "OtherVpnTun", "fdfe:dcba:9876::/48")
+        };
+        string relocatedV6 = NetworkProbe.SelectConflictFreeTunIpv6Cidr("fdfe:dcba:9876::1/126", occupiedOverride: occupiedV6);
+        Check(!relocatedV6.StartsWith("fdfe:dcba:9876:", StringComparison.OrdinalIgnoreCase) &&
+              NetworkProbe.TryParseIpv6Cidr(relocatedV6, out _, out var relV6Len, out var relV6Start, out var relV6End) &&
+              relV6Len == 126 &&
+              (relV6Start > ula48End || relV6End < ula48Start),
+            $"Overlapping /48 IPv6 ULA prefix relocates TUN IPv6 to distinct ULA /48 ({relocatedV6})");
+
+        if (singBoxExe is not null)
+        {
+            var relocatedJson = SingBoxConfigBuilder.Build(
+                new SettingsValues { AllowLan = true },
+                endpoints,
+                new NetworkPolicy(new SettingsValues { AllowLan = true }, binaries),
+                ["9.9.9.11"],
+                defaultInterface: "Wi-Fi",
+                hasUsableIpv6: false,
+                hasGlobalIpv6: false,
+                tunIpv4Override: relocated,
+                interfaceNameOverride: "TorVPN2");
+            string relocatedPath = Path.Combine(folder, "sing-box-relocated.json");
+            File.WriteAllText(relocatedPath, relocatedJson);
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = singBoxExe,
+                ArgumentList = { "check", "-c", relocatedPath },
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true
+            })!;
+            string err = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(10000);
+            Check(proc.ExitCode == 0, $"sing-box check accepts relocated TUN subnet + fallback adapter configuration ({err.Trim()})");
         }
     }
 
@@ -392,15 +582,77 @@ internal static class Program
                   "Dec 07 12:26:47.000 [warn] Proxy Client: unable to connect OR connection (handshaking (proxy)) with 45.145.95.6:27015 ID=<none> RSA_ID=C5B7CD6946FF10C5B3E89691A7D3F2C122D2117C")
               == "45.145.95.6:27015",
             "Tor OR proxy failure parser extracts distinct bridge endpoint");
+
+        // Partial bridge DNS failure survival + zero plaintext DNS leak guarantee:
+        var partialResolved = new Dictionary<string, System.Net.IPAddress>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["alive.bridge.example"] = System.Net.IPAddress.Parse("198.51.100.10"),
+            ["1098762253.rsc.cdn77.org"] = System.Net.IPAddress.Parse("198.51.100.20"),
+            ["www.datapacket.com"] = System.Net.IPAddress.Parse("198.51.100.21"),
+            ["stun.telnyx.com"] = System.Net.IPAddress.Parse("198.51.100.22"),
+            ["1603026938.rsc.cdn77.org"] = System.Net.IPAddress.Parse("198.51.100.30"),
+            ["www.cdn77.com"] = System.Net.IPAddress.Parse("198.51.100.31")
+        };
+        var mixedBridges = new[]
+        {
+            "webtunnel [2001:db8::1]:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://dead.bridge.example/secret ver=0.0.2",
+            "webtunnel [2001:db8::2]:443 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB url=https://alive.bridge.example/secret ver=0.0.2",
+            "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=dead.front.example,www.datapacket.com ice=stun:dead.stun.example:3478,stun:stun.telnyx.com:3478",
+            "meek_lite 192.0.2.20:80 targets=https://1603026938.rsc.cdn77.org|dead.cdn.example+www.cdn77.com utls=HelloRandomizedALPN"
+        };
+        List<(string Name, System.Net.IPAddress Address)>? writtenHosts = null;
+        var (usableBridges, resolvedCount) = BridgeNameResolver.FilterAndWriteResolvedBridges(
+            mixedBridges,
+            partialResolved,
+            entries => { writtenHosts = [.. entries]; return true; });
+        Check(usableBridges.Count == 3 &&
+              resolvedCount == 6 &&
+              writtenHosts is { Count: 6 } &&
+              !usableBridges.Any(l => l.Contains("dead.", StringComparison.OrdinalIgnoreCase)) &&
+              BridgeNameResolver.HostnamesIn(usableBridges).All(partialResolved.ContainsKey),
+            "Single dead custom bridge, front, or STUN domain is stripped while healthy bridges proceed with zero unresolved names");
+
+        // Hosts-file HIPS lock survival for IP-only bridges vs fast-fail HostsFileLockedException for hostname-only stages:
+        var (ipOnlySurvived, _) = BridgeNameResolver.FilterAndWriteResolvedBridges(
+            [
+                "obfs4 198.51.100.50:443 5EDAC3B810E12B01F6FD8050D2FD3E277B289A08 cert=example iat-mode=0",
+                "webtunnel [2001:db8::2]:443 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB url=https://alive.bridge.example/secret ver=0.0.2"
+            ],
+            partialResolved,
+            _ => false);
+        Check(ipOnlySurvived.Count == 1 && ipOnlySurvived[0].StartsWith("obfs4 ", StringComparison.Ordinal),
+            "Locked hosts file keeps IP-addressed bridges working without leaking hostname lookups");
+
+        bool hostsLockDetected = false;
+        try
+        {
+            BridgeNameResolver.FilterAndWriteResolvedBridges(
+                ["webtunnel [2001:db8::2]:443 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB url=https://alive.bridge.example/secret ver=0.0.2"],
+                partialResolved,
+                _ => false);
+        }
+        catch (HostsFileLockedException)
+        {
+            hostsLockDetected = true;
+        }
+        Check(hostsLockDetected, "Locked hosts file raises HostsFileLockedException for immediate fallback to IP-based bridges");
+
+        Check(EncryptedDns.NormalizeResolverAddress("https://[2620:fe::fe]/dns-query") == "2620:fe::fe" &&
+              EncryptedDns.NormalizeResolverAddress("not-an-ip.example") is null &&
+              EncryptedDns.FormatUriHost("2620:fe::fe") == "[2620:fe::fe]",
+            "EncryptedDns normalizes IPv6 DoH addresses and rejects non-numeric resolver overrides");
     }
 
     static string? FindRepoSingBox()
     {
         if (File.Exists(AppPaths.BundledSingBoxExe)) return AppPaths.BundledSingBoxExe;
-        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        foreach (var start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
         {
-            string candidate = Path.Combine(dir.FullName, "AppData", "Tools", "sing-box", "sing-box.exe");
-            if (File.Exists(candidate)) return candidate;
+            for (var dir = new DirectoryInfo(start); dir is not null; dir = dir.Parent)
+            {
+                string candidate = Path.Combine(dir.FullName, "AppData", "Tools", "sing-box", "sing-box.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
         }
         return null;
     }
@@ -436,6 +688,15 @@ internal static class Program
             File.Delete(shimFile);
             Environment.SetEnvironmentVariable("PATH", ".");
             Check(Binaries.Resolve("helper.exe", fallback).Path == fallback, "Relative PATH entries and current-directory decoys are ignored");
+            Environment.SetEnvironmentVariable("PATH", @"C:RelativeOnDrive");
+            Check(Binaries.Resolve("helper.exe", fallback).Path == fallback, "Drive-relative PATH entries (C:Folder) are ignored");
+            string spacedDir = Path.Combine(folder, "Folder With Spaces");
+            Directory.CreateDirectory(spacedDir);
+            string spacedTransport = Path.Combine(spacedDir, "lyrebird.exe");
+            File.WriteAllText(spacedTransport, "MZ-transport");
+            string torSafeExec = TorRcBuilder.ExecutablePathForTor(spacedTransport);
+            Check(!torSafeExec.Contains(' ') && File.Exists(torSafeExec),
+                $"TorRcBuilder resolves space-containing transport path to space-free executable ({torSafeExec})");
             Check(ExecutablePaths.SameFile(helper, helper.ToUpperInvariant()), "Case differences identify the same executable");
             string link = Path.Combine(folder, "junction");
             Directory.CreateSymbolicLink(link, pathDirectory);

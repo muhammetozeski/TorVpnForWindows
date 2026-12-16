@@ -74,7 +74,7 @@ public static class ExitIpChecker
 
                 return new ExitInfo(ip, country, isTor, reportsTorStatus);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
@@ -103,13 +103,13 @@ public static class ExitIpChecker
         };
 
         using var http = new HttpClient(handler) { Timeout = RequestTimeout };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.HttpUserAgent);
 
         var body = (await http.GetStringAsync(url, cancellationToken).ConfigureAwait(false)).Trim();
 
         if (!reportsTorStatus)
         {
-            return body.Length is > 0 and <= 45 ? (body, false) : null;
+            return IPAddress.TryParse(body, out var parsedIp) ? (parsedIp.ToString(), false) : null;
         }
 
         var reply = JsonSerializer.Deserialize<TorStatusReply>(body);

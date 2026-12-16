@@ -63,16 +63,50 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             AppPaths.BundledTorExe,
             path => ProbeVersion(path, "--version", "Tor version"));
 
-        // lyrebird is only started by Tor when bridges are in use. It has no version flag that
-        // prints a recognisable banner, so the name match on PATH is all there is to go on.
-        var lyrebird = Resolve("lyrebird.exe", AppPaths.BundledLyrebirdExe);
+        var lyrebird = Resolve(
+            "lyrebird.exe",
+            AppPaths.BundledLyrebirdExe,
+            path => IsValidWindowsExecutable(path) ? "PE" : null);
 
         var singBox = Resolve(
             "sing-box.exe",
             AppPaths.BundledSingBoxExe,
-            path => ProbeVersion(path, "version", "sing-box"));
+            path =>
+            {
+                var dir = System.IO.Path.GetDirectoryName(path);
+                if (string.IsNullOrEmpty(dir) || !File.Exists(System.IO.Path.Combine(dir, "wintun.dll")))
+                {
+                    Log($"Ignoring {path}: wintun.dll is not present alongside sing-box.exe", isRun: IsLogEnabled);
+                    return null;
+                }
 
-        return new Binaries(tor, lyrebird, singBox);
+                return ProbeVersion(path, "version", "sing-box");
+            });
+
+        var resolved = new Binaries(tor, lyrebird, singBox);
+        resolved.RegisterInfrastructurePath(tor.Path);
+        resolved.RegisterInfrastructurePath(lyrebird.Path);
+        resolved.RegisterInfrastructurePath(singBox.Path);
+        return resolved;
+    }
+
+    private static bool IsValidWindowsExecutable(string executablePath)
+    {
+        try
+        {
+            using var stream = new FileStream(executablePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length < 1024)
+            {
+                return false;
+            }
+
+            Span<byte> mz = stackalloc byte[2];
+            return stream.Read(mz) == 2 && mz[0] == (byte)'M' && mz[1] == (byte)'Z';
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>Opens the signed host's embedded tools only into its own portable AppData/Tools directory.</summary>
@@ -93,17 +127,30 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             foreach (var entry in archive.Entries)
             {
                 if (string.IsNullOrEmpty(entry.Name)) continue;
-                string destination = Path.GetFullPath(Path.Combine(root, entry.FullName));
+                string destination = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, entry.FullName));
                 if (!destination.StartsWith(root, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException($"Embedded tool path escapes AppData/Tools: {entry.FullName}");
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
+                if (ExistingFileMatchesEntry(destination, entry))
+                {
+                    continue;
+                }
+
                 ExecuteResiliently(() =>
                 {
                     string temporary = destination + ".extracting";
-                    entry.ExtractToFile(temporary, overwrite: true);
-                    File.Move(temporary, destination, overwrite: true);
-                    return true;
-                }, error => error is IOException && (error.HResult & 0xffff) is 32 or 33);
+                    try
+                    {
+                        entry.ExtractToFile(temporary, overwrite: true);
+                        ClearReadOnlyIfPresent(destination);
+                        File.Move(temporary, destination, overwrite: true);
+                        return true;
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                    }
+                }, error => error is IOException or UnauthorizedAccessException);
             }
             if (!RequiredFilesPresent()) throw new InvalidDataException("Embedded tools are incomplete.");
             Directory.CreateDirectory(AppPaths.AppCache);
@@ -113,9 +160,63 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         }
     }
 
+    private static bool ExistingFileMatchesEntry(string destination, ZipArchiveEntry entry)
+    {
+        try
+        {
+            if (!File.Exists(destination))
+            {
+                return false;
+            }
+
+            var info = new FileInfo(destination);
+            if (info.Length != entry.Length)
+            {
+                return false;
+            }
+
+            using var existingStream = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var entryStream = entry.Open();
+            var existingHash = SHA256.HashData(existingStream);
+            var entryHash = SHA256.HashData(entryStream);
+            return existingHash.AsSpan().SequenceEqual(entryHash);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void ClearReadOnlyIfPresent(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return;
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>Registers an additional infrastructure executable spelling (such as a space-free PT alias).</summary>
+    public void RegisterInfrastructurePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        lock (RuntimeGate)
+        {
+            RuntimePaths.Add(path);
+            if (ExecutablePaths.Canonicalize(path) is string canonical)
+            {
+                RuntimePaths.Add(canonical);
+            }
+        }
+    }
     /// <summary>Checks the required tools/data before trusting an extraction stamp.</summary>
     static bool RequiredFilesPresent() => new[] { AppPaths.BundledTorExe, AppPaths.BundledLyrebirdExe,
-        AppPaths.BundledSingBoxExe, Path.Combine(Path.GetDirectoryName(AppPaths.BundledSingBoxExe)!, "wintun.dll"),
+        AppPaths.BundledSingBoxExe, System.IO.Path.Combine(System.IO.Path.GetDirectoryName(AppPaths.BundledSingBoxExe)!, "wintun.dll"),
         AppPaths.GeoIpFile, AppPaths.GeoIpV6File }.All(File.Exists);
 
     public IEnumerable<string> Describe()
@@ -243,9 +344,9 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 continue;
             }
 
-            if (!Path.IsPathRooted(directory))
+            if (!System.IO.Path.IsPathFullyQualified(directory))
             {
-                Log($"Skipping the relative PATH entry '{directory}'; it would resolve against the working directory", isRun: IsLogEnabled);
+                Log($"Skipping the non-qualified PATH entry '{directory}'; it would resolve against the working directory", isRun: IsLogEnabled);
                 continue;
             }
 
@@ -343,6 +444,11 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                     Log($"Could not stop the hung version probe for {executablePath}", ex, isRun: IsLogEnabled);
                 }
 
+                return null;
+            }
+
+            if (process.ExitCode != 0)
+            {
                 return null;
             }
 

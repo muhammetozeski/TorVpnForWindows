@@ -55,9 +55,15 @@ unbridged direct Tor connection. If a connected session later drops, priority re
 selection first.
 
 If a copy of `tor.exe` on `PATH` is being used, the log says which one. Package-manager `.shim`
-launchers (such as Scoop shims that inject extra `-f` arguments) are skipped automatically, and any
-`PATH` binary that crashes at runtime is excluded for the rest of the process so the next retry
-uses the bundled copy.
+launchers (such as Scoop shims that inject extra `-f` arguments) and `sing-box.exe` candidates
+without an adjacent `wintun.dll` are skipped automatically, space-containing transport paths on
+volumes with `8.3` short names disabled are staged through a space-free alias, and any `PATH`
+binary (`tor.exe`, `lyrebird.exe`, or `sing-box.exe`) that fails at runtime is excluded so the
+session immediately falls back to the bundled copy.
+
+When multiple custom bridges, Meek fronts, or Snowflake STUN servers are configured and one domain
+fails encrypted DNS lookup, `BridgeNameResolver` filters out only the unresolvable entry and keeps
+all remaining healthy bridges without ever permitting plaintext DNS queries.
 
 ## The internet is off and the program is not running
 
@@ -123,4 +129,8 @@ That is a property of Tor, not of this program.
 `AppCache\logs\app.log` next to `TorVpnForWindows.exe` holds this application's own log plus
 everything Tor and sing-box print. The generated configuration for the current session is in
 `AppCache\session`, which is the first place to look when the tunnel behaves in a way the settings
-do not explain.
+do not explain. When another virtual or physical adapter already occupies the preferred TUN IPv4 subnet (for example
+Hyper-V `vEthernet (Default Switch)` claiming `172.19.0.1/20`), the preferred IPv6 ULA prefix, or
+Tor's `198.18.0.0/15` `.onion` mapping range, `NetworkProbe`, `TorRunner`, and `SingBoxRunner`
+automatically relocate the session to conflict-free local ranges using only read-only OS adapter
+tables (emitting zero network scan packets) and log both the conflicting owner and the chosen range.

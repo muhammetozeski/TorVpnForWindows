@@ -139,7 +139,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
         try
         {
             var writer = _writer;
-            if (Volatile.Read(ref _disposed) != 0 || _closed || writer is null)
+            if (Volatile.Read(ref _disposed) != 0 || writer is null)
             {
                 throw new IOException("The control connection is closed.");
             }
@@ -148,10 +148,23 @@ public sealed partial class TorControlClient : IAsyncDisposable
 
             lock (_pendingGate)
             {
+                if (_closed || Volatile.Read(ref _disposed) != 0)
+                {
+                    throw new IOException("The control connection is closed.");
+                }
+
                 _pending.Enqueue(tcs);
             }
 
-            await writer.WriteLineAsync(command).ConfigureAwait(false);
+            try
+            {
+                await writer.WriteLineAsync(command).ConfigureAwait(false);
+            }
+            catch (Exception writeEx)
+            {
+                tcs.TrySetException(new IOException("Writing to the Tor control connection failed.", writeEx));
+                throw;
+            }
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(CommandTimeout);
@@ -393,7 +406,6 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
         finally
         {
-            _closed = true;
             FailAllPending(new IOException("The control connection closed."));
 
             try
@@ -461,6 +473,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
     {
         lock (_pendingGate)
         {
+            _closed = true;
             while (_pending.Count > 0)
             {
                 _pending.Dequeue().TrySetException(exception);
@@ -479,7 +492,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
             return;
         }
 
-        _closed = true;
+        FailAllPending(new IOException("The control connection is closing."));
 
         try
         {

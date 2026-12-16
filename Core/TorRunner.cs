@@ -56,7 +56,12 @@ public sealed partial class TorRunner : IAsyncDisposable
     private readonly Lock _bridgeFailureGate = new();
     private readonly HashSet<string> _failedBridges = new(StringComparer.OrdinalIgnoreCase);
     private TaskCompletionSource<string>? _earlyBridgeFailure;
+    private Binaries? _activeBinaries;
+    private volatile bool _portBindFailed;
+    private volatile bool _stateFileCorrupt;
+    private volatile bool _pathLyrebirdFailed;
     private bool _stopRequested;
+    private bool _suppressExitNotifications;
     private volatile int _lastReportedProgress = -1;
 
     /// <summary>The effective bridge mode this Tor process was started with.</summary>
@@ -69,15 +74,13 @@ public sealed partial class TorRunner : IAsyncDisposable
         int fallbackAttempt = 0,
         BridgeMode? explicitMode = null)
     {
+        _activeBinaries = binaries;
         var torExe = binaries.Tor.Path;
 
         if (!File.Exists(torExe))
         {
             throw new FileNotFoundException($"tor.exe is missing at {torExe}.", torExe);
         }
-
-        Endpoints = ResolveEndpoints(settings);
-        Log($"Tor ports: socks={Endpoints.SocksPort} dns={Endpoints.DnsPort} control={Endpoints.ControlPort}", isRun: IsLogEnabled);
 
         AppPaths.EnsureDirectories();
         foreach (string directory in new[] { AppPaths.TorData, AppPaths.TorCache, AppPaths.SessionDir })
@@ -89,7 +92,6 @@ public sealed partial class TorRunner : IAsyncDisposable
         TryDeleteStaleCookie(cookiePath);
 
         var bridges = await BridgeProvider.ResolveAsync(settings, cancellationToken, fallbackAttempt, explicitMode).ConfigureAwait(false);
-        BridgeLines = bridges.Lines;
         EffectiveBridgeMode = bridges.EffectiveMode;
         lock (_bridgeFailureGate)
         {
@@ -101,16 +103,115 @@ public sealed partial class TorRunner : IAsyncDisposable
         {
             Log($"Using {bridges.Lines.Count} bridge line(s) ({bridges.EffectiveMode}), source: {bridges.Origin}", isRun: IsLogEnabled);
 
-            // The names in these lines are looked up before Tor exists, so the lookup cannot go
-            // through Tor and would otherwise be a plaintext question naming something from the
-            // Tor Project's public bridge file. They are resolved over HTTPS here instead.
-            await BridgeNameResolver.PrepareAsync(bridges.Lines, cancellationToken).ConfigureAwait(false);
+            // Resolve bridge names over encrypted HTTPS first, filtering out any dead single front,
+            // dead STUN helper, or dead custom bridge domain without exposing plaintext DNS or
+            // discarding healthy sibling bridges.
+            var (usableLines, _) = await BridgeNameResolver.PrepareFilteredAsync(bridges.Lines, cancellationToken).ConfigureAwait(false);
+            bridges = bridges with { Lines = usableLines };
         }
 
-        var torrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, binaries.Lyrebird.Path);
-        await File.WriteAllTextAsync(AppPaths.TorRcFile, torrc, new UTF8Encoding(false), cancellationToken)
-            .ConfigureAwait(false);
+        BridgeLines = bridges.Lines;
 
+        // Allocate loopback ports immediately before launching tor.exe (after DoH lookups finish)
+        // so another process cannot claim an ephemeral port during network resolution.
+        Endpoints = ResolveEndpoints(settings);
+        Log($"Tor ports: socks={Endpoints.SocksPort} dns={Endpoints.DnsPort} control={Endpoints.ControlPort}, onionRange={Endpoints.EffectiveOnionMapRange}", isRun: IsLogEnabled);
+
+        var activeLyrebirdPath = binaries.Lyrebird.Path;
+        if (bridges.Lines.Count > 0)
+        {
+            var torTransportPath = TorRcBuilder.ExecutablePathForTor(activeLyrebirdPath);
+            binaries.RegisterInfrastructurePath(torTransportPath);
+        }
+
+        var torrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath);
+        ExecuteResiliently(() =>
+        {
+            Directory.CreateDirectory(AppPaths.SessionDir);
+            var temp = AppPaths.TorRcFile + ".tmp";
+            File.WriteAllText(temp, torrc, new UTF8Encoding(false));
+            File.Move(temp, AppPaths.TorRcFile, overwrite: true);
+            return true;
+        }, static error => error is IOException or UnauthorizedAccessException);
+
+        _portBindFailed = false;
+        _stateFileCorrupt = false;
+        _pathLyrebirdFailed = false;
+
+        try
+        {
+            _suppressExitNotifications = true;
+            await LaunchAndConnectControlAsync(torExe, cookiePath, cancellationToken).ConfigureAwait(false);
+            _suppressExitNotifications = false;
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Flush pending stdout lines if Tor exited early so _portBindFailed / _stateFileCorrupt are set.
+            var earlyExitNonZero = false;
+            try
+            {
+                if (_process is { HasExited: true } exited)
+                {
+                    exited.WaitForExit();
+                    earlyExitNonZero = exited.ExitCode != 0;
+                }
+            }
+            catch { }
+
+            var failedPorts = Endpoints is { } prev
+                ? new HashSet<int> { prev.SocksPort, prev.DnsPort, prev.ControlPort }
+                : null;
+
+            var wasPathTor = binaries.Tor.Source == BinarySource.SystemPath && File.Exists(AppPaths.BundledTorExe);
+            if (wasPathTor && !_portBindFailed && !_stateFileCorrupt)
+            {
+                Binaries.MarkFaulty(binaries.Tor);
+                torExe = AppPaths.BundledTorExe;
+                binaries.RegisterInfrastructurePath(torExe);
+            }
+
+            if (_pathLyrebirdFailed && binaries.Lyrebird.Source == BinarySource.SystemPath && File.Exists(AppPaths.BundledLyrebirdExe))
+            {
+                Binaries.MarkFaulty(binaries.Lyrebird);
+                activeLyrebirdPath = AppPaths.BundledLyrebirdExe;
+                binaries.RegisterInfrastructurePath(TorRcBuilder.ExecutablePathForTor(activeLyrebirdPath));
+            }
+
+            Log($"Tor failed during initial startup ({ex.GetType().Name}: {ex.Message}); clearing transient Tor cache and retrying once", isRun: IsLogEnabled);
+            await StopAsync().ConfigureAwait(false);
+            PurgeTransientTorCache(includeCorruptStateFile: _stateFileCorrupt || (earlyExitNonZero && !_portBindFailed));
+            TryDeleteStaleCookie(cookiePath);
+            Endpoints = ResolveEndpoints(settings, forceDynamicPorts: _portBindFailed, rejectedPorts: _portBindFailed ? failedPorts : null);
+            var freshTorrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath);
+            ExecuteResiliently(() =>
+            {
+                var temp = AppPaths.TorRcFile + ".tmp";
+                File.WriteAllText(temp, freshTorrc, new UTF8Encoding(false));
+                File.Move(temp, AppPaths.TorRcFile, overwrite: true);
+                return true;
+            }, static error => error is IOException or UnauthorizedAccessException);
+
+            _portBindFailed = false;
+            _stateFileCorrupt = false;
+            _suppressExitNotifications = false;
+            try
+            {
+                await LaunchAndConnectControlAsync(torExe, cookiePath, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await StopAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+        finally
+        {
+            _suppressExitNotifications = false;
+        }
+    }
+
+    private async Task LaunchAndConnectControlAsync(string torExe, string cookiePath, CancellationToken cancellationToken)
+    {
         var startInfo = new ProcessStartInfo
         {
             FileName = torExe,
@@ -141,7 +242,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             await ProcessStarted(_process.Id).ConfigureAwait(false);
         }
 
-        await WaitForControlPortAsync(Endpoints.ControlPort, cancellationToken).ConfigureAwait(false);
+        await WaitForControlPortAsync(Endpoints!.ControlPort, cancellationToken).ConfigureAwait(false);
 
         _control = new TorControlClient();
         _control.BootstrapChanged += status => ReportBootstrap(status);
@@ -157,6 +258,73 @@ public sealed partial class TorRunner : IAsyncDisposable
         };
 
         await _control.ConnectAsync(Endpoints.ControlPort, cookiePath, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Clears disposable Tor consensus/descriptor caches and stale lock/temp state files without
+    /// touching user settings, custom bridges, or the Moat bridge fallback cache.
+    /// </summary>
+    public static void PurgeTransientTorCache(bool includeCorruptStateFile = false)
+    {
+        try
+        {
+            if (Directory.Exists(AppPaths.TorCache))
+            {
+                foreach (var file in Directory.EnumerateFiles(AppPaths.TorCache))
+                {
+                    try { File.Delete(file); } catch { }
+                }
+            }
+
+            if (Directory.Exists(AppPaths.TorData))
+            {
+                foreach (var staleName in new[] { "lock", "control_auth_cookie", "state.tmp" })
+                {
+                    var path = Path.Combine(AppPaths.TorData, staleName);
+                    try { if (File.Exists(path)) File.Delete(path); } catch { }
+                }
+
+                foreach (var badState in Directory.EnumerateFiles(AppPaths.TorData, "state.bad*"))
+                {
+                    try { File.Delete(badState); } catch { }
+                }
+
+                // Remove the Tor state file if truncated to 0 bytes, contains NUL corruption, or explicitly reported corrupt by Tor.
+                var statePath = Path.Combine(AppPaths.TorData, "state");
+                if (File.Exists(statePath))
+                {
+                    var removeState = includeCorruptStateFile;
+                    if (!removeState)
+                    {
+                        var info = new FileInfo(statePath);
+                        if (info.Length == 0)
+                        {
+                            removeState = true;
+                        }
+                        else if (info.Length <= 262144)
+                        {
+                            try
+                            {
+                                var bytes = File.ReadAllBytes(statePath);
+                                removeState = bytes.AsSpan().IndexOf((byte)0) >= 0;
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (removeState)
+                    {
+                        try { File.Delete(statePath); } catch { }
+                    }
+                }
+            }
+
+            Log("Cleared transient Tor directory cache and stale lock files", isRun: IsLogEnabled);
+        }
+        catch (Exception ex)
+        {
+            Log("Could not fully clear transient Tor cache", ex, isRun: IsLogEnabled);
+        }
     }
 
     /// <summary>Blocks until Tor reports 100% bootstrap, it exits, or the caller cancels.</summary>
@@ -307,7 +475,8 @@ public sealed partial class TorRunner : IAsyncDisposable
                 try
                 {
                     // A clean shutdown lets Tor flush its state; the process exits on its own.
-                    var reply = await control.SendAsync("SIGNAL HALT").ConfigureAwait(false);
+                    using var haltCts = new CancellationTokenSource(ChildProcess.GracefulStopTimeout);
+                    var reply = await control.SendAsync("SIGNAL HALT", haltCts.Token).ConfigureAwait(false);
                     halted = reply.IsOk;
                 }
                 catch (Exception ex)
@@ -329,14 +498,26 @@ public sealed partial class TorRunner : IAsyncDisposable
         await ChildProcess.StopAsync(_job, process, halted).ConfigureAwait(false);
     }
 
-    private static SessionEndpoints ResolveEndpoints(SettingsValues settings)
+    private static SessionEndpoints ResolveEndpoints(
+        SettingsValues settings,
+        bool forceDynamicPorts = false,
+        IReadOnlySet<int>? rejectedPorts = null)
     {
-        var socks = NetworkProbe.FindFreeTcpPort(settings.TorSocksPort);
-        var control = NetworkProbe.FindFreeTcpPort(settings.TorControlPort == socks ? 0 : settings.TorControlPort);
-        var dns = NetworkProbe.FindFreeTcpPort(
-            settings.TorDnsPort == socks || settings.TorDnsPort == control ? 0 : settings.TorDnsPort);
+        var chosen = rejectedPorts is not null ? new HashSet<int>(rejectedPorts) : new HashSet<int>();
+        var socks = NetworkProbe.FindFreeTcpPort(forceDynamicPorts ? 0 : settings.TorSocksPort, chosen);
+        chosen.Add(socks);
 
-        return new SessionEndpoints(socks, dns, control);
+        var control = NetworkProbe.FindFreeTcpPort(forceDynamicPorts ? 0 : settings.TorControlPort, chosen);
+        chosen.Add(control);
+
+        var dns = NetworkProbe.FindFreeTcpPort(forceDynamicPorts ? 0 : settings.TorDnsPort, chosen);
+        chosen.Add(dns);
+
+        var onionRange = NetworkProbe.SelectConflictFreeOnionMapRange(
+            SessionEndpoints.OnionMapRange,
+            settings.TunInterfaceName);
+
+        return new SessionEndpoints(socks, dns, control, onionRange);
     }
 
     private static void TryDeleteStaleCookie(string cookiePath)
@@ -355,7 +536,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
     }
 
-    private static async Task WaitForControlPortAsync(int port, CancellationToken cancellationToken)
+    private async Task WaitForControlPortAsync(int port, CancellationToken cancellationToken)
     {
         var timeout = ControlPortTimeout;
         var deadline = DateTime.UtcNow + timeout;
@@ -364,10 +545,17 @@ public sealed partial class TorRunner : IAsyncDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (_process is { HasExited: true })
+            {
+                throw new InvalidOperationException(
+                    $"tor.exe exited with code {_process.ExitCode} before opening its control port on 127.0.0.1:{port}.");
+            }
+
             var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
             foreach (var listener in listeners)
             {
-                if (listener.Port == port && IPAddress.IsLoopback(listener.Address))
+                if (listener.Port == port &&
+                    (listener.Address.Equals(IPAddress.Loopback) || listener.Address.Equals(IPAddress.Any)))
                 {
                     return;
                 }
@@ -407,6 +595,34 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         Log(e.Data, source: LogSource.Tor, isRun: IsLogEnabled);
 
+        if (e.Data.Contains("Could not bind to ", StringComparison.OrdinalIgnoreCase))
+        {
+            _portBindFailed = true;
+        }
+
+        if (e.Data.Contains("state file", StringComparison.OrdinalIgnoreCase) &&
+            (e.Data.Contains("Unable to parse", StringComparison.OrdinalIgnoreCase) ||
+             e.Data.Contains("corrupt", StringComparison.OrdinalIgnoreCase) ||
+             e.Data.Contains("Couldn't read", StringComparison.OrdinalIgnoreCase) ||
+             e.Data.Contains("Could not read", StringComparison.OrdinalIgnoreCase)))
+        {
+            _stateFileCorrupt = true;
+        }
+
+        if (e.Data.Contains("Managed proxy", StringComparison.OrdinalIgnoreCase) &&
+            (e.Data.Contains("has failed", StringComparison.OrdinalIgnoreCase) ||
+             e.Data.Contains("exited", StringComparison.OrdinalIgnoreCase) ||
+             e.Data.Contains("could not launch", StringComparison.OrdinalIgnoreCase) ||
+             e.Data.Contains("broken", StringComparison.OrdinalIgnoreCase)))
+        {
+            _pathLyrebirdFailed = true;
+            if (_activeBinaries?.Lyrebird is { Source: BinarySource.SystemPath } pathLyrebird)
+            {
+                Binaries.MarkFaulty(pathLyrebird);
+                _earlyBridgeFailure?.TrySetResult("System PATH pluggable transport failed; falling back to bundled transport.");
+            }
+        }
+
         // The control connection is the primary source of progress, but stdout still carries it
         // during the window before the control port is authenticated.
         var match = StdoutBootstrapPattern().Match(e.Data);
@@ -432,8 +648,18 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         if (line.Contains("(No running bridges)", StringComparison.OrdinalIgnoreCase))
         {
-            _earlyBridgeFailure?.TrySetResult(
-                $"All {totalBridges} configured bridge(s) are unreachable (stuck at {Math.Max(0, _lastReportedProgress)}%).");
+            int recordedFailures;
+            lock (_bridgeFailureGate)
+            {
+                recordedFailures = _failedBridges.Count;
+            }
+
+            if (recordedFailures > 0)
+            {
+                _earlyBridgeFailure?.TrySetResult(
+                    $"All {totalBridges} configured bridge(s) are unreachable (stuck at {Math.Max(0, _lastReportedProgress)}%).");
+            }
+
             return;
         }
 
@@ -488,7 +714,7 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         Log($"tor.exe exited with code {code}", isRun: IsLogEnabled);
 
-        if (_stopRequested)
+        if (_stopRequested || _suppressExitNotifications)
         {
             return;
         }

@@ -59,6 +59,7 @@ internal sealed class WfpSession : IDisposable
     private const uint TypeUInt8 = 1;
     private const uint TypeUInt16 = 2;
     private const uint TypeUInt32 = 3;
+    private const uint TypeByteArray16 = 11;
     private const uint TypeByteBlob = 12;
 
     private const uint ErrorSuccess = 0;
@@ -246,6 +247,43 @@ internal sealed class WfpSession : IDisposable
     }
 
     /// <summary>
+    /// Holds a 16-byte network-order IPv6 address buffer in unmanaged memory until the WFP filter
+    /// referencing it via <c>FWP_BYTE_ARRAY16_TYPE</c> has been installed.
+    /// </summary>
+    public sealed class AddressV6 : IDisposable
+    {
+        private nint _buffer;
+
+        public AddressV6(IPAddress address)
+        {
+            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+            {
+                throw new ArgumentException($"{address} is not an IPv6 address.", nameof(address));
+            }
+
+            var octets = address.GetAddressBytes();
+            _buffer = Marshal.AllocHGlobal(16);
+            Marshal.Copy(octets, 0, _buffer, 16);
+        }
+
+        public Condition Condition => new(new FwpmFilterCondition0
+        {
+            FieldKey = ConditionIpRemoteAddress,
+            MatchType = MatchEqual,
+            ConditionValue = new FwpConditionValue0 { Type = TypeByteArray16, Value = (ulong)_buffer }
+        });
+
+        public void Dispose()
+        {
+            if (_buffer != nint.Zero)
+            {
+                Marshal.FreeHGlobal(_buffer);
+                _buffer = nint.Zero;
+            }
+        }
+    }
+
+    /// <summary>
     /// The identifier WFP gives an executable, which a filter condition refers to by pointer. It has
     /// to stay alive until the filters using it have been added, and is freed on dispose.
     /// </summary>
@@ -332,6 +370,7 @@ internal sealed class WfpSession : IDisposable
         var session = new FwpmSession0
         {
             Flags = SessionFlagDynamic,
+            TxnWaitTimeoutInMSec = 15000,
             DisplayData = new FwpmDisplayData0
             {
                 Name = Marshal.StringToHGlobalUni(_displayName),
@@ -341,11 +380,16 @@ internal sealed class WfpSession : IDisposable
 
         try
         {
-            var result = FwpmEngineOpen0(null, 10 /* RPC_C_AUTHN_WINNT */, nint.Zero, ref session, out _engine);
-            if (result != ErrorSuccess)
+            ExecuteResiliently(() =>
             {
-                throw new InvalidOperationException($"FwpmEngineOpen0 failed with 0x{result:X8}.");
-            }
+                var result = FwpmEngineOpen0(null, 10 /* RPC_C_AUTHN_WINNT */, nint.Zero, ref session, out _engine);
+                if (result != ErrorSuccess)
+                {
+                    throw new InvalidOperationException($"FwpmEngineOpen0 failed with 0x{result:X8}.");
+                }
+
+                return true;
+            }, static error => error is InvalidOperationException);
         }
         finally
         {

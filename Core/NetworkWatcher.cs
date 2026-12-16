@@ -35,7 +35,7 @@ public sealed class NetworkWatcher : IDisposable
     [ShowInUI(Min = 0.2, Max = 30, Order = 1)]
     public static TimeSpan SettleTime = TimeSpan.FromSeconds(3);
 
-    private readonly Func<string> _tunnelName;
+    private readonly Func<IReadOnlySet<string>> _tunnelNames;
     private readonly Lock _gate = new();
     private readonly Timer _timer;
 
@@ -51,8 +51,13 @@ public sealed class NetworkWatcher : IDisposable
     public event Action<bool, bool>? Changed;
 
     public NetworkWatcher(Func<string> tunnelName)
+        : this(() => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { tunnelName() })
     {
-        _tunnelName = tunnelName;
+    }
+
+    public NetworkWatcher(Func<IReadOnlySet<string>> tunnelNames)
+    {
+        _tunnelNames = tunnelNames;
         _baseline = Snapshot();
         _timer = new Timer(OnSettled, null, Timeout.Infinite, Timeout.Infinite);
 
@@ -153,7 +158,7 @@ public sealed class NetworkWatcher : IDisposable
     /// </summary>
     private HashSet<string> Snapshot()
     {
-        var tunnel = _tunnelName();
+        var tunnels = _tunnelNames();
         var atoms = new HashSet<string>(StringComparer.Ordinal);
 
         NetworkInterface[] adapters;
@@ -174,7 +179,7 @@ public sealed class NetworkWatcher : IDisposable
             {
                 if (nic.OperationalStatus != OperationalStatus.Up ||
                     nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                    nic.Name.Equals(tunnel, StringComparison.OrdinalIgnoreCase))
+                    tunnels.Contains(nic.Name))
                 {
                     continue;
                 }
@@ -198,14 +203,13 @@ public sealed class NetworkWatcher : IDisposable
 
                 var hasGlobal6 = properties.UnicastAddresses
                     .Select(u => u.Address)
-                    .Any(a => a.AddressFamily == AddressFamily.InterNetworkV6 &&
-                              !a.IsIPv6LinkLocal && !a.IsIPv6SiteLocal && !IPAddress.IsLoopback(a));
+                    .Any(NetworkProbe.IsGlobalUnicastIpv6);
 
                 // An adapter with no gateway is not carrying internet traffic: a virtual switch, a
                 // cable to another machine, a Wi-Fi that has associated but not yet got an address.
                 // Point-to-point cellular/PPP links are the exception, as Windows often reports an
                 // on-link 0.0.0.0 gateway for them.
-                var isPppUp = nic.NetworkInterfaceType == NetworkInterfaceType.Ppp && addresses4.Length > 0;
+                var isPppUp = nic.NetworkInterfaceType == NetworkInterfaceType.Ppp && (addresses4.Length > 0 || hasGlobal6);
                 if (!(gateways4.Length > 0 && addresses4.Length > 0) && !(gateways6.Length > 0 && hasGlobal6) && !isPppUp)
                 {
                     continue;
@@ -214,6 +218,11 @@ public sealed class NetworkWatcher : IDisposable
                 foreach (var address in addresses4)
                 {
                     atoms.Add($"{nic.Name}|address|{address}");
+                }
+
+                if (isPppUp && addresses4.Length == 0 && hasGlobal6)
+                {
+                    atoms.Add($"{nic.Name}|ppp6|up");
                 }
 
                 foreach (var gateway in gateways4.Concat(gateways6))

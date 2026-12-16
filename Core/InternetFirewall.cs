@@ -22,12 +22,14 @@ public sealed class InternetFirewall : IDisposable
 {
     const bool IsLogEnabled = true;
     private const ushort DnsPort = 53;
+    private const ushort HttpsPort = 443;
 
     // Inside the firewall's own sublayer. Every permit outranks the blocks.
     private const byte WeightBlock = 1;
     private const byte WeightPermit = 15;
 
     private readonly Lock _gate = new();
+    private readonly HashSet<string> _permittedInSession = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Executables discovered at run time that belong to the tunnel, such as the real tor.exe behind
@@ -69,9 +71,20 @@ public sealed class InternetFirewall : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed || string.IsNullOrWhiteSpace(executablePath)) return;
             if (_session is not null && _lists?.Mode == ProgramListMode.Whitelist)
-                AddPermit(_session, executablePath, "tunnel process");
+            {
+                if (!_permittedInSession.Add(executablePath)) return;
+                try
+                {
+                    AddPermit(_session, executablePath, "tunnel process");
+                }
+                catch (Exception ex)
+                {
+                    _permittedInSession.Remove(executablePath);
+                    Log($"Internet firewall: permitting {executablePath} failed", ex, isRun: IsLogEnabled);
+                }
+            }
         }
     }
 
@@ -87,7 +100,11 @@ public sealed class InternetFirewall : IDisposable
 
         var policy = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries);
         var entries = policy.InternetPaths;
-        var configuration = $"{lists.Mode}#" + string.Join("|", entries.Concat(policy.InfrastructurePaths).Select(e => e.ToUpperInvariant()).Order(StringComparer.Ordinal));
+        var configuration = $"{lists.Mode}#" +
+            string.Join("|", entries.Concat(policy.InfrastructurePaths)
+                .Select(e => $"{e.ToUpperInvariant()}:{File.Exists(e)}")
+                .Order(StringComparer.Ordinal)) + "#" +
+            string.Join("|", EncryptedDns.ResolverAddresses.Select(r => r.ToUpperInvariant()).Order(StringComparer.Ordinal));
 
         if (configuration == _appliedConfiguration)
         {
@@ -95,6 +112,7 @@ public sealed class InternetFirewall : IDisposable
         }
 
         WfpSession? next = null;
+        var sessionPermitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
@@ -111,7 +129,7 @@ public sealed class InternetFirewall : IDisposable
                 }
                 else
                 {
-                    BuildWhitelist(next, entries, binaries);
+                    BuildWhitelist(next, entries, binaries, sessionPermitted);
                 }
             }
 
@@ -119,6 +137,12 @@ public sealed class InternetFirewall : IDisposable
             _session = next;
             next = null;
             previous?.Dispose();
+
+            _permittedInSession.Clear();
+            foreach (var item in sessionPermitted)
+            {
+                _permittedInSession.Add(item);
+            }
 
             _appliedConfiguration = configuration;
             Log(ProgramListRules.Describe("Internet lists in force", lists), isRun: IsLogEnabled);
@@ -144,8 +168,12 @@ public sealed class InternetFirewall : IDisposable
                 continue;
             }
 
-            using var appId = WfpSession.AppId.For(entry)
-                ?? throw new InvalidOperationException($"Could not build an application identifier for {entry}, so it cannot be blocked.");
+            using var appId = WfpSession.AppId.For(entry);
+            if (appId is null)
+            {
+                Log($"Internet firewall: skipping blacklist entry '{entry}' because WFP could not build an AppId for it", isRun: IsLogEnabled);
+                continue;
+            }
 
             var name = Path.GetFileName(entry);
             session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionBlock, WeightBlock, $"block {name} (IPv4)", appId.Condition);
@@ -156,7 +184,7 @@ public sealed class InternetFirewall : IDisposable
     }
 
     /// <summary>Only the listed programs, and the traffic that is always allowed, can connect out.</summary>
-    private void BuildWhitelist(WfpSession session, IReadOnlyList<string> entries, Binaries binaries)
+    private void BuildWhitelist(WfpSession session, IReadOnlyList<string> entries, Binaries binaries, HashSet<string> sessionPermitted)
     {
         // The block goes in first so a failure part way through leaves the machine blocked rather
         // than open.
@@ -167,8 +195,8 @@ public sealed class InternetFirewall : IDisposable
 
         session.PermitAddressLease(WeightPermit);
 
-        // The Windows resolver asks on behalf of every program. Only its queries are let out, and
-        // only to the name server port.
+        // The Windows resolver asks on behalf of every program. Let its DNS (53) and configured
+        // encrypted DoH (443 to configured resolvers) queries out.
         var svchost = WfpSession.WindowsServiceHost;
         using (var resolver = WfpSession.AppId.For(svchost))
         {
@@ -178,6 +206,22 @@ public sealed class InternetFirewall : IDisposable
                     "permit the Windows resolver (IPv4)", resolver.Condition, WfpSession.RemotePort(DnsPort));
                 session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermit,
                     "permit the Windows resolver (IPv6)", resolver.Condition, WfpSession.RemotePort(DnsPort));
+
+                foreach (var dohIp in EncryptedDns.ResolverAddresses)
+                {
+                    if (!System.Net.IPAddress.TryParse(dohIp, out var parsedDoh)) continue;
+                    if (parsedDoh.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    {
+                        session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionPermit, WeightPermit,
+                            $"permit Windows DoH to {dohIp}", resolver.Condition, WfpSession.RemoteAddressV4(parsedDoh), WfpSession.RemotePort(HttpsPort));
+                    }
+                    else if (parsedDoh.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                    {
+                        using var remoteV6 = new WfpSession.AddressV6(parsedDoh);
+                        session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermit,
+                            $"permit Windows IPv6 DoH to {dohIp}", resolver.Condition, remoteV6.Condition, WfpSession.RemotePort(HttpsPort));
+                    }
+                }
             }
         }
 
@@ -185,12 +229,18 @@ public sealed class InternetFirewall : IDisposable
 
         foreach (var path in ProgramListRules.SpellingsOf(always))
         {
-            AddPermit(session, path, "tunnel process");
+            if (sessionPermitted.Add(path))
+            {
+                AddPermit(session, path, "tunnel process");
+            }
         }
 
         foreach (var entry in entries)
         {
-            AddPermit(session, entry, "white list");
+            if (sessionPermitted.Add(entry))
+            {
+                AddPermit(session, entry, "white list");
+            }
         }
     }
 

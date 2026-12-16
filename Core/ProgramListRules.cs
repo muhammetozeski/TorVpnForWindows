@@ -19,11 +19,31 @@ public static class ProgramListRules
     {
         var spellings = new List<string>();
 
-        foreach (var entry in entries)
+        foreach (var rawEntry in entries)
         {
-            Add(spellings, entry);
+            if (string.IsNullOrWhiteSpace(rawEntry))
+            {
+                continue;
+            }
 
-            foreach (var canonical in ExecutablePaths.ResolveInstalledTargets(entry))
+            var cleaned = Environment.ExpandEnvironmentVariables(rawEntry.Trim().Trim('"').Trim());
+            string normalizedEntry;
+            try
+            {
+                normalizedEntry = Path.GetFullPath(cleaned);
+            }
+            catch
+            {
+                normalizedEntry = cleaned;
+            }
+
+            Add(spellings, normalizedEntry);
+            foreach (var entrySpelling in ExecutablePaths.SpellingsOf(normalizedEntry))
+            {
+                Add(spellings, entrySpelling);
+            }
+
+            foreach (var canonical in ExecutablePaths.ResolveInstalledTargets(normalizedEntry))
             {
                 foreach (var spelling in ExecutablePaths.SpellingsOf(canonical))
                 {

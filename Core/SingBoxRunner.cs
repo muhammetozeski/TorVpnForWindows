@@ -27,9 +27,46 @@ public sealed class SingBoxRunner : IAsyncDisposable
     private Process? _process;
     private bool _stopRequested;
     private TaskCompletionSource? _started;
+    private bool _suppressExitNotifications;
 
     /// <summary>Set when sing-box reports that it could not put an IPv6 address on the adapter.</summary>
-    private bool _ipv6ConfigurationFailed;
+    private volatile bool _ipv6ConfigurationFailed;
+
+    /// <summary>Set when sing-box reports an IPv4 address collision or assignment failure on the TUN adapter.</summary>
+    private volatile bool _ipv4ConfigurationFailed;
+
+    /// <summary>Set when Wintun fails to create or open the named TUN adapter.</summary>
+    private volatile bool _adapterCreationFailed;
+
+    /// <summary>The actual Wintun adapter name brought up for this session.</summary>
+    public string? ActiveInterfaceName { get; private set; }
+
+    /// <summary>The actual IPv4 CIDR assigned to the TUN adapter for this session.</summary>
+    public string? ActiveTunIpv4 { get; private set; }
+
+    private readonly Lock _interfaceNamesGate = new();
+    private readonly HashSet<string> _sessionInterfaceNames = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Every tunnel adapter name attempted or active during this session, for route/watcher exclusion.</summary>
+    public IReadOnlySet<string> SessionInterfaceNames
+    {
+        get
+        {
+            lock (_interfaceNamesGate)
+            {
+                return new HashSet<string>(_sessionInterfaceNames, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+    }
+
+    private void RecordInterfaceName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+        lock (_interfaceNamesGate)
+        {
+            _sessionInterfaceNames.Add(name);
+        }
+    }
 
     /// <summary>
     /// How many times sing-box has said it has nowhere to send a connection since this was last
@@ -57,43 +94,142 @@ public sealed class SingBoxRunner : IAsyncDisposable
         string? defaultInterface,
         CancellationToken cancellationToken)
     {
-        var singBoxExe = binaries.SingBox.Path;
+        var activeBinaries = binaries;
+        var singBoxExe = activeBinaries.SingBox.Path;
 
         if (!File.Exists(singBoxExe))
         {
             throw new FileNotFoundException($"sing-box.exe is missing at {singBoxExe}.", singBoxExe);
         }
 
+        var activeInterfaceName = settings.TunInterfaceName;
+        RecordInterfaceName(activeInterfaceName);
+        var rejectedInterfaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rejectedIpv4Cidrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rejectedIpv6Cidrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var forceIpv4Only = false;
+
         // A leftover adapter from a previous session makes the address configuration fail, so give
         // Wintun a chance to finish removing it before asking for a new one with the same name.
         if (!await NetworkProbe.WaitForAdapterGoneAsync(
-                settings.TunInterfaceName, AdapterGoneTimeout, cancellationToken).ConfigureAwait(false))
+                activeInterfaceName, AdapterGoneTimeout, cancellationToken).ConfigureAwait(false))
         {
+            var fallbackInterface = NetworkProbe.SelectFallbackInterfaceName(activeInterfaceName, rejectedInterfaces);
             Log(
-                $"An adapter named {settings.TunInterfaceName} is still present after {AdapterGoneTimeout.TotalSeconds:0.#} s. " +
-                "Starting anyway; if this fails, the previous adapter has to be removed first.", isRun: IsLogEnabled);
+                $"An adapter named {activeInterfaceName} is still present after {AdapterGoneTimeout.TotalSeconds:0.#} s; " +
+                $"switching this session to clean adapter name '{fallbackInterface}'",
+                isRun: IsLogEnabled);
+            rejectedInterfaces.Add(activeInterfaceName);
+            activeInterfaceName = fallbackInterface;
+            RecordInterfaceName(activeInterfaceName);
         }
 
-        // Some machines refuse an IPv6 address on a freshly created adapter, and that aborts the
-        // whole start. Rather than deciding up front, the full configuration is tried first and the
-        // IPv4-only one is used only when that specific step is what failed.
-        try
+        const int maxRecoveryAttempts = 6;
+        for (var attempt = 1; attempt <= maxRecoveryAttempts; attempt++)
         {
-            await StartOnceAsync(settings, binaries, endpoints, tunnelPaths, upstreamDnsServers, defaultInterface,
-                forceIpv4Only: false, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (_ipv6ConfigurationFailed && !cancellationToken.IsCancellationRequested)
-        {
-            Log($"The adapter refused an IPv6 address ({ex.GetType().Name}); retrying without it", isRun: IsLogEnabled);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            await StopAsync().ConfigureAwait(false);
+            var excludedNames = SessionInterfaceNames;
+            var selectedIpv4 = NetworkProbe.SelectConflictFreeTunIpv4Cidr(
+                SingBoxConfigBuilder.TunIpv4,
+                activeInterfaceName,
+                rejectedIpv4Cidrs,
+                occupiedOverride: NetworkProbe.GetOccupiedIpv4Subnets(
+                    activeInterfaceName,
+                    includeOnionMapRange: true,
+                    activeOnionMapRange: endpoints.EffectiveOnionMapRange,
+                    additionalExcludedNames: excludedNames),
+                activeOnionMapRange: endpoints.EffectiveOnionMapRange);
+            var selectedIpv6 = NetworkProbe.SelectConflictFreeTunIpv6Cidr(
+                SingBoxConfigBuilder.TunIpv6,
+                activeInterfaceName,
+                rejectedIpv6Cidrs,
+                occupiedOverride: NetworkProbe.GetOccupiedIpv6Subnets(activeInterfaceName, excludedNames));
+
+            _ipv4ConfigurationFailed = false;
             _ipv6ConfigurationFailed = false;
+            _adapterCreationFailed = false;
+            _suppressExitNotifications = true;
+            ActiveInterfaceName = activeInterfaceName;
 
-            await NetworkProbe.WaitForAdapterGoneAsync(
-                settings.TunInterfaceName, AdapterGoneTimeout, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await StartOnceAsync(
+                    settings,
+                    activeBinaries,
+                    endpoints,
+                    tunnelPaths,
+                    upstreamDnsServers,
+                    defaultInterface,
+                    forceIpv4Only,
+                    activeInterfaceName,
+                    selectedIpv4,
+                    selectedIpv6,
+                    cancellationToken).ConfigureAwait(false);
 
-            await StartOnceAsync(settings, binaries, endpoints, tunnelPaths, upstreamDnsServers, defaultInterface,
-                forceIpv4Only: true, cancellationToken).ConfigureAwait(false);
+                _suppressExitNotifications = false;
+                ActiveInterfaceName = activeInterfaceName;
+                ActiveTunIpv4 = selectedIpv4;
+                return;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && attempt < maxRecoveryAttempts &&
+                                       (_ipv4ConfigurationFailed || _ipv6ConfigurationFailed || _adapterCreationFailed ||
+                                        activeBinaries.SingBox.Source == BinarySource.SystemPath))
+            {
+                var previousInterfaceName = activeInterfaceName;
+                await StopAsync().ConfigureAwait(false);
+
+                if (!_ipv4ConfigurationFailed && !_ipv6ConfigurationFailed && !_adapterCreationFailed &&
+                    activeBinaries.SingBox.Source == BinarySource.SystemPath &&
+                    File.Exists(AppPaths.BundledSingBoxExe))
+                {
+                    Binaries.MarkFaulty(activeBinaries.SingBox);
+                    activeBinaries = activeBinaries with
+                    {
+                        SingBox = new ResolvedBinary(AppPaths.BundledSingBoxExe, BinarySource.Bundled, null)
+                    };
+                    Log($"PATH sing-box failed to start ({ex.Message}); retrying in-place with bundled sing-box.exe", isRun: IsLogEnabled);
+                }
+                else if (_ipv4ConfigurationFailed)
+                {
+                    rejectedIpv4Cidrs.Add(selectedIpv4);
+                    Log($"TUN IPv4 assignment failed for '{selectedIpv4}' ({ex.GetType().Name}); retrying immediately with a new conflict-free subnet", isRun: IsLogEnabled);
+                }
+                else if (_ipv6ConfigurationFailed)
+                {
+                    if (!forceIpv4Only)
+                    {
+                        rejectedIpv6Cidrs.Add(selectedIpv6);
+                        forceIpv4Only = true;
+                        Log($"The adapter refused IPv6 address '{selectedIpv6}' ({ex.GetType().Name}); retrying in IPv4-only mode", isRun: IsLogEnabled);
+                    }
+                }
+                else if (_adapterCreationFailed)
+                {
+                    rejectedInterfaces.Add(activeInterfaceName);
+                    var nextInterface = NetworkProbe.SelectFallbackInterfaceName(settings.TunInterfaceName, rejectedInterfaces);
+                    Log($"Wintun could not open '{activeInterfaceName}'; retrying immediately with adapter name '{nextInterface}'", isRun: IsLogEnabled);
+                    activeInterfaceName = nextInterface;
+                    RecordInterfaceName(activeInterfaceName);
+                }
+
+                // Wait for the previous adapter instance to finish tearing down when reusing the same name.
+                if (string.Equals(previousInterfaceName, activeInterfaceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    var retryWait = TimeSpan.FromMilliseconds(Math.Clamp(AdapterGoneTimeout.TotalMilliseconds, 1000, 5000));
+                    await NetworkProbe.WaitForAdapterGoneAsync(
+                        previousInterfaceName, retryWait, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                await StopAsync().ConfigureAwait(false);
+                throw;
+            }
+            finally
+            {
+                _suppressExitNotifications = false;
+            }
         }
     }
 
@@ -105,16 +241,34 @@ public sealed class SingBoxRunner : IAsyncDisposable
         IReadOnlyList<string> upstreamDnsServers,
         string? defaultInterface,
         bool forceIpv4Only,
+        string activeInterfaceName,
+        string selectedIpv4,
+        string selectedIpv6,
         CancellationToken cancellationToken)
     {
         var singBoxExe = binaries.SingBox.Path;
 
         var config = SingBoxConfigBuilder.Build(
-            settings, endpoints, new NetworkPolicy(settings, binaries), upstreamDnsServers, forceIpv4Only, defaultInterface);
-        await File.WriteAllTextAsync(AppPaths.SingBoxConfigFile, config, new UTF8Encoding(false), cancellationToken)
-            .ConfigureAwait(false);
+            settings,
+            endpoints,
+            new NetworkPolicy(settings, binaries),
+            upstreamDnsServers,
+            forceIpv4Only,
+            defaultInterface,
+            tunIpv4Override: selectedIpv4,
+            tunIpv6Override: selectedIpv6,
+            interfaceNameOverride: activeInterfaceName);
 
-        Log($"Tunnel configuration written to {AppPaths.SingBoxConfigFile}", isRun: IsLogEnabled);
+        ExecuteResiliently(() =>
+        {
+            Directory.CreateDirectory(AppPaths.SessionDir);
+            var temp = AppPaths.SingBoxConfigFile + ".tmp";
+            File.WriteAllText(temp, config, new UTF8Encoding(false));
+            File.Move(temp, AppPaths.SingBoxConfigFile, overwrite: true);
+            return true;
+        }, static error => error is IOException or UnauthorizedAccessException);
+
+        Log($"Tunnel configuration written to {AppPaths.SingBoxConfigFile} (adapter={activeInterfaceName}, ipv4={selectedIpv4})", isRun: IsLogEnabled);
 
         var startInfo = new ProcessStartInfo
         {
@@ -142,7 +296,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
 
         Log($"sing-box.exe started, PID {_process.Id}", isRun: IsLogEnabled);
 
-        await WaitUntilServingAsync(settings.TunInterfaceName, cancellationToken).ConfigureAwait(false);
+        await WaitUntilServingAsync(activeInterfaceName, selectedIpv4, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -157,7 +311,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
     /// The log line is still honoured when it happens to appear, because it arrives a moment before
     /// the adapter finishes coming up.
     /// </summary>
-    private async Task WaitUntilServingAsync(string adapterName, CancellationToken cancellationToken)
+    private async Task WaitUntilServingAsync(string adapterName, string expectedIpv4Cidr, CancellationToken cancellationToken)
     {
         var started = _started ?? throw new InvalidOperationException("The process was not started.");
         var timeout = AdapterUpTimeout;
@@ -167,22 +321,39 @@ public sealed class SingBoxRunner : IAsyncDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (_process is { HasExited: true })
+            if (_process is { HasExited: true } exitedEarly)
             {
+                // Flush pending asynchronous stdout/stderr lines so failure flags set in OnOutput
+                // are guaranteed visible before the recovery filter inspects them.
+                try { exitedEarly.WaitForExit(); } catch { }
                 throw new InvalidOperationException(
-                    $"sing-box.exe exited with code {_process.ExitCode} while creating the tunnel. " +
+                    $"sing-box.exe exited with code {exitedEarly.ExitCode} while creating the tunnel. " +
                     "The log pane holds the reason it reported.");
             }
 
-            if (started.Task.IsCompletedSuccessfully || NetworkProbe.AdapterExists(adapterName))
+            if (started.Task.IsCompletedSuccessfully || NetworkProbe.AdapterHasIpv4Address(adapterName, expectedIpv4Cidr))
             {
-                // The adapter can report up a fraction before its addresses are usable.
+                // The adapter can report up a fraction before its routes settle, or exit moments
+                // after creating the adapter if route installation fails. Re-verify after the delay.
                 if (AdapterAddressSettleDelay > TimeSpan.Zero)
                 {
                     await Task.Delay(AdapterAddressSettleDelay, cancellationToken).ConfigureAwait(false);
                 }
 
-                Log($"The tunnel adapter {adapterName} is up", isRun: IsLogEnabled);
+                if (_process is { HasExited: true } exitedDuringSetup)
+                {
+                    try { exitedDuringSetup.WaitForExit(); } catch { }
+                    throw new InvalidOperationException(
+                        $"sing-box.exe exited with code {exitedDuringSetup.ExitCode} during tunnel address setup.");
+                }
+
+                if (!NetworkProbe.AdapterHasIpv4Address(adapterName, expectedIpv4Cidr))
+                {
+                    await Task.Delay(AdapterPollInterval, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                Log($"The tunnel adapter {adapterName} is up ({expectedIpv4Cidr})", isRun: IsLogEnabled);
                 return;
             }
 
@@ -250,9 +421,24 @@ public sealed class SingBoxRunner : IAsyncDisposable
             Interlocked.Increment(ref _routeFailures);
         }
 
+        if (e.Data.Contains("set ipv4 address", StringComparison.OrdinalIgnoreCase))
+        {
+            _ipv4ConfigurationFailed = true;
+        }
+
         if (e.Data.Contains("set ipv6 address", StringComparison.OrdinalIgnoreCase))
         {
             _ipv6ConfigurationFailed = true;
+        }
+
+        if (e.Data.Contains("create tun", StringComparison.OrdinalIgnoreCase) ||
+            e.Data.Contains("wintun", StringComparison.OrdinalIgnoreCase) ||
+            e.Data.Contains("Cannot create a file when that file already exists", StringComparison.OrdinalIgnoreCase) ||
+            (e.Data.Contains("configure tun interface", StringComparison.OrdinalIgnoreCase) &&
+             !e.Data.Contains("set ipv4 address", StringComparison.OrdinalIgnoreCase) &&
+             !e.Data.Contains("set ipv6 address", StringComparison.OrdinalIgnoreCase)))
+        {
+            _adapterCreationFailed = true;
         }
 
         if (e.Data.Contains("sing-box started", StringComparison.OrdinalIgnoreCase))
@@ -284,7 +470,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
             _ = started.Task.Exception;
         }
 
-        if (_stopRequested)
+        if (_stopRequested || _suppressExitNotifications)
         {
             return;
         }

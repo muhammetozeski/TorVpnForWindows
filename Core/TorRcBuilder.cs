@@ -7,18 +7,23 @@ namespace TorVpnForWindows.Core;
 /// Ports and address ranges a session uses. Resolved once per connect so a port already taken by,
 /// for example, a running Tor Browser does not break the session.
 /// </summary>
-public sealed record SessionEndpoints(int SocksPort, int DnsPort, int ControlPort)
+public sealed record SessionEndpoints(int SocksPort, int DnsPort, int ControlPort, string? OnionMapCidr = null)
 {
+    public const string DefaultOnionMapRange = "198.18.0.0/15";
+
     /// <summary>
     /// Range Tor hands out for names it maps locally, above all .onion addresses.
     ///
     /// It has to be routable through the TUN, which rules out Tor's loopback default of
     /// 127.192.0.0/10. It also has to stay outside RFC 1918 space, because those ranges are
     /// excluded from the tunnel when the user allows local network access. 198.18.0.0/15 is
-    /// reserved for benchmarking and is not used on real networks.
+    /// reserved for benchmarking and is used unless an existing adapter claims it.
     /// </summary>
     [ShowInUI(Effect = SettingsEffect.Connection, Order = 1)]
-    public static string OnionMapRange = "198.18.0.0/15";
+    public static string OnionMapRange = DefaultOnionMapRange;
+
+    public string EffectiveOnionMapRange =>
+        string.IsNullOrWhiteSpace(OnionMapCidr) ? OnionMapRange : OnionMapCidr;
 }
 
 public static class TorRcBuilder
@@ -63,7 +68,7 @@ public static class TorRcBuilder
         sb.AppendLine("# carry them back to Tor, which maps them to the hidden service.");
         sb.AppendLine("AutomapHostsOnResolve 1");
         sb.AppendLine("AutomapHostsSuffixes .onion,.exit");
-        sb.AppendLine($"VirtualAddrNetworkIPv4 {SessionEndpoints.OnionMapRange}");
+        sb.AppendLine($"VirtualAddrNetworkIPv4 {endpoints.EffectiveOnionMapRange}");
         sb.AppendLine();
 
         if (!string.IsNullOrWhiteSpace(settings.ExitCountry))
@@ -103,10 +108,10 @@ public static class TorRcBuilder
 
     /// <summary>
     /// ClientTransportPlugin splits its exec argument on whitespace, so a path containing a space
-    /// would be read as a program plus arguments. The 8.3 short form has no spaces and points at
-    /// the same file, which is why it is used when the real path has one.
+    /// would be read as a program plus arguments. Uses the 8.3 short form when available, and falls
+    /// back to a space-free symlink/staging directory when NTFS 8.3 creation is disabled on the volume.
     /// </summary>
-    private static string ExecutablePathForTor(string path)
+    public static string ExecutablePathForTor(string path)
     {
         if (!path.Contains(' '))
         {
@@ -115,6 +120,11 @@ public static class TorRcBuilder
 
         var buffer = new StringBuilder(1024);
         var length = GetShortPathNameW(path, buffer, (uint)buffer.Capacity);
+        if (length >= buffer.Capacity)
+        {
+            buffer = new StringBuilder((int)length + 1);
+            length = GetShortPathNameW(path, buffer, (uint)buffer.Capacity);
+        }
 
         if (length > 0 && length < buffer.Capacity)
         {
@@ -126,14 +136,106 @@ public static class TorRcBuilder
             }
         }
 
-        // 8.3 name generation can be disabled on a volume. Nothing can be done about it here, so
-        // say so plainly rather than writing a line that will fail in a confusing way.
-        Log(
-            $"The pluggable transport path '{path}' contains a space and no 8.3 short name is available. " +
-            "Bridges will not start. Move the tool to a path without spaces, or clear the PATH entry " +
-            "so the bundled copy is used.", isRun: IsLogEnabled);
+        if (TryEnsureSpaceFreeTransportPath(path) is string spaceFreePath && !spaceFreePath.Contains(' '))
+        {
+            Log($"Volume has 8.3 short names disabled; using space-free transport path '{spaceFreePath}' for '{path}'", isRun: IsLogEnabled);
+            return spaceFreePath;
+        }
 
+        Log(
+            $"The pluggable transport path '{path}' contains a space and no space-free alias could be prepared.",
+            isRun: IsLogEnabled);
         return path;
+    }
+
+    private static string? TryEnsureSpaceFreeTransportPath(string sourceExecutable)
+    {
+        try
+        {
+            if (!File.Exists(sourceExecutable))
+            {
+                return null;
+            }
+
+            var sourceDir = Path.GetDirectoryName(Path.GetFullPath(sourceExecutable));
+            var fileName = Path.GetFileName(sourceExecutable);
+            if (string.IsNullOrEmpty(sourceDir) || string.IsNullOrEmpty(fileName) || fileName.Contains(' '))
+            {
+                return null;
+            }
+
+            var hash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(
+                    Encoding.UTF8.GetBytes(sourceDir.ToUpperInvariant())))[..12];
+
+            var baseCandidates = new[]
+            {
+                AppPaths.AppCache,
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TorVpnForWindows"),
+                Path.Combine(Path.GetPathRoot(sourceExecutable) ?? @"C:\", "ProgramData", "TorVpnForWindows")
+            };
+
+            var spaceFreeRoot = baseCandidates.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c) && !c.Contains(' '));
+            if (spaceFreeRoot is null)
+            {
+                return null;
+            }
+
+            var aliasParent = Path.Combine(spaceFreeRoot, "pt");
+            Directory.CreateDirectory(aliasParent);
+            var linkDir = Path.Combine(aliasParent, $"dir_{hash}");
+            var linkedExe = Path.Combine(linkDir, fileName);
+
+            try
+            {
+                if (Directory.Exists(linkDir))
+                {
+                    if (File.Exists(linkedExe) && ExecutablePaths.SameFile(linkedExe, sourceExecutable))
+                    {
+                        return linkedExe;
+                    }
+
+                    if ((File.GetAttributes(linkDir) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        Directory.Delete(linkDir);
+                    }
+                }
+
+                if (!Directory.Exists(linkDir))
+                {
+                    Directory.CreateSymbolicLink(linkDir, sourceDir);
+                }
+
+                if (File.Exists(linkedExe))
+                {
+                    return linkedExe;
+                }
+            }
+            catch
+            {
+                // Fall back to a verified staged copy in a space-free directory below.
+            }
+
+            var stagedDir = Path.Combine(aliasParent, $"bin_{hash}");
+            Directory.CreateDirectory(stagedDir);
+            var stagedExe = Path.Combine(stagedDir, fileName);
+            var srcInfo = new FileInfo(sourceExecutable);
+            var dstInfo = new FileInfo(stagedExe);
+            if (!dstInfo.Exists || dstInfo.Length != srcInfo.Length || dstInfo.LastWriteTimeUtc != srcInfo.LastWriteTimeUtc)
+            {
+                var temp = stagedExe + ".tmp";
+                File.Copy(sourceExecutable, temp, overwrite: true);
+                File.SetLastWriteTimeUtc(temp, srcInfo.LastWriteTimeUtc);
+                File.Move(temp, stagedExe, overwrite: true);
+            }
+
+            return stagedExe;
+        }
+        catch (Exception ex)
+        {
+            Log($"Could not create space-free alias for '{sourceExecutable}'", ex, isRun: IsLogEnabled);
+            return null;
+        }
     }
 
     // DllImport rather than LibraryImport: the source generator does not marshal StringBuilder.

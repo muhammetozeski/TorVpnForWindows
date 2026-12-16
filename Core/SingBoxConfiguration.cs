@@ -131,19 +131,24 @@ public sealed class RouteRule
 public static class SingBoxConfigBuilder
 {
     public const string TunTag = "tun-in";
+    public const string DefaultTunIpv4 = "172.19.0.1/30";
+    public const string DefaultTunIpv6 = "fdfe:dcba:9876::1/126";
 
     [ShowInUI(Effect = SettingsEffect.Connection, Order = 1)]
-    public static string TunIpv4 = "172.19.0.1/30";
+    public static string TunIpv4 = DefaultTunIpv4;
 
     [ShowInUI(Effect = SettingsEffect.Connection, Order = 2)]
-    public static string TunIpv6 = "fdfe:dcba:9876::1/126";
+    public static string TunIpv6 = DefaultTunIpv6;
 
     [ShowInUI(Effect = SettingsEffect.Connection, Order = 3)]
     public static string LogLevel = "warn";
 
     [ShowInUI(Effect = SettingsEffect.Connection, Order = 4)]
     public static string[] PrivateRanges =
-    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10"];
+    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10", "ff00::/8"];
+
+    private static readonly string[] MulticastAndBroadcastRanges = ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"];
+
     public static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
@@ -159,24 +164,62 @@ public static class SingBoxConfigBuilder
     /// <param name="upstreamDnsServers">Resolvers inspected when selecting an encrypted direct resolver.</param>
     /// <param name="forceIpv4Only">Whether the platform rejected an IPv6 tunnel address.</param>
     /// <param name="defaultInterface">Physical egress adapter captured before creating the tunnel.</param>
+    /// <param name="hasUsableIpv6">Optional override indicating whether any physical gateway adapter has IPv6 bound.</param>
+    /// <param name="hasGlobalIpv6">Optional override indicating whether any physical gateway adapter has global IPv6 internet.</param>
+    /// <param name="tunIpv4Override">Conflict-checked IPv4 CIDR selected for this session, or null to use <see cref="TunIpv4"/>.</param>
+    /// <param name="tunIpv6Override">Conflict-checked IPv6 CIDR selected for this session, or null to use <see cref="TunIpv6"/>.</param>
+    /// <param name="interfaceNameOverride">Active TUN adapter name selected for this session, or null to use <see cref="SettingsValues.TunInterfaceName"/>.</param>
     /// <returns>A complete sing-box JSON document.</returns>
     public static string Build(SettingsValues settings, SessionEndpoints endpoints, NetworkPolicy policy,
-        IReadOnlyList<string> upstreamDnsServers, bool forceIpv4Only = false, string? defaultInterface = null)
+        IReadOnlyList<string> upstreamDnsServers, bool forceIpv4Only = false, string? defaultInterface = null,
+        bool? hasUsableIpv6 = null, bool? hasGlobalIpv6 = null, string? tunIpv4Override = null,
+        string? tunIpv6Override = null, string? interfaceNameOverride = null)
     {
-        string[] addresses = !forceIpv4Only && NetworkProbe.HasUsableIpv6() ? [TunIpv4, TunIpv6] : [TunIpv4];
-        string[] infrastructure = NetworkPolicy.PathPatterns(policy.InfrastructurePaths);
+        string activeInterfaceName = string.IsNullOrWhiteSpace(interfaceNameOverride) ? settings.TunInterfaceName : interfaceNameOverride;
+        string rawIpv4 = string.IsNullOrWhiteSpace(tunIpv4Override) ? TunIpv4 : tunIpv4Override;
+        string activeIpv4 = NetworkProbe.TryParseIpv4Cidr(rawIpv4, out _, out _, out _, out _) ? rawIpv4.Trim() : DefaultTunIpv4;
+        string rawIpv6 = string.IsNullOrWhiteSpace(tunIpv6Override) ? TunIpv6 : tunIpv6Override;
+        string activeIpv6 = NetworkProbe.TryParseIpv6Cidr(rawIpv6, out _, out _, out _, out _) ? rawIpv6.Trim() : DefaultTunIpv6;
+        string activeOnionRange = endpoints.EffectiveOnionMapRange;
+        if (!NetworkProbe.TryParseIpv4Cidr(activeOnionRange, out _, out var onionLen, out _, out _) || onionLen > 16)
+        {
+            activeOnionRange = SessionEndpoints.DefaultOnionMapRange;
+        }
+        bool includeIpv6 = !forceIpv4Only && (hasUsableIpv6 ?? NetworkProbe.HasUsableIpv6(activeInterfaceName));
+        bool allowDirectIpv6 = includeIpv6 && (hasGlobalIpv6 ?? NetworkProbe.HasGlobalIpv6(activeInterfaceName));
+        string[] addresses = includeIpv6 ? [activeIpv4, activeIpv6] : [activeIpv4];
+        string[] singBoxSelf = NetworkPolicy.PathPatterns(policy.SingBoxPaths);
+        string[] infrastructure = NetworkPolicy.PathPatterns(policy.TunnelInfrastructurePaths);
         string[] direct = NetworkPolicy.PathPatterns(policy.DirectPaths);
         string[] tunneled = NetworkPolicy.PathPatterns(policy.TunnelOnlyPaths ?? []);
-        var rules = new List<RouteRule>
-        {
-            new() { Action = RouteAction.Sniff },
-            new() { Action = RouteAction.HijackDns, Protocol = "dns" }
-        };
+        var rules = new List<RouteRule>();
+
+        // sing-box owns tun-in; any packet from sing-box itself arriving on tun-in was routed back
+        // into the tunnel by Windows and must be dropped immediately so direct-out can never enter
+        // a self-amplifying packet loop.
+        if (singBoxSelf.Length > 0)
+            rules.Add(new() { Action = RouteAction.Reject, ProcessPathRegex = singBoxSelf, Method = "drop" });
+
+        rules.Add(new() { Action = RouteAction.Sniff });
+        rules.Add(new() { Action = RouteAction.HijackDns, Protocol = "dns" });
+
+        // Multicast and limited-broadcast packets captured by Wintun (mDNS, LLMNR, SSDP, NetBIOS)
+        // cannot be proxied over Tor or unicast direct-out sockets without re-entering the lower-metric TUN route.
+        rules.Add(new() { Action = RouteAction.Reject, IpCidr = MulticastAndBroadcastRanges, Method = "drop" });
+
         if (infrastructure.Length > 0)
+        {
+            if (includeIpv6 && !allowDirectIpv6)
+                rules.Add(new() { Action = RouteAction.Reject, ProcessPathRegex = infrastructure, IpCidr = ["::/0"], Method = "default", NoDrop = true });
             rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = infrastructure, Outbound = OutboundTag.Direct });
+        }
         if (direct.Length > 0)
+        {
+            if (includeIpv6 && !allowDirectIpv6)
+                rules.Add(new() { Action = RouteAction.Reject, ProcessPathRegex = direct, IpCidr = ["::/0"], Method = "default", NoDrop = true });
             rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = direct, Outbound = OutboundTag.Direct });
-        rules.Add(new() { Action = RouteAction.Route, IpCidr = [SessionEndpoints.OnionMapRange], Outbound = OutboundTag.Tor });
+        }
+        rules.Add(new() { Action = RouteAction.Route, IpCidr = [activeOnionRange], Outbound = OutboundTag.Tor });
         if (settings.AllowLan)
             rules.Add(new() { Action = RouteAction.Route, IpIsPrivate = true, Outbound = OutboundTag.Direct });
         if (policy.DefaultUsesTor || tunneled.Length > 0)
@@ -190,17 +233,36 @@ public static class SingBoxConfigBuilder
             });
         if (!policy.DefaultUsesTor && tunneled.Length > 0)
             rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = tunneled, Outbound = OutboundTag.Tor });
+        if (!policy.DefaultUsesTor && includeIpv6 && !allowDirectIpv6)
+            rules.Add(new() { Action = RouteAction.Reject, IpCidr = ["::/0"], Method = "default", NoDrop = true });
 
         var dnsRules = new List<DnsRule>
         {
             new() { DomainSuffix = [".onion", ".exit"], Server = ResolverTag.Onion }
         };
-        if (direct.Length > 0)
-            dnsRules.Add(new() { ProcessPathRegex = direct, Server = ResolverTag.Direct });
+        var directDnsMatchers = infrastructure.Concat(direct).Distinct(StringComparer.Ordinal).ToArray();
+        if (directDnsMatchers.Length > 0)
+            dnsRules.Add(new() { ProcessPathRegex = directDnsMatchers, Server = ResolverTag.Direct });
+
+        var safeLogLevel = LogLevel?.Trim().ToLowerInvariant() switch
+        {
+            "trace" or "debug" or "info" or "warn" or "error" or "fatal" or "panic" => LogLevel.Trim().ToLowerInvariant(),
+            _ => "warn"
+        };
+
+        string[]? validPrivateRanges = null;
+        if (settings.AllowLan && PrivateRanges is { Length: > 0 })
+        {
+            validPrivateRanges = PrivateRanges
+                .Where(static r => NetworkProbe.TryParseIpv4Cidr(r, out _, out _, out _, out _) ||
+                                   NetworkProbe.TryParseIpv6Cidr(r, out _, out _, out _, out _))
+                .Select(static r => r.Trim())
+                .ToArray();
+        }
 
         var document = new SingBoxConfiguration
         {
-            Log = new() { Level = string.IsNullOrWhiteSpace(LogLevel) ? "warn" : LogLevel.Trim() },
+            Log = new() { Level = safeLogLevel },
             Dns = new()
             {
                 Servers =
@@ -212,8 +274,8 @@ public static class SingBoxConfigBuilder
                         Type = TransportType.Https,
                         Tag = ResolverTag.Tor,
                         Server = EncryptedDns.SelectTorResolver(upstreamDnsServers),
-                        ServerPort = 443,
-                        Path = "/dns-query",
+                        ServerPort = EncryptedDns.DefaultHttpsPort,
+                        Path = EncryptedDns.DefaultDohPath,
                         Detour = OutboundTag.Tor
                     },
                     // Hidden-service names stay inside Tor's local mapper so 198.18.0.0/15 synthetic
@@ -232,14 +294,14 @@ public static class SingBoxConfigBuilder
                         Type = TransportType.Https,
                         Tag = ResolverTag.Direct,
                         Server = EncryptedDns.SelectDirectResolver(upstreamDnsServers),
-                        ServerPort = 443,
-                        Path = "/dns-query"
+                        ServerPort = EncryptedDns.DefaultHttpsPort,
+                        Path = EncryptedDns.DefaultDohPath
                     }
                 ],
                 Rules = [.. dnsRules]
             },
-            Inbounds = [new() { InterfaceName = settings.TunInterfaceName, Address = addresses, Mtu = settings.Mtu,
-                StrictRoute = settings.StrictRoute, RouteExcludeAddress = settings.AllowLan ? PrivateRanges : null }],
+            Inbounds = [new() { InterfaceName = activeInterfaceName, Address = addresses, Mtu = settings.Mtu,
+                StrictRoute = settings.StrictRoute, RouteExcludeAddress = validPrivateRanges is { Length: > 0 } ? validPrivateRanges : null }],
             Outbounds =
             [
                 new() { Type = TransportType.Socks, Tag = OutboundTag.Tor, Server = "127.0.0.1",

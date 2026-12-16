@@ -82,55 +82,124 @@ public static class ChildProcessRegistry
     /// </summary>
     public static void KillLeftovers()
     {
-        List<Entry> entries;
-
-        try
+        if (File.Exists(AppPaths.ChildProcessFile))
         {
-            if (!File.Exists(AppPaths.ChildProcessFile))
-            {
-                return;
-            }
+            List<Entry>? entries = null;
 
-            var json = File.ReadAllText(AppPaths.ChildProcessFile);
-            entries = JsonSerializer.Deserialize<List<Entry>>(json, SerializerOptions) ?? [];
-        }
-        catch (Exception ex)
-        {
-            Log("Could not read the child process records", ex, isRun: IsLogEnabled);
-            return;
-        }
-
-        foreach (var entry in entries)
-        {
             try
             {
-                using var process = Process.GetProcessById(entry.Id);
-
-                if (!string.Equals(process.ProcessName, entry.Name, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue; // The identifier was reused by something else.
-                }
-
-                if (process.StartTime.Ticks != entry.StartTicks)
-                {
-                    continue; // Same name, different process.
-                }
-
-                Log($"Stopping {entry.Name} (PID {entry.Id}) left behind by a previous run", isRun: IsLogEnabled);
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000));
-            }
-            catch (ArgumentException)
-            {
-                // The process is already gone, which is the normal case.
+                var json = File.ReadAllText(AppPaths.ChildProcessFile);
+                entries = JsonSerializer.Deserialize<List<Entry>>(json, SerializerOptions) ?? [];
             }
             catch (Exception ex)
             {
-                Log($"Could not stop the leftover process {entry.Id}", ex, isRun: IsLogEnabled);
+                Log("Could not read the child process records", ex, isRun: IsLogEnabled);
             }
+
+            if (entries is not null)
+            {
+                foreach (var entry in entries)
+                {
+                    try
+                    {
+                        using var process = Process.GetProcessById(entry.Id);
+
+                        if (!string.Equals(process.ProcessName, entry.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue; // The identifier was reused by something else.
+                        }
+
+                        if (process.StartTime.Ticks != entry.StartTicks)
+                        {
+                            continue; // Same name, different process.
+                        }
+
+                        Log($"Stopping {entry.Name} (PID {entry.Id}) left behind by a previous run", isRun: IsLogEnabled);
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000));
+                    }
+                    catch (ArgumentException)
+                    {
+                        // The process is already gone, which is the normal case.
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"Could not stop the leftover process {entry.Id}", ex, isRun: IsLogEnabled);
+                    }
+                }
+            }
+
+            Clear();
         }
 
-        Clear();
+        // Also sweep any orphaned process executing from THIS installation's own AppData\Tools
+        // directory (never touching external Scoop or Tor Browser binaries), in case a hard power
+        // loss or crash stranded a bundled helper holding tor-data\lock or the Wintun adapter.
+        KillOrphanedBundledHelpers();
+    }
+
+    private static void KillOrphanedBundledHelpers()
+    {
+        (string ProcessName, string BundledPath)[] targets =
+        [
+            ("sing-box", AppPaths.BundledSingBoxExe),
+            ("tor", AppPaths.BundledTorExe),
+            ("lyrebird", AppPaths.BundledLyrebirdExe)
+        ];
+
+        foreach (var (processName, bundledPath) in targets)
+        {
+            if (!File.Exists(bundledPath))
+            {
+                continue;
+            }
+
+            Process[] running;
+            try
+            {
+                running = Process.GetProcessesByName(processName);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var process in running)
+            {
+                try
+                {
+                    string? imagePath = ExecutablePaths.ImagePathOfProcess(process.Id);
+                    if (string.IsNullOrEmpty(imagePath))
+                    {
+                        try
+                        {
+                            imagePath = process.MainModule?.FileName;
+                        }
+                        catch
+                        {
+                            // System or protected process we do not own.
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(imagePath) || !ExecutablePaths.SameFile(imagePath, bundledPath))
+                    {
+                        continue;
+                    }
+
+                    Log($"Stopping orphaned bundled helper {processName} (PID {process.Id}) at {imagePath}", isRun: IsLogEnabled);
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000));
+                }
+                catch (Exception ex)
+                {
+                    Log($"Could not stop orphaned bundled helper {processName}", ex, isRun: IsLogEnabled);
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+        }
     }
 
     private static void Persist()

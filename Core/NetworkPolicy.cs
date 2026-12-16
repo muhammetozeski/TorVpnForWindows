@@ -11,6 +11,8 @@ public sealed class NetworkPolicy
     public ProgramListMode InternetMode { get; }
     public ProgramListMode TunnelMode { get; }
     public IReadOnlyList<string> InfrastructurePaths { get; }
+    public IReadOnlyList<string> SingBoxPaths { get; }
+    public IReadOnlyList<string> TunnelInfrastructurePaths { get; }
     public IReadOnlyList<string> InternetPaths { get; }
     public IReadOnlyList<string> TunnelPaths { get; }
     public IReadOnlyList<string> DirectPaths { get; }
@@ -23,6 +25,9 @@ public sealed class NetworkPolicy
     public NetworkPolicy(SettingsValues settings, Binaries binaries)
     {
         InfrastructurePaths = binaries.InfrastructurePaths;
+        SingBoxPaths = ProgramListRules.SpellingsOf([binaries.SingBox.Path]);
+        var singBoxSet = SingBoxPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        TunnelInfrastructurePaths = InfrastructurePaths.Where(path => !singBoxSet.Contains(path)).ToArray();
         var trusted = InfrastructurePaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var self = Environment.ProcessPath;
         if (self is not null)

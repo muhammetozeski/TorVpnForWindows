@@ -30,10 +30,14 @@ internal static class ChildProcess
         process.OutputDataReceived += output;
         process.ErrorDataReceived += output;
         process.Exited += exited;
+        var started = false;
+        var assignedToJob = false;
         try
         {
             if (!process.Start()) throw new IOException($"Could not start {startInfo.FileName}.");
+            started = true;
             if (!job.Assign(process)) throw new IOException($"Could not secure helper PID {process.Id} in the application's job.");
+            assignedToJob = true;
             ChildProcessRegistry.Track(process);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
@@ -41,9 +45,20 @@ internal static class ChildProcess
         }
         catch
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (Exception error) { Log("Failed helper startup cleanup", error, isRun: IsLogEnabled); job.TerminateAll(); }
-            finally { process.Dispose(); }
+            if (started)
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+                catch (Exception error)
+                {
+                    Log("Failed helper startup cleanup", error, isRun: IsLogEnabled);
+                    if (assignedToJob)
+                    {
+                        try { job.TerminateAll(); } catch { }
+                    }
+                }
+            }
+
+            process.Dispose();
             throw;
         }
     }
@@ -52,28 +67,56 @@ internal static class ChildProcess
     public static async Task StopAsync(JobObject job, Process? process, bool graceful = false)
     {
         if (process is null) return;
+        int? trackedPid = null;
+        try { trackedPid = process.Id; } catch { }
+
         try
         {
-            if (!process.HasExited && graceful)
+            bool alreadyExited;
+            try { alreadyExited = process.HasExited; }
+            catch (InvalidOperationException) { alreadyExited = true; }
+
+            if (!alreadyExited && graceful)
             {
-                try { await process.WaitForExitAsync().WaitAsync(GracefulStopTimeout).ConfigureAwait(false); }
-                catch (TimeoutException) { Log($"Helper PID {process.Id} did not finish its graceful shutdown", isRun: IsLogEnabled); }
+                using var gracefulCts = new CancellationTokenSource(GracefulStopTimeout);
+                try { await process.WaitForExitAsync(gracefulCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { Log($"Helper PID {trackedPid} did not finish its graceful shutdown", isRun: IsLogEnabled); }
             }
-            if (!process.HasExited)
+
+            try { alreadyExited = process.HasExited; }
+            catch (InvalidOperationException) { alreadyExited = true; }
+
+            if (!alreadyExited)
+            {
                 await ExecuteResilientlyAsync(async token =>
                 {
-                    if (!process.HasExited) process.Kill(entireProcessTree: true);
-                    await process.WaitForExitAsync(token).ConfigureAwait(false);
-                }, error => error is System.ComponentModel.Win32Exception,
+                    try
+                    {
+                        if (!process.HasExited) process.Kill(entireProcessTree: true);
+                        await process.WaitForExitAsync(token).ConfigureAwait(false);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Process exited between HasExited and Kill/WaitForExitAsync.
+                    }
+                }, error => error is System.ComponentModel.Win32Exception or Polly.Timeout.TimeoutRejectedException,
                     attemptTimeout: KillAttemptTimeout, totalTimeout: KillTotalTimeout).ConfigureAwait(false);
-            ChildProcessRegistry.Forget(process.Id);
+            }
+
+            if (trackedPid is int pid) ChildProcessRegistry.Forget(pid);
         }
         catch (Exception primaryError)
         {
             Log("Individual helper shutdown failed; terminating its owned job", primaryError, isRun: IsLogEnabled);
-            try { job.TerminateAll(); await process.WaitForExitAsync().WaitAsync(JobTerminateTimeout).ConfigureAwait(false); }
+            try
+            {
+                job.TerminateAll();
+                using var jobCts = new CancellationTokenSource(JobTerminateTimeout);
+                try { await process.WaitForExitAsync(jobCts.Token).ConfigureAwait(false); }
+                catch (InvalidOperationException) { }
+            }
             catch (Exception recoveryError) { throw new AggregateException("Helper shutdown recovery failed.", primaryError, recoveryError); }
-            ChildProcessRegistry.Forget(process.Id);
+            if (trackedPid is int pid) ChildProcessRegistry.Forget(pid);
         }
         finally { process.Dispose(); }
     }

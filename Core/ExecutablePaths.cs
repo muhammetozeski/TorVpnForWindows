@@ -21,6 +21,10 @@ public static partial class ExecutablePaths
     private const uint FileNameNormalized = 0x0;
     private const uint VolumeNameDos = 0x0;
     private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint FileShareAll = 0x00000001 | 0x00000002 | 0x00000004;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const int ErrorInsufficientBuffer = 122;
 
     /// <summary>
     /// The final path of an existing file, or null when there is no such file. Junctions and
@@ -38,7 +42,7 @@ public static partial class ExecutablePaths
 
         try
         {
-            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')));
+            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -52,8 +56,18 @@ public static partial class ExecutablePaths
 
         try
         {
-            // Read access is enough to ask for the final path, and a running executable can always
-            // be opened for reading by others.
+            // Open with zero desired data access (metadata only) so ACL-restricted WindowsApps
+            // packages and exclusively locked files still resolve symlinks, junctions and casing.
+            using var metadataHandle = CreateFileW(full, 0, FileShareAll, nint.Zero, OpenExisting, FileFlagBackupSemantics, nint.Zero);
+            if (!metadataHandle.IsInvalid)
+            {
+                var finalFromMetadata = FinalPathOf(metadataHandle);
+                if (finalFromMetadata is not null)
+                {
+                    return finalFromMetadata;
+                }
+            }
+
             using var handle = File.OpenHandle(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
             var final = FinalPathOf(handle);
@@ -116,7 +130,7 @@ public static partial class ExecutablePaths
         string full;
         try
         {
-            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')));
+            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -155,7 +169,8 @@ public static partial class ExecutablePaths
             }
 
             // 2. Updated MSIX package under WindowsApps (<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>).
-            if (Path.GetFileName(parent).Equals("WindowsApps", StringComparison.OrdinalIgnoreCase))
+            var expandedParent = LongFormOf(parent) ?? parent;
+            if (Path.GetFileName(expandedParent).Equals("WindowsApps", StringComparison.OrdinalIgnoreCase))
             {
                 var match = MsixPackageDirPattern().Match(segment);
                 if (match.Success)
@@ -164,9 +179,9 @@ public static partial class ExecutablePaths
                     var rest = match.Groups["rest"].Value;
                     try
                     {
-                        if (Directory.Exists(parent))
+                        if (Directory.Exists(expandedParent))
                         {
-                            foreach (var sibling in Directory.EnumerateDirectories(parent, $"{name}_*_{rest}"))
+                            foreach (var sibling in Directory.EnumerateDirectories(expandedParent, $"{name}_*_{rest}"))
                             {
                                 var siblingName = Path.GetFileName(sibling);
                                 var siblingMatch = MsixPackageDirPattern().Match(siblingName);
@@ -226,7 +241,7 @@ public static partial class ExecutablePaths
         string full;
         try
         {
-            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"')));
+            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -298,16 +313,27 @@ public static partial class ExecutablePaths
             return null;
         }
 
-        var buffer = new char[1024];
-        var size = (uint)buffer.Length;
-
-        if (!QueryFullProcessImageNameW(handle, 0, buffer, ref size))
+        var capacity = 1024;
+        while (capacity <= 32768)
         {
-            return null;
+            var buffer = new char[capacity];
+            var size = (uint)buffer.Length;
+
+            if (QueryFullProcessImageNameW(handle, 0, buffer, ref size))
+            {
+                var reported = new string(buffer, 0, (int)size);
+                return Canonicalize(reported) ?? reported;
+            }
+
+            if (Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
+            {
+                return null;
+            }
+
+            capacity *= 2;
         }
 
-        var reported = new string(buffer, 0, (int)size);
-        return Canonicalize(reported) ?? reported;
+        return null;
     }
 
     /// <summary>
@@ -399,6 +425,16 @@ public static partial class ExecutablePaths
 
         return length == 0 || length >= buffer.Length ? null : new string(buffer, 0, (int)length);
     }
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        nint lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint GetFinalPathNameByHandleW(SafeFileHandle file, [Out] char[] path, uint length, uint flags);

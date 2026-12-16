@@ -469,7 +469,9 @@ public record SettingsValues
         {
             Language = string.IsNullOrWhiteSpace(Language) ? defaults.Language : Language.Trim(),
             ExitCountry = country?.Length == 2 ? country : null,
-            MeekFront = front == MeekFronts.Mixed || MeekFronts.IsKnown(front) ? front : null,
+            MeekFront = string.Equals(front, MeekFronts.Mixed, StringComparison.OrdinalIgnoreCase)
+                ? MeekFronts.Mixed
+                : MeekFronts.IsKnown(front) ? front : null,
             BridgeMode = Enum.IsDefined(BridgeMode) ? BridgeMode : defaults.BridgeMode,
             CustomBridges = CustomBridges.IsDefault ? [] : [.. CustomBridges.Select(line => line?.Trim() ?? string.Empty)
                 .Where(line => line.Length > 0 && !line.StartsWith('#'))],
@@ -570,17 +572,22 @@ public sealed class SettingDefinition<T> : SettingDefinition
 {
     readonly Func<SettingsValues, T> Reader;
     readonly Func<SettingsValues, T, SettingsValues> Writer;
+    readonly Func<T, T, bool> AreEqual;
 
     /// <summary>Associates a real property with its typed update and application effects.</summary>
     /// <param name="reader">A compile-time property selector.</param>
     /// <param name="writer">An immutable update of that same property.</param>
     /// <param name="effect">Actions required after a successful commit.</param>
     /// <param name="canReset">Whether resetting this field may discard personal data.</param>
+    /// <param name="areEqual">Optional structural equality comparator for collection values.</param>
     internal SettingDefinition(Expression<Func<SettingsValues, T>> reader,
-        Func<SettingsValues, T, SettingsValues> writer, SettingsEffect effect = SettingsEffect.None, bool canReset = true)
+        Func<SettingsValues, T, SettingsValues> writer, SettingsEffect effect = SettingsEffect.None, bool canReset = true,
+        Func<T, T, bool>? areEqual = null)
         : base(((MemberExpression)reader.Body).Member.Name, effect, canReset)
     {
-        Reader = reader.Compile(); Writer = writer;
+        Reader = reader.Compile();
+        Writer = writer;
+        AreEqual = areEqual ?? EqualityComparer<T>.Default.Equals;
     }
 
     /// <summary>Reads this preference from an immutable profile value.</summary>
@@ -594,7 +601,7 @@ public sealed class SettingDefinition<T> : SettingDefinition
     /// <returns>A normalized replacement.</returns>
     internal SettingsValues Write(SettingsValues values, T value) => Writer(values, value).Normalized();
     internal override SettingsValues Reset(SettingsValues values) => Write(values, Reader(SettingDefinitions.Defaults));
-    internal override bool Changed(SettingsValues before, SettingsValues after) => !EqualityComparer<T>.Default.Equals(Reader(before), Reader(after));
+    internal override bool Changed(SettingsValues before, SettingsValues after) => !AreEqual(Reader(before), Reader(after));
 }
 
 /// <summary>The sole source of setting defaults, typed updates and application effects.</summary>
@@ -605,8 +612,18 @@ public static class SettingDefinitions
     public static readonly SettingDefinition<string?> ExitCountry = new(v => v.ExitCountry, (v, x) => v with { ExitCountry = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<BridgeMode> BridgeMode = new(v => v.BridgeMode, (v, x) => v with { BridgeMode = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<string?> MeekFront = new(v => v.MeekFront, (v, x) => v with { MeekFront = x }, SettingsEffect.Connection);
-    public static readonly SettingDefinition<ImmutableArray<string>> CustomBridges = new(v => v.CustomBridges, (v, x) => v with { CustomBridges = x }, SettingsEffect.Connection, false);
-    public static readonly SettingDefinition<BridgeFallbacks> BridgeFallbacks = new(v => v.BridgeFallbacks, (v, x) => v with { BridgeFallbacks = x }, SettingsEffect.Connection);
+    public static readonly SettingDefinition<ImmutableArray<string>> CustomBridges = new(
+        v => v.CustomBridges,
+        (v, x) => v with { CustomBridges = x },
+        SettingsEffect.Connection,
+        canReset: false,
+        areEqual: static (a, b) =>
+        {
+            var left = a.IsDefault ? ImmutableArray<string>.Empty : a;
+            var right = b.IsDefault ? ImmutableArray<string>.Empty : b;
+            return left.SequenceEqual(right, StringComparer.Ordinal);
+        });
+    public static readonly SettingDefinition<BridgeFallbacks> BridgeFallbacks = new(v => v.BridgeFallbacks, (v, x) => v with { BridgeFallbacks = x }, SettingsEffect.None);
     public static readonly SettingDefinition<bool> KillSwitch = new(v => v.KillSwitch, (v, x) => v with { KillSwitch = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<bool> StrictRoute = new(v => v.StrictRoute, (v, x) => v with { StrictRoute = x }, SettingsEffect.Connection);
     public static readonly SettingDefinition<bool> AllowLan = new(v => v.AllowLan, (v, x) => v with { AllowLan = x }, SettingsEffect.Connection);
@@ -731,7 +748,7 @@ public sealed class AppSettings
         string source = File.ReadAllText(path);
         var stored = JsonSerializer.Deserialize<LegacyDocument>(source, SerializerOptions)
             ?? throw new InvalidDataException("The settings document contains null.");
-        needsMigration = stored.SelectedProfileName is null || (!stored.Profiles.IsDefault && stored.Profiles.Any(profile => profile.Id is not null));
+        needsMigration = stored.SelectedProfileName is null || (!stored.Profiles.IsDefault && stored.Profiles.Any(profile => profile?.Id is not null));
         var profiles = new List<SettingsProfile>();
         string? selected = stored.SelectedProfileName;
         if (stored.Profiles.IsDefaultOrEmpty)
@@ -741,10 +758,11 @@ public sealed class AppSettings
             for (int index = 0; index < stored.Profiles.Length; index++)
             {
                 var profile = stored.Profiles[index];
+                if (profile is null) { needsMigration = true; continue; }
                 if (profile.Id == "default") { if (stored.ActiveProfileId == profile.Id) selected = DefaultProfileName; continue; }
                 string name = UniqueName(profile.Name, profiles.Concat(stored.Profiles.Skip(index + 1)
-                    .Where(p => !string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase))
-                    .Select(p => new SettingsProfile(p.Name ?? "Profile", SettingDefinitions.Defaults))));
+                    .Where(p => p is not null && !string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase))
+                    .Select(p => new SettingsProfile(p!.Name ?? "Profile", SettingDefinitions.Defaults))));
                 profiles.Add(new(name, (profile.Settings ?? SettingDefinitions.Defaults).Normalized()));
                 if (selected is null && profile.Id == stored.ActiveProfileId) selected = name;
             }

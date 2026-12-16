@@ -13,20 +13,31 @@ public static class PortableDataMigration
             return;
         }
 
-        Log($"Migrating legacy user data from {AppPaths.LegacyRoot} to {AppPaths.UserData}", isRun: IsLogEnabled);
-        // Settings are copied last: an interrupted import remains eligible for a complete retry.
-        foreach (var file in Directory.EnumerateFiles(AppPaths.LegacyRoot, "lang.*.xml"))
+        try
         {
-            CopyFile(file, Path.Combine(AppPaths.UserData, Path.GetFileName(file)));
-        }
-        CopyTree(Path.Combine(AppPaths.LegacyRoot, "tor-data"), AppPaths.TorData);
-        CopyFile(Path.Combine(AppPaths.LegacyRoot, "bridges-cache.json"),
-            Path.Combine(AppPaths.UserCache, "bridges-cache.json"));
-        CopyFile(Path.Combine(AppPaths.LegacyRoot, "session", "children.json"), AppPaths.ChildProcessFile);
+            Log($"Migrating legacy user data from {AppPaths.LegacyRoot} to {AppPaths.UserData}", isRun: IsLogEnabled);
+            // Settings are copied last: an interrupted import remains eligible for a complete retry.
+            foreach (var file in Directory.EnumerateFiles(AppPaths.LegacyRoot, "lang.*.xml"))
+            {
+                CopyFile(file, Path.Combine(AppPaths.UserData, Path.GetFileName(file)));
+            }
+            CopyTree(Path.Combine(AppPaths.LegacyRoot, "tor-data"), AppPaths.TorData);
+            CopyFile(Path.Combine(AppPaths.LegacyRoot, "bridges-cache.json"),
+                Path.Combine(AppPaths.UserCache, "bridges-cache.json"));
+            CopyFile(Path.Combine(AppPaths.LegacyRoot, "session", "children.json"), AppPaths.ChildProcessFile);
 
-        Directory.CreateDirectory(AppPaths.UserData);
-        File.Move(legacySettings, AppPaths.SettingsFile);
-        Log("Portable settings migration finished without retaining another settings document", isRun: IsLogEnabled);
+            Directory.CreateDirectory(AppPaths.UserData);
+            ExecuteResiliently(() =>
+            {
+                File.Move(legacySettings, AppPaths.SettingsFile, overwrite: false);
+                return true;
+            }, static error => error is IOException or UnauthorizedAccessException);
+            Log("Portable settings migration finished without retaining another settings document", isRun: IsLogEnabled);
+        }
+        catch (Exception ex)
+        {
+            Log("Legacy portable data migration encountered an error; continuing startup safely", ex, isRun: IsLogEnabled);
+        }
     }
 
     /// <summary>Copies a present legacy file only when the destination does not already exist.</summary>
@@ -36,13 +47,32 @@ public static class PortableDataMigration
         {
             return;
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        var temp = destination + ".migration.tmp";
-        File.Copy(source, temp, overwrite: true);
-        File.Move(temp, destination);
+
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            var temp = destination + ".migration.tmp";
+            try
+            {
+                ExecuteResiliently(() =>
+                {
+                    File.Copy(source, temp, overwrite: true);
+                    File.Move(temp, destination);
+                    return true;
+                }, static error => error is IOException or UnauthorizedAccessException);
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"Skipping legacy file '{source}' during migration ({ex.GetType().Name})", isRun: IsLogEnabled);
+        }
     }
 
-    /// <summary>Copies persistent Tor state while preserving any already imported files.</summary>
+    /// <summary>Copies persistent Tor state while skipping transient lock/cookie files and preserving already imported files.</summary>
     static void CopyTree(string source, string destination)
     {
         if (!Directory.Exists(source))
@@ -51,6 +81,14 @@ public static class PortableDataMigration
         }
         foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
         {
+            var name = Path.GetFileName(file);
+            if (name.Equals("lock", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("control_auth_cookie", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             CopyFile(file, Path.Combine(destination, Path.GetRelativePath(source, file)));
         }
     }

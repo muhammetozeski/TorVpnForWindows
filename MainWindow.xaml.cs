@@ -783,12 +783,21 @@ public partial class MainWindow : Window
         var mode = item.Value;
         if (mode != _settings.Values.BridgeMode)
         {
-            Log($"UI action: BridgeMode changed {_settings.Values.BridgeMode} -> {mode}", isRun: IsLogEnabled);
-            _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeMode, mode));
             CustomBridgePanel.Visibility = mode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
             MeekFrontPanel.Visibility = mode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
             BridgeFallbacksCardControl.Visibility = mode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
 
+            // If a connection is live and the user opens "Custom" before pasting any bridge lines,
+            // reveal the input box first without tearing down the live tunnel into an empty-bridge error;
+            // OnCustomBridgesLostFocus commits BridgeMode.Custom together with the pasted lines.
+            if (mode == BridgeMode.Custom && _vpn.WantsConnection && !BridgeProvider.HasCustomLines(_settings.Values))
+            {
+                Log("UI action: Custom bridge editor opened while connected; awaiting custom bridge lines before switching live transport", isRun: IsLogEnabled);
+                return;
+            }
+
+            Log($"UI action: BridgeMode changed {_settings.Values.BridgeMode} -> {mode}", isRun: IsLogEnabled);
+            _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeMode, mode));
         }
     }
 
@@ -822,13 +831,23 @@ public partial class MainWindow : Window
             .Where(line => line.Length > 0)
             .ToList();
 
+        var customComboSelected = BridgeCombo.SelectedItem is ComboItem<BridgeMode> { Value: BridgeMode.Custom };
+        var needsModeCommit = customComboSelected && _settings.Values.BridgeMode != BridgeMode.Custom && lines.Count > 0;
+
         // Leaving the box without editing it must not restart a working session.
-        if (lines.SequenceEqual(_settings.Values.CustomBridges, StringComparer.Ordinal))
+        if (!needsModeCommit && lines.SequenceEqual(_settings.Values.CustomBridges, StringComparer.Ordinal))
         {
             return;
         }
 
-        _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.CustomBridges, [.. lines]));
+        _ = RunUserActionAsync(() =>
+        {
+            _settings.Set(SettingDefinitions.CustomBridges, [.. lines]);
+            if (needsModeCommit)
+            {
+                _settings.Set(SettingDefinitions.BridgeMode, BridgeMode.Custom);
+            }
+        });
     }
 
     private void OnSettingToggled(object sender, RoutedEventArgs e)
@@ -842,7 +861,7 @@ public partial class MainWindow : Window
             _ = RunUserActionAsync(() => _settings.Set(setting, control.IsChecked == true));
     }
 
-    private void OnAdvancedLostFocus(object sender, RoutedEventArgs e)
+    private async void OnAdvancedLostFocus(object sender, RoutedEventArgs e)
     {
         if (_loading || _settings.IsDefaultProfile)
         {
@@ -850,15 +869,16 @@ public partial class MainWindow : Window
         }
 
         var name = TunNameBox.Text.Trim();
-        if (ReferenceEquals(sender, TunNameBox))
-            _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunInterfaceName, name));
+        if (ReferenceEquals(sender, TunNameBox) && !string.Equals(name, _settings.Values.TunInterfaceName, StringComparison.Ordinal))
+            await RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunInterfaceName, name));
 
         if (int.TryParse(MtuBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu))
         {
-            if (ReferenceEquals(sender, MtuBox))
-                _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.Mtu, mtu));
+            if (ReferenceEquals(sender, MtuBox) && mtu != _settings.Values.Mtu)
+                await RunUserActionAsync(() => _settings.Set(SettingDefinitions.Mtu, mtu));
         }
 
+        TunNameBox.Text = _settings.Values.TunInterfaceName;
         MtuBox.Text = _settings.Values.Mtu.ToString(CultureInfo.InvariantCulture);
     }
 
@@ -1044,12 +1064,17 @@ public partial class MainWindow : Window
 
         await RunUserActionAsync(() =>
         {
-            if (!_settings.RenameActiveProfile(ProfileNameBox.Text))
+            var renamed = _settings.RenameActiveProfile(ProfileNameBox.Text);
+            if (!renamed)
             {
-                ProfileNameBox.ToolTip = Strings.ProfileNameInvalid;
                 ProfileNameBox.Text = active.Name;
             }
+
             RefreshProfileControls();
+            if (!renamed)
+            {
+                ProfileNameBox.ToolTip = Strings.ProfileNameInvalid;
+            }
         });
     }
 

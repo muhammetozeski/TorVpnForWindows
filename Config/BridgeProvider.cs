@@ -38,6 +38,12 @@ public sealed record BridgeSet(
 /// cached instead. The compiled-in copy is only the last resort, for the case where the endpoint
 /// itself is unreachable, which is exactly when someone needs bridges most.
 /// </summary>
+/// <summary>
+/// Thrown when <see cref="BridgeMode.Custom"/> is requested while the custom bridge list contains
+/// no bridge lines, allowing the supervisor to advance immediately to configured fallback stages.
+/// </summary>
+public sealed class EmptyCustomBridgesException(string message) : InvalidOperationException(message);
+
 public static class BridgeProvider
 {
     const bool IsLogEnabled = true;
@@ -164,12 +170,16 @@ public static class BridgeProvider
 
         if (selectedMode == BridgeMode.Custom)
         {
-            var lines = settings.CustomBridges
-                .Select(line => line.Trim())
-                .Where(line => line.Length > 0 && !line.StartsWith('#'))
+            var customSource = settings.CustomBridges.IsDefault
+                ? System.Collections.Immutable.ImmutableArray<string>.Empty
+                : settings.CustomBridges;
+            var lines = customSource
+                .Where(static line => !string.IsNullOrWhiteSpace(line))
+                .Select(static line => line.Trim())
+                .Where(static line => line.Length > 0 && !line.StartsWith('#'))
                 .ToList();
 
-            if (lines.Count == 0) throw new InvalidOperationException("Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
+            if (lines.Count == 0) throw new EmptyCustomBridgesException("Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
 
             return Task.FromResult(new BridgeSet(lines, BridgeOrigin.User, null, BridgeMode.Custom));
         }
@@ -192,12 +202,29 @@ public static class BridgeProvider
             if (cached.Count > 0)
             {
                 var age = DateTimeOffset.UtcNow - cache.FetchedAt;
+                var effectiveLines = cached;
+                if (fallbackAttempt > 0 || age < TimeSpan.Zero || age > CacheLifetime * 3)
+                {
+                    // Merge embedded bridges behind cached ones on retry or when the cache is very old,
+                    // so a stale cache of retired relays can never permanently shadow newer built-in bridges.
+                    var combined = new List<string>(cached);
+                    foreach (var builtin in BuiltInBridges.For(selectedMode))
+                    {
+                        if (!combined.Contains(builtin, StringComparer.Ordinal))
+                        {
+                            combined.Add(builtin);
+                        }
+                    }
+
+                    effectiveLines = combined;
+                }
+
                 Log(
                     $"Using cached {selectedMode} bridges from {cache.FetchedAt:yyyy-MM-dd HH:mm} UTC " +
-                    $"({age.TotalDays:0.#} day(s) old)", isRun: IsLogEnabled);
+                    $"({age.TotalDays:0.#} day(s) old, {effectiveLines.Count} line(s))", isRun: IsLogEnabled);
 
                 return Task.FromResult(
-                    new BridgeSet(WithChosenFront(cached, selectedMode, meekFront), BridgeOrigin.Cached, cache.FetchedAt, selectedMode));
+                    new BridgeSet(WithChosenFront(effectiveLines, selectedMode, meekFront), BridgeOrigin.Cached, cache.FetchedAt, selectedMode));
             }
         }
 
@@ -226,9 +253,13 @@ public static class BridgeProvider
         }
 
         var cache = ReadCache();
-        if (cache is not null && DateTimeOffset.UtcNow - cache.FetchedAt < CacheLifetime)
+        if (cache is not null)
         {
-            return;
+            var age = DateTimeOffset.UtcNow - cache.FetchedAt;
+            if (age >= TimeSpan.Zero && age < CacheLifetime)
+            {
+                return;
+            }
         }
 
         var fetched = await FetchThroughTorAsync(socksPort, cancellationToken).ConfigureAwait(false);
@@ -256,7 +287,7 @@ public static class BridgeProvider
             };
 
             using var http = new HttpClient(handler) { Timeout = RefreshRequestTimeout };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("TorVpnForWindows/2.0");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.HttpUserAgent);
 
             var json = await http.GetStringAsync(BuiltinUrl, cancellationToken).ConfigureAwait(false);
 
