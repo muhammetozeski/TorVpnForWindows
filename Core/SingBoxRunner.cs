@@ -23,6 +23,9 @@ public sealed class SingBoxRunner : IAsyncDisposable
 
     [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 0, Max = 5000, Order = 4)]
     public static TimeSpan AdapterAddressSettleDelay = TimeSpan.FromMilliseconds(500);
+
+    [ShowInUI(Min = 1, Max = 16, Order = 5)]
+    public static int MaxRecoveryAttempts = 6;
     private readonly JobObject _job;
     private Process? _process;
     private volatile bool _stopRequested;
@@ -92,7 +95,6 @@ public sealed class SingBoxRunner : IAsyncDisposable
         SettingsValues settings,
         Binaries binaries,
         SessionEndpoints endpoints,
-        IReadOnlyList<string> tunnelPaths,
         IReadOnlyList<string> upstreamDnsServers,
         string? defaultInterface,
         CancellationToken cancellationToken)
@@ -127,7 +129,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
             RecordInterfaceName(activeInterfaceName);
         }
 
-        const int maxRecoveryAttempts = 6;
+        var maxRecoveryAttempts = Math.Clamp(MaxRecoveryAttempts, 1, 16);
         for (var attempt = 1; attempt <= maxRecoveryAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -196,9 +198,16 @@ public sealed class SingBoxRunner : IAsyncDisposable
                         activeInterfaceName = NetworkProbe.SelectFallbackInterfaceName(settings.TunInterfaceName, rejectedInterfaces);
                         RecordInterfaceName(activeInterfaceName);
                     }
-                    else if (_ipv4ConfigurationFailed)
+
+                    if (_ipv4ConfigurationFailed)
                     {
                         rejectedIpv4Cidrs.Add(selectedIpv4);
+                    }
+
+                    if (_ipv6ConfigurationFailed && !forceIpv4Only)
+                    {
+                        rejectedIpv6Cidrs.Add(selectedIpv6);
+                        forceIpv4Only = true;
                     }
 
                     Log($"PATH sing-box failed ({ex.Message}); retrying in-place with bundled sing-box.exe", isRun: IsLogEnabled);
@@ -272,14 +281,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
             interfaceNameOverride: activeInterfaceName,
             excludedTunnelNames: SessionInterfaceNames);
 
-        ExecuteResiliently(() =>
-        {
-            Directory.CreateDirectory(AppPaths.SessionDir);
-            var temp = AppPaths.SingBoxConfigFile + ".tmp";
-            File.WriteAllText(temp, config, new UTF8Encoding(false));
-            File.Move(temp, AppPaths.SingBoxConfigFile, overwrite: true);
-            return true;
-        }, static error => error is IOException or UnauthorizedAccessException);
+        AtomicFile.WriteAllText(AppPaths.SingBoxConfigFile, config);
 
         Log($"Tunnel configuration written to {AppPaths.SingBoxConfigFile} (adapter={activeInterfaceName}, ipv4={selectedIpv4})", isRun: IsLogEnabled);
 
@@ -366,13 +368,25 @@ public sealed class SingBoxRunner : IAsyncDisposable
                     continue;
                 }
 
+                // Verify process liveness and drain async stdout/stderr while exit notifications are still
+                // suppressed so late IPv6/route errors participate in StartAsync's in-place recovery loop.
+                var preEnableCode = -1;
+                if (_process is not { } preCheckProc || HasProcessExited(preCheckProc, out preEnableCode))
+                {
+                    try { _process?.WaitForExit(); } catch { }
+                    throw new InvalidOperationException(
+                        $"sing-box.exe exited (code {preEnableCode}) right as tunnel setup completed.");
+                }
+
                 // Enable live exit notifications BEFORE the final liveness check so no crash can
                 // ever fall silently into the gap between readiness verification and VpnState.Connected.
                 _suppressExitNotifications = false;
-                if (_process is not { } finalProc || HasProcessExited(finalProc, out var lateCode))
+                var lateCode = -1;
+                if (_process is not { } finalProc || HasProcessExited(finalProc, out lateCode))
                 {
+                    try { _process?.WaitForExit(); } catch { }
                     throw new InvalidOperationException(
-                        $"sing-box.exe exited right as tunnel setup completed.");
+                        $"sing-box.exe exited (code {lateCode}) right as tunnel setup completed.");
                 }
 
                 Log($"The tunnel adapter {adapterName} is up ({expectedIpv4Cidr})", isRun: IsLogEnabled);

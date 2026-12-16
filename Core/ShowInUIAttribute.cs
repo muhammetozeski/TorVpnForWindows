@@ -783,8 +783,8 @@ public static class ShowInUIRegistry
     private static AdvancedSection ClassifySection(string typeName) => typeName switch
     {
         "VpnService" or "NetworkWatcher" or "Resilience" => AdvancedSection.ConnectionAndResilience,
-        "TorRunner" or "TorControlClient" or "BridgeProvider" or "SessionEndpoints" or "TorRcBuilder" => AdvancedSection.TorAndBridges,
-        "SingBoxRunner" or "SingBoxConfigBuilder" or "EncryptedDns" or "NetworkProbe" or "ExitIpChecker" => AdvancedSection.TunnelAndDns,
+        "TorRunner" or "TorControlClient" or "BridgeProvider" or "BridgeNameResolver" or "SessionEndpoints" or "TorRcBuilder" => AdvancedSection.TorAndBridges,
+        "SingBoxRunner" or "SingBoxConfigBuilder" or "EncryptedDns" or "NetworkProbe" or "WfpSession" or "ExitIpChecker" => AdvancedSection.TunnelAndDns,
         _ => AdvancedSection.ProcessesAndLogging
     };
 
@@ -796,12 +796,14 @@ public static class ShowInUIRegistry
         "TorRunner" => 10,
         "TorControlClient" => 11,
         "BridgeProvider" => 12,
-        "SessionEndpoints" => 13,
+        "BridgeNameResolver" => 13,
+        "SessionEndpoints" => 14,
         "SingBoxRunner" => 20,
         "SingBoxConfigBuilder" => 21,
         "EncryptedDns" => 22,
         "NetworkProbe" => 23,
-        "ExitIpChecker" => 24,
+        "WfpSession" => 24,
+        "ExitIpChecker" => 25,
         "ChildProcess" => 30,
         "ChildProcessRegistry" => 31,
         "Binaries" => 32,

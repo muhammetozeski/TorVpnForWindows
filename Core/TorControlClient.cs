@@ -106,26 +106,31 @@ public sealed partial class TorControlClient : IAsyncDisposable
 
     private async Task CloseSocketForRetryAsync()
     {
+        var readerTask = _readerTask;
         try
         {
             if (_readerCts is not null)
             {
-                await _readerCts.CancelAsync().ConfigureAwait(false);
+                try { await _readerCts.CancelAsync().ConfigureAwait(false); } catch { }
             }
 
-            if (_readerTask is not null)
-            {
-                try { await _readerTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false); } catch { }
-            }
-        }
-        finally
-        {
+            // Dispose the socket/stream BEFORE awaiting _readerTask so any blocked ReadLineAsync
+            // unblocks immediately, then wait for ReadLoopAsync's finally block to finish before
+            // resetting _closed = false for the retry attempt.
             _writer?.Dispose();
             _writer = null;
             _stream?.Dispose();
             _stream = null;
             _client?.Dispose();
             _client = null;
+
+            if (readerTask is not null)
+            {
+                try { await readerTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false); } catch { }
+            }
+        }
+        finally
+        {
             _readerCts?.Dispose();
             _readerCts = null;
             _readerTask = null;
@@ -211,7 +216,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 _pending.Enqueue(tcs);
             }
 
-            var effectiveTimeout = TimeSpan.FromMilliseconds(Math.Clamp(CommandTimeout.TotalMilliseconds, 250, 300000));
+            var effectiveTimeout = TimeSpan.FromMilliseconds(Math.Clamp(CommandTimeout.TotalMilliseconds, 2000, 120000));
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(effectiveTimeout);
 

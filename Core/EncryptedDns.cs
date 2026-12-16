@@ -25,9 +25,12 @@ public static class EncryptedDns
     const bool IsLogEnabled = true;
     public const int DefaultHttpsPort = 443;
     public const string DefaultDohPath = "/dns-query";
-    private static readonly TimeSpan UnhealthyResolverCooldown = TimeSpan.FromMinutes(2);
+    public const string PrimaryQuad9Ipv4 = "9.9.9.9";
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> UnhealthyResolvers =
         new(StringComparer.OrdinalIgnoreCase);
+
+    private sealed class DohConnectTimeoutException(string message, Exception inner) : IOException(message, inner);
+
     private static readonly SocketsHttpHandler SharedHandler = new()
     {
         // Nothing here should ever consult the ordinary resolver, and a proxy would be a second
@@ -36,7 +39,38 @@ public static class EncryptedDns
         AllowAutoRedirect = false,
         AutomaticDecompression = DecompressionMethods.All,
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        ConnectTimeout = TimeSpan.FromSeconds(5)
+        ConnectCallback = static async (context, token) =>
+        {
+            var effectiveConnectMs = Math.Clamp(
+                ConnectTimeout.TotalMilliseconds,
+                500,
+                Math.Max(500, Timeout.TotalMilliseconds));
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            connectCts.CancelAfter(TimeSpan.FromMilliseconds(effectiveConnectMs));
+
+            var socket = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp)
+            {
+                NoDelay = true
+            };
+
+            try
+            {
+                await socket.ConnectAsync(context.DnsEndPoint, connectCts.Token).ConfigureAwait(false);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
+            {
+                socket.Dispose();
+                throw new DohConnectTimeoutException(
+                    $"Connecting to DoH resolver {context.DnsEndPoint.Host}:{context.DnsEndPoint.Port} timed out after {effectiveConnectMs:0} ms.",
+                    ex);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
     };
     private static readonly HttpClient SharedHttpClient = new(SharedHandler, disposeHandler: false)
     {
@@ -265,9 +299,9 @@ public static class EncryptedDns
 
             if (Quad9Addresses.Contains(candidate))
             {
-                if (configured.Any(r => r.Equals("9.9.9.9", StringComparison.OrdinalIgnoreCase)))
+                if (configured.Any(r => r.Equals(PrimaryQuad9Ipv4, StringComparison.OrdinalIgnoreCase)))
                 {
-                    return "9.9.9.9";
+                    return PrimaryQuad9Ipv4;
                 }
 
                 var firstQuad9 = configured.FirstOrDefault(r => Quad9Addresses.Contains(r));
@@ -285,7 +319,7 @@ public static class EncryptedDns
             }
         }
 
-        return configured.FirstOrDefault(r => r.Equals("9.9.9.9", StringComparison.OrdinalIgnoreCase))
+        return configured.FirstOrDefault(r => r.Equals(PrimaryQuad9Ipv4, StringComparison.OrdinalIgnoreCase))
             ?? configured.FirstOrDefault(r => Quad9Addresses.Contains(r))
             ?? configured[0];
     }
@@ -298,6 +332,15 @@ public static class EncryptedDns
 
     [ShowInUI(Min = 3, Max = 120, Order = 4)]
     public static TimeSpan TotalTimeout = TimeSpan.FromSeconds(21);
+
+    [ShowInUI(Min = 1, Max = 30, Order = 5)]
+    public static TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
+
+    [ShowInUI(Min = 10, Max = 1800, Order = 6)]
+    public static TimeSpan UnhealthyResolverCooldown = TimeSpan.FromSeconds(120);
+
+    [ShowInUI(Min = 1, Max = 16, Order = 7)]
+    public static int MaxCnameDepth = 4;
 
     /// <summary>
     /// Looks the name up and returns its addresses, or an empty list when every resolver failed.
@@ -325,72 +368,141 @@ public static class EncryptedDns
         }
 
         var hasGlobalV6 = NetworkProbe.HasGlobalIpv6();
-        var resolvers = OrderedResolvers(upstreamDnsServers, allowIpv6: hasGlobalV6);
         ushort[] recordTypes = hasGlobalV6 ? [(ushort)1, (ushort)28] : [(ushort)1];
 
         foreach (var recordType in recordTypes)
         {
-            var nxdomainAgreements = 0;
-            foreach (var resolver in resolvers)
+            var resolved = await ResolveRecordTypeAsync(hostname, recordType, hasGlobalV6, upstreamDnsServers, cancellationToken).ConfigureAwait(false);
+            if (resolved.Count > 0)
             {
-                try
-                {
-                    var (addresses, rcode) = await ExecuteResilientlyAsync(
-                        token => QueryWithCnameFollowAsync(resolver, hostname, recordType, token),
-                        exception => exception is HttpRequestException or IOException or Polly.Timeout.TimeoutRejectedException ||
-                                     (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested),
-                        cancellationToken, retryCount: Math.Max(0, QueryRetryCount), attemptTimeout: Timeout,
-                        totalTimeout: TotalTimeout).ConfigureAwait(false);
-
-                    if (addresses.Count > 0)
-                    {
-                        UnhealthyResolvers.TryRemove(resolver, out _);
-                        Log($"Encrypted DNS: {hostname} resolved via {resolver} -> {string.Join(", ", addresses)}", isRun: IsLogEnabled);
-                        return addresses;
-                    }
-
-                    if (rcode == 0)
-                    {
-                        UnhealthyResolvers.TryRemove(resolver, out _);
-                        Log($"Encrypted DNS: {resolver} returned authoritative NODATA for {hostname} ({(recordType == 28 ? "AAAA" : "A")})", isRun: IsLogEnabled);
-                        break;
-                    }
-
-                    if (rcode == 3)
-                    {
-                        UnhealthyResolvers.TryRemove(resolver, out _);
-                        nxdomainAgreements++;
-                        Log($"Encrypted DNS: {resolver} returned NXDOMAIN for {hostname} (agreement #{nxdomainAgreements})", isRun: IsLogEnabled);
-                        if (nxdomainAgreements >= 2)
-                        {
-                            break;
-                        }
-
-                        continue;
-                    }
-
-                    UnhealthyResolvers[resolver] = DateTimeOffset.UtcNow + UnhealthyResolverCooldown;
-                    Log($"Encrypted DNS: {resolver} returned non-success RCODE {rcode} for {hostname}; trying next resolver", isRun: IsLogEnabled);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (ArgumentException ex)
-                {
-                    Log($"Encrypted DNS: invalid query label during CNAME follow for {hostname}: {ex.Message}", isRun: IsLogEnabled);
-                    return [];
-                }
-                catch (Exception ex)
-                {
-                    UnhealthyResolvers[resolver] = DateTimeOffset.UtcNow + UnhealthyResolverCooldown;
-                    Log($"Encrypted DNS: {resolver} failed for {hostname}: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
-                }
+                return resolved;
             }
         }
 
         return [];
     }
+
+    /// <summary>
+    /// Resolves IPv4 (<c>A</c>) and, when the machine has global IPv6 connectivity, IPv6 (<c>AAAA</c>)
+    /// so <c>drivers\etc\hosts</c> covers both address families and Windows <c>AF_UNSPEC</c> lookups
+    /// never fall through to plaintext <c>AAAA</c> queries when KillSwitch is disabled.
+    /// </summary>
+    public static async Task<IReadOnlyList<IPAddress>> ResolveAllFamiliesAsync(
+        string hostname,
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? upstreamDnsServers = null)
+    {
+        if (string.IsNullOrWhiteSpace(hostname))
+        {
+            return [];
+        }
+
+        try
+        {
+            _ = BuildWireQuery(hostname, 1);
+        }
+        catch (ArgumentException ex)
+        {
+            Log($"Encrypted DNS: skipping malformed hostname '{hostname}' ({ex.Message})", isRun: IsLogEnabled);
+            return [];
+        }
+
+        var hasGlobalV6 = NetworkProbe.HasGlobalIpv6();
+        var results = new List<IPAddress>(2);
+
+        var ipv4 = await ResolveRecordTypeAsync(hostname, 1, hasGlobalV6, upstreamDnsServers, cancellationToken).ConfigureAwait(false);
+        if (ipv4.Count > 0)
+        {
+            results.Add(ipv4[0]);
+        }
+
+        if (hasGlobalV6)
+        {
+            var ipv6 = await ResolveRecordTypeAsync(hostname, 28, hasGlobalV6, upstreamDnsServers, cancellationToken).ConfigureAwait(false);
+            if (ipv6.Count > 0)
+            {
+                results.Add(ipv6[0]);
+            }
+        }
+
+        return results;
+    }
+
+    private static async Task<IReadOnlyList<IPAddress>> ResolveRecordTypeAsync(
+        string hostname,
+        ushort recordType,
+        bool allowIpv6Resolvers,
+        IReadOnlyList<string>? upstreamDnsServers,
+        CancellationToken cancellationToken)
+    {
+        // Re-evaluate OrderedResolvers on each recordType so resolvers marked unhealthy during A
+        // are skipped/deprioritized immediately for AAAA.
+        var resolvers = OrderedResolvers(upstreamDnsServers, allowIpv6: allowIpv6Resolvers);
+        var nxdomainAgreements = 0;
+
+        foreach (var resolver in resolvers)
+        {
+            try
+            {
+                var (addresses, rcode) = await ExecuteResilientlyAsync(
+                    token => QueryWithCnameFollowAsync(resolver, hostname, recordType, token),
+                    exception => !IsDohConnectTimeout(exception) &&
+                                 (exception is HttpRequestException or IOException or Polly.Timeout.TimeoutRejectedException ||
+                                  (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)),
+                    cancellationToken, retryCount: Math.Max(0, QueryRetryCount), attemptTimeout: Timeout,
+                    totalTimeout: TotalTimeout).ConfigureAwait(false);
+
+                if (addresses.Count > 0)
+                {
+                    UnhealthyResolvers.TryRemove(resolver, out _);
+                    Log($"Encrypted DNS: {hostname} ({(recordType == 28 ? "AAAA" : "A")}) resolved via {resolver} -> {string.Join(", ", addresses)}", isRun: IsLogEnabled);
+                    return addresses;
+                }
+
+                if (rcode == 0)
+                {
+                    UnhealthyResolvers.TryRemove(resolver, out _);
+                    Log($"Encrypted DNS: {resolver} returned authoritative NODATA for {hostname} ({(recordType == 28 ? "AAAA" : "A")})", isRun: IsLogEnabled);
+                    break;
+                }
+
+                if (rcode == 3)
+                {
+                    UnhealthyResolvers.TryRemove(resolver, out _);
+                    nxdomainAgreements++;
+                    Log($"Encrypted DNS: {resolver} returned NXDOMAIN for {hostname} (agreement #{nxdomainAgreements})", isRun: IsLogEnabled);
+                    if (nxdomainAgreements >= 2)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                UnhealthyResolvers[resolver] = DateTimeOffset.UtcNow + UnhealthyResolverCooldown;
+                Log($"Encrypted DNS: {resolver} returned non-success RCODE {rcode} for {hostname}; trying next resolver", isRun: IsLogEnabled);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (ArgumentException ex)
+            {
+                Log($"Encrypted DNS: invalid query label during CNAME follow for {hostname}: {ex.Message}", isRun: IsLogEnabled);
+                return [];
+            }
+            catch (Exception ex)
+            {
+                UnhealthyResolvers[resolver] = DateTimeOffset.UtcNow + UnhealthyResolverCooldown;
+                Log($"Encrypted DNS: {resolver} failed for {hostname}: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
+            }
+        }
+
+        return [];
+    }
+
+    private static bool IsDohConnectTimeout(Exception ex) =>
+        ex is DohConnectTimeoutException || ex.InnerException is DohConnectTimeoutException;
 
     private static async Task<(IReadOnlyList<IPAddress> Addresses, int Rcode)> QueryWithCnameFollowAsync(
         string resolver,
@@ -400,7 +512,8 @@ public static class EncryptedDns
     {
         var currentName = hostname;
         var lastRcode = -1;
-        for (var depth = 0; depth < 4; depth++)
+        var maxDepth = Math.Clamp(MaxCnameDepth, 1, 16);
+        for (var depth = 0; depth < maxDepth; depth++)
         {
             var payload = await QueryRawAsync(resolver, currentName, recordType, cancellationToken).ConfigureAwait(false);
             var (records, cnameTarget, rcode) = ParseWireAnswerRecordsWithRcode(payload, recordType);

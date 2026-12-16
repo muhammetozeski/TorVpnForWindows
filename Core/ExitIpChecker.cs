@@ -94,16 +94,7 @@ public static class ExitIpChecker
         int socksPort,
         CancellationToken cancellationToken)
     {
-        using var handler = new SocketsHttpHandler
-        {
-            Proxy = new WebProxy($"socks5://127.0.0.1:{socksPort}"),
-            UseProxy = true,
-            UseCookies = false,
-            ConnectTimeout = ConnectTimeout
-        };
-
-        using var http = new HttpClient(handler) { Timeout = RequestTimeout };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.HttpUserAgent);
+        using var http = Config.BridgeProvider.CreateTorSocksHttpClient(socksPort, ConnectTimeout, RequestTimeout);
 
         var body = (await http.GetStringAsync(url, cancellationToken).ConfigureAwait(false)).Trim();
 

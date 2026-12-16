@@ -178,16 +178,18 @@ public static class SingBoxConfigBuilder
     {
         string activeInterfaceName = string.IsNullOrWhiteSpace(interfaceNameOverride) ? settings.TunInterfaceName : interfaceNameOverride;
         string rawIpv4 = string.IsNullOrWhiteSpace(tunIpv4Override) ? TunIpv4 : tunIpv4Override;
-        string activeIpv4 = NetworkProbe.TryParseIpv4Cidr(rawIpv4, out _, out _, out _, out _) ? rawIpv4.Trim() : DefaultTunIpv4;
+        string activeIpv4 = NetworkProbe.IsValidTunIpv4HostCidr(rawIpv4, out _, out _, out _, out _) ? rawIpv4.Trim() : DefaultTunIpv4;
         string rawIpv6 = string.IsNullOrWhiteSpace(tunIpv6Override) ? TunIpv6 : tunIpv6Override;
         string activeIpv6 = NetworkProbe.TryParseIpv6Cidr(rawIpv6, out _, out _, out _, out _) ? rawIpv6.Trim() : DefaultTunIpv6;
         string activeOnionRange = endpoints.EffectiveOnionMapRange;
-        if (!NetworkProbe.TryParseIpv4Cidr(activeOnionRange, out _, out var onionLen, out var onionStart, out var onionEnd) ||
-            onionLen is < 8 or > 16 ||
-            (onionStart >> 24) is 0 or 127 or >= 224)
+        if (!NetworkProbe.IsValidOnionMapRange(activeOnionRange, out var onionLen, out var onionStart, out var onionEnd))
         {
             activeOnionRange = SessionEndpoints.DefaultOnionMapRange;
-            NetworkProbe.TryParseIpv4Cidr(activeOnionRange, out _, out _, out onionStart, out onionEnd);
+            NetworkProbe.TryParseIpv4Cidr(activeOnionRange, out _, out onionLen, out onionStart, out onionEnd);
+        }
+        else
+        {
+            activeOnionRange = $"{new System.Net.IPAddress([(byte)(onionStart >> 24), (byte)(onionStart >> 16), (byte)(onionStart >> 8), (byte)onionStart])}/{onionLen}";
         }
         bool includeIpv6 = !forceIpv4Only && (hasUsableIpv6 ?? NetworkProbe.HasUsableIpv6(activeInterfaceName, excludedTunnelNames));
         bool allowDirectIpv6 = includeIpv6 && (hasGlobalIpv6 ?? NetworkProbe.HasGlobalIpv6(activeInterfaceName, excludedTunnelNames));
@@ -205,12 +207,13 @@ public static class SingBoxConfigBuilder
         if (singBoxSelf.Length > 0)
             rules.Add(new() { Action = RouteAction.Reject, ProcessPathRegex = singBoxSelf, Method = "drop" });
 
+        // Drop multicast and limited-broadcast packets (mDNS 224.0.0.251:5353 / [ff02::fb]:5353, LLMNR,
+        // SSDP, NetBIOS, broadcast DNS) BEFORE Sniff and HijackDns so local-network discovery names (.local,
+        // workstation hostnames) can never be hijacked into tor-dns or direct-dns.
+        rules.Add(new() { Action = RouteAction.Reject, IpCidr = MulticastAndBroadcastRanges, Method = "drop" });
+
         rules.Add(new() { Action = RouteAction.Sniff });
         rules.Add(new() { Action = RouteAction.HijackDns, Protocol = "dns" });
-
-        // Multicast and limited-broadcast packets captured by Wintun (mDNS, LLMNR, SSDP, NetBIOS)
-        // cannot be proxied over Tor or unicast direct-out sockets without re-entering the lower-metric TUN route.
-        rules.Add(new() { Action = RouteAction.Reject, IpCidr = MulticastAndBroadcastRanges, Method = "drop" });
 
         if (infrastructure.Length > 0)
         {
@@ -300,7 +303,7 @@ public static class SingBoxConfigBuilder
                     {
                         Type = TransportType.Udp,
                         Tag = ResolverTag.Onion,
-                        Server = "127.0.0.1",
+                        Server = AppConstants.LoopbackIpv4,
                         ServerPort = endpoints.DnsPort
                     },
                     // Explicitly excluded applications also use encrypted DNS-over-HTTPS rather than
@@ -320,7 +323,7 @@ public static class SingBoxConfigBuilder
                 StrictRoute = settings.StrictRoute, RouteExcludeAddress = validPrivateRanges is { Length: > 0 } ? validPrivateRanges : null }],
             Outbounds =
             [
-                new() { Type = TransportType.Socks, Tag = OutboundTag.Tor, Server = "127.0.0.1",
+                new() { Type = TransportType.Socks, Tag = OutboundTag.Tor, Server = AppConstants.LoopbackIpv4,
                     ServerPort = endpoints.SocksPort, Version = "5", Network = TransportType.Tcp },
                 new() { Type = TransportType.Direct, Tag = OutboundTag.Direct, DomainResolver = ResolverTag.Direct }
             ],

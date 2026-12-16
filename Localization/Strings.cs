@@ -234,6 +234,8 @@ internal static class Strings
     public static string AdvVpnServiceTunnelProbeRetryDelay = "Tünel doğrulama denemeler arası bekleme";
     public static string AdvVpnServiceStatsPollInterval = "Trafik hız sayacı yenileme aralığı";
     public static string AdvVpnServiceStatsErrorDelay = "Trafik sayacı hata sonrası bekleme";
+    public static string AdvVpnServiceMaxConsecutivePreControlFailures = "Kontrol portu öncesi azami yerel yeniden deneme";
+    public static string AdvVpnServiceShutdownCommandGateTimeout = "Kapanışta devam eden komut bekleme süresi";
     public static string AdvVpnServiceDiscoveryFastWindow = "Alt süreç hızlı keşif süresi";
     public static string AdvVpnServiceDiscoveryFastPollInterval = "Alt süreç hızlı keşif yoklama aralığı";
     public static string AdvVpnServiceDiscoverySlowPollInterval = "Alt süreç normal keşif yoklama aralığı";
@@ -262,12 +264,15 @@ internal static class Strings
     public static string AdvBridgeProviderRefreshConnectTimeout = "Köprü listesi yenileme bağlantı zaman aşımı";
     public static string AdvBridgeProviderRefreshRequestTimeout = "Köprü listesi yenileme toplam zaman aşımı";
 
+    public static string AdvBridgeNameResolverMaxConcurrentLookups = "Eşzamanlı şifreli köprü DNS sorgu sınırı";
+
     public static string AdvSessionEndpointsOnionMapRange = ".onion sanal IPv4 eşleme aralığı";
 
     public static string AdvSingBoxRunnerAdapterGoneTimeout = "Eski sanal bağdaştırıcı silinme beklemesi";
     public static string AdvSingBoxRunnerAdapterUpTimeout = "Sanal bağdaştırıcı açılış zaman aşımı";
     public static string AdvSingBoxRunnerAdapterPollInterval = "Sanal bağdaştırıcı açılış yoklama aralığı";
     public static string AdvSingBoxRunnerAdapterAddressSettleDelay = "Sanal bağdaştırıcı adres oturma payı";
+    public static string AdvSingBoxRunnerMaxRecoveryAttempts = "Tünel bağdaştırıcı azami kurtarma denemesi";
 
     public static string AdvSingBoxConfigBuilderTunIpv4 = "Tünel IPv4 adresi (CIDR)";
     public static string AdvSingBoxConfigBuilderTunIpv6 = "Tünel IPv6 adresi (CIDR)";
@@ -278,8 +283,13 @@ internal static class Strings
     public static string AdvEncryptedDnsTimeout = "Şifreli DNS tek sorgu zaman aşımı";
     public static string AdvEncryptedDnsQueryRetryCount = "Şifreli DNS sunucu başına yeniden deneme";
     public static string AdvEncryptedDnsTotalTimeout = "Şifreli DNS sunucu başına toplam zaman aşımı";
+    public static string AdvEncryptedDnsConnectTimeout = "Şifreli DNS TCP bağlantı zaman aşımı";
+    public static string AdvEncryptedDnsUnhealthyResolverCooldown = "Yanıtsız DoH sunucusu bekletme süresi";
+    public static string AdvEncryptedDnsMaxCnameDepth = "Şifreli DNS azami CNAME zincir derinliği";
 
     public static string AdvNetworkProbeAdapterGonePollInterval = "Bağdaştırıcı kapanış kontrol aralığı";
+
+    public static string AdvWfpSessionTransactionTimeout = "WFP güvenlik duvarı işlem zaman aşımı";
 
     public static string AdvExitIpCheckerConnectTimeout = "Çıkış IP kontrolü bağlantı zaman aşımı";
     public static string AdvExitIpCheckerRequestTimeout = "Çıkış IP kontrolü toplam zaman aşımı";

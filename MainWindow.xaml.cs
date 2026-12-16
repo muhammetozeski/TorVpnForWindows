@@ -31,6 +31,9 @@ public partial class MainWindow : Window
     private bool _closed;
     private bool _powerActionInFlight;
     private bool _newIdentityInFlight;
+    private bool _pendingCustomModeWithoutLines;
+    private string? _pendingCustomModeProfile;
+    private int _deferSettingsReloadDepth;
     private readonly DispatcherTimer _stageClockTimer;
     private string? _lastLoggedUiState;
 
@@ -46,8 +49,8 @@ public partial class MainWindow : Window
 
         InternetListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.InternetLists, lists));
         TunnelListsCard.ListsChanged += lists => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunnelLists, lists));
-        BridgeFallbacksCardControl.FallbacksChanged += fallbacks => _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeFallbacks, fallbacks));
-        AdvancedSettingsCardControl.ValueSubmitted += (entry, value) => _ = RunUserActionAsync(() => _settings.SetAdvanced(entry, value));
+        BridgeFallbacksCardControl.FallbacksChanged += fallbacks => _ = RunDeferredReloadUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeFallbacks, fallbacks));
+        AdvancedSettingsCardControl.ValueSubmitted += (entry, value) => _ = RunDeferredReloadUserActionAsync(() => _settings.SetAdvanced(entry, value));
         AdvancedSettingsCardControl.ValueReset += entry => _ = RunUserActionAsync(() => _settings.ResetAdvanced(entry));
         AdvancedSettingsCardControl.ResetAllRequested += () => _ = RunUserActionAsync(() => _settings.ResetAllAdvanced());
 
@@ -78,7 +81,6 @@ public partial class MainWindow : Window
         RenderTraffic(_vpn.Traffic);
 
         SourceInitialized += (_, _) => WindowChromeHelper.UseDarkTitleBar(this);
-        Loaded += OnLoaded;
     }
 
     /// <summary>
@@ -92,14 +94,6 @@ public partial class MainWindow : Window
         Height = workArea.Height;
         Top = workArea.Top;
         Left = Math.Max(workArea.Left, workArea.Left + ((workArea.Width - Width) / 2));
-    }
-
-    private async void OnLoaded(object sender, RoutedEventArgs e)
-    {
-        if (_settings.Values.AutoConnect && !_vpn.WantsConnection)
-        {
-            await ConnectAsync();
-        }
     }
 
     // ---------------------------------------------------------------- strings
@@ -227,10 +221,19 @@ public partial class MainWindow : Window
                 new(BridgeMode.Custom, Strings.BridgeCustom)
             };
 
+            if (_pendingCustomModeWithoutLines &&
+                (!string.Equals(_pendingCustomModeProfile, _settings.ActiveProfileName, StringComparison.OrdinalIgnoreCase) ||
+                 _settings.Values.BridgeMode == BridgeMode.Custom))
+            {
+                _pendingCustomModeWithoutLines = false;
+                _pendingCustomModeProfile = null;
+            }
+
+            var displayBridgeMode = _pendingCustomModeWithoutLines ? BridgeMode.Custom : _settings.Values.BridgeMode;
             BridgeCombo.ItemsSource = bridgeModes;
             BridgeCombo.DisplayMemberPath = nameof(ComboItem<BridgeMode>.Label);
             BridgeCombo.SelectedItem =
-                bridgeModes.FirstOrDefault(b => b.Value == _settings.Values.BridgeMode)
+                bridgeModes.FirstOrDefault(b => b.Value == displayBridgeMode)
                 ?? bridgeModes[0];
 
             // The published line first, then everything at once, then the individual names. Each
@@ -269,15 +272,25 @@ public partial class MainWindow : Window
             MtuBox.Text = _settings.Values.Mtu.ToString(CultureInfo.InvariantCulture);
             CustomBridgeBox.Text = string.Join(Environment.NewLine, _settings.Values.CustomBridges);
 
+            if (_pendingCustomModeWithoutLines &&
+                (!string.Equals(_pendingCustomModeProfile, _settings.ActiveProfileName, StringComparison.OrdinalIgnoreCase) ||
+                 _settings.Values.BridgeMode == BridgeMode.Custom))
+            {
+                _pendingCustomModeWithoutLines = false;
+                _pendingCustomModeProfile = null;
+            }
+
+            var effectiveUiBridgeMode = _pendingCustomModeWithoutLines ? BridgeMode.Custom : _settings.Values.BridgeMode;
+
             CustomBridgePanel.Visibility =
-                _settings.Values.BridgeMode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
+                effectiveUiBridgeMode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
 
             MeekFrontPanel.Visibility =
-                _settings.Values.BridgeMode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
+                effectiveUiBridgeMode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
 
             BridgeFallbacksCardControl.Visibility =
-                _settings.Values.BridgeMode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
-            BridgeFallbacksCardControl.Bind(_settings.Values);
+                effectiveUiBridgeMode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
+            BridgeFallbacksCardControl.Bind(_settings.Values with { BridgeMode = effectiveUiBridgeMode });
 
             InternetListsCard.Bind(_settings.Values.InternetLists);
             TunnelListsCard.Bind(_settings.Values.TunnelLists);
@@ -511,7 +524,7 @@ public partial class MainWindow : Window
     private void UpdateStagePill(VpnStatus status)
     {
         var stage = status.Stage;
-        if (status.State is VpnState.Disconnected or VpnState.Disconnecting || stage is null)
+        if (status.State is VpnState.Disconnected or VpnState.Disconnecting or VpnState.Failed || stage is null)
         {
             StatusPillBorder.Visibility = Visibility.Collapsed;
             _stageClockTimer.Stop();
@@ -741,7 +754,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            await FlushPendingEditsAsync();
+            await FlushPendingEditsAsync(commitPendingCustomSelection: true);
             await _vpn.ConnectAsync();
         }
         catch (Exception ex)
@@ -758,7 +771,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task FlushPendingEditsAsync()
+    private async Task FlushPendingEditsAsync(bool commitPendingCustomSelection = false)
     {
         if (_loading || _closed)
         {
@@ -769,7 +782,7 @@ public partial class MainWindow : Window
         if (!_settings.IsDefaultProfile)
         {
             await CommitAdvancedNetworkBoxesAsync();
-            CommitCustomBridges();
+            CommitCustomBridges(forceCommitSelectedCustomMode: commitPendingCustomSelection);
             BridgeFallbacksCardControl.FlushPendingEdits();
             AdvancedSettingsCardControl.FlushPendingEdits();
         }
@@ -857,17 +870,27 @@ public partial class MainWindow : Window
         BridgeFallbacksCardControl.Visibility = mode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
         BridgeFallbacksCardControl.Bind(_settings.Values with { BridgeMode = mode });
 
+        if (mode != BridgeMode.Custom)
+        {
+            _pendingCustomModeWithoutLines = false;
+            _pendingCustomModeProfile = null;
+        }
+
         if (mode != _settings.Values.BridgeMode)
         {
             // If a connection is live and the user opens "Custom" before pasting any bridge lines,
             // reveal the input box first without tearing down the live tunnel into an empty-bridge error;
-            // OnCustomBridgesLostFocus commits BridgeMode.Custom together with the pasted lines.
+            // OnCustomBridgesLostFocus or an explicit reconnect commits BridgeMode.Custom.
             if (mode == BridgeMode.Custom && _vpn.WantsConnection && !BridgeProvider.HasCustomLines(_settings.Values))
             {
+                _pendingCustomModeWithoutLines = true;
+                _pendingCustomModeProfile = _settings.ActiveProfileName;
                 Log("UI action: Custom bridge editor opened while connected; awaiting custom bridge lines before switching live transport", isRun: IsLogEnabled);
                 return;
             }
 
+            _pendingCustomModeWithoutLines = false;
+            _pendingCustomModeProfile = null;
             Log($"UI action: BridgeMode changed {_settings.Values.BridgeMode} -> {mode}", isRun: IsLogEnabled);
             _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.BridgeMode, mode));
         }
@@ -892,21 +915,25 @@ public partial class MainWindow : Window
 
     private void OnCustomBridgesLostFocus(object sender, RoutedEventArgs e) => CommitCustomBridges();
 
-    private void CommitCustomBridges()
+    private void CommitCustomBridges(bool forceCommitSelectedCustomMode = false)
     {
         if (_loading || _settings.IsDefaultProfile)
         {
             return;
         }
 
-        var lines = CustomBridgeBox.Text
-            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(static line => line.Trim())
-            .Where(static line => line.Length > 0 && !line.StartsWith('#') && BridgeProvider.StripBridgeDirective(line).Length > 0)
-            .ToList();
+        var lines = BridgeProvider.ParseCustomBridgeLines(CustomBridgeBox.Text);
 
         var customComboSelected = BridgeCombo.SelectedItem is ComboItem<BridgeMode> { Value: BridgeMode.Custom };
-        var needsModeCommit = customComboSelected && _settings.Values.BridgeMode != BridgeMode.Custom && lines.Count > 0;
+        var needsModeCommit = customComboSelected &&
+                              _settings.Values.BridgeMode != BridgeMode.Custom &&
+                              (lines.Count > 0 || forceCommitSelectedCustomMode || !_vpn.WantsConnection);
+
+        if (needsModeCommit)
+        {
+            _pendingCustomModeWithoutLines = false;
+            _pendingCustomModeProfile = null;
+        }
 
         // Leaving the box without editing it must not restart a working session.
         if (!needsModeCommit && lines.SequenceEqual(_settings.Values.CustomBridges, StringComparer.Ordinal))
@@ -914,7 +941,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        _ = RunUserActionAsync(() => _settings.SetCustomBridgesAndMode([.. lines], activateCustomMode: needsModeCommit));
+        _ = RunDeferredReloadUserActionAsync(() => _settings.SetCustomBridgesAndMode([.. lines], activateCustomMode: needsModeCommit));
     }
 
     private void OnSettingToggled(object sender, RoutedEventArgs e)
@@ -950,14 +977,14 @@ public partial class MainWindow : Window
             name.Length > 0 &&
             !string.Equals(name, _settings.Values.TunInterfaceName, StringComparison.Ordinal))
         {
-            await RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunInterfaceName, name));
+            await RunDeferredReloadUserActionAsync(() => _settings.Set(SettingDefinitions.TunInterfaceName, name));
         }
 
         if ((specificSender is null || ReferenceEquals(specificSender, MtuBox)) &&
             int.TryParse(MtuBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu) &&
             mtu != _settings.Values.Mtu)
         {
-            await RunUserActionAsync(() => _settings.Set(SettingDefinitions.Mtu, mtu));
+            await RunDeferredReloadUserActionAsync(() => _settings.Set(SettingDefinitions.Mtu, mtu));
         }
 
         TunNameBox.Text = _settings.Values.TunInterfaceName;
@@ -1003,6 +1030,8 @@ public partial class MainWindow : Window
         Activate();
     }
 
+    internal void PrepareForSystemShutdown() => _reallyClosing = true;
+
     private void RequestExitFromTray()
     {
         if (_closed) return;
@@ -1028,10 +1057,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        _ = FlushPendingEditsAsync();
-
         if (!_reallyClosing && _settings.Values.MinimizeToTray)
         {
+            _ = FlushPendingEditsAsync();
             e.Cancel = true;
             Hide();
             return;
@@ -1056,13 +1084,17 @@ public partial class MainWindow : Window
                 }
             }
 
+            // Detach UI listeners first, then persist any uncommitted edits without starting a new
+            // connection cycle right before Application.Current.Shutdown().
+            _settings.Changed -= OnSettingsChanged;
+            _ = FlushPendingEditsAsync();
+
             _closed = true;
             _stageClockTimer.Stop();
             Logger.Entry -= OnLogEntry;
             LocManager.LanguageChanged -= ApplyStrings;
             _vpn.StatusChanged -= OnStatusChanged;
             _vpn.TrafficChanged -= OnTrafficChanged;
-            _settings.Changed -= OnSettingsChanged;
             _tray.Dispose();
 
             base.OnClosing(e);
@@ -1225,13 +1257,26 @@ public partial class MainWindow : Window
             }
         }
 
-        if (Dispatcher.CheckAccess())
+        if (Dispatcher.CheckAccess() && _deferSettingsReloadDepth == 0)
         {
             ApplyOnUi();
         }
         else
         {
-            _ = Dispatcher.BeginInvoke(ApplyOnUi);
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, ApplyOnUi);
+        }
+    }
+
+    async Task RunDeferredReloadUserActionAsync(Action action, [CallerMemberName] string operationName = "")
+    {
+        _deferSettingsReloadDepth++;
+        try
+        {
+            await RunUserActionAsync(action, operationName);
+        }
+        finally
+        {
+            _deferSettingsReloadDepth--;
         }
     }
 
@@ -1245,7 +1290,14 @@ public partial class MainWindow : Window
         if (!result.Succeeded)
         {
             ReloadProfileSettings();
-            MessageBox.Show(this, Strings.ErrorActionFailed, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            if (IsVisible && IsLoaded)
+            {
+                MessageBox.Show(this, Strings.ErrorActionFailed, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            else
+            {
+                MessageBox.Show(Strings.ErrorActionFailed, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
     }
 
@@ -1266,7 +1318,7 @@ public partial class MainWindow : Window
             await SaveProfileNameAsync();
             var name = DisplayProfileName();
             var safeName = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
-            var path = Path.Combine(AppPaths.AppCache, "shortcuts", safeName + ".lnk");
+            var path = Path.Combine(AppPaths.ShortcutsDir, safeName + ".lnk");
             var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Executable path unavailable.");
             WindowChromeHelper.CreateShortcut(path, executable, "--profile " + QuoteProfileArgument(ProfileNameBox.Text));
             Clipboard.SetFileDropList(new StringCollection { path });

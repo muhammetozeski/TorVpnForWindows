@@ -193,6 +193,8 @@
   <s name="AdvVpnServiceTunnelProbeRetryDelay">Tunnel verification retry delay</s>
   <s name="AdvVpnServiceStatsPollInterval">Traffic counter refresh interval</s>
   <s name="AdvVpnServiceStatsErrorDelay">Traffic counter delay after error</s>
+  <s name="AdvVpnServiceMaxConsecutivePreControlFailures">Max pre-control-port local startup retries</s>
+  <s name="AdvVpnServiceShutdownCommandGateTimeout">Shutdown in-flight command wait timeout</s>
   <s name="AdvVpnServiceDiscoveryFastWindow">Helper process fast-discovery window</s>
   <s name="AdvVpnServiceDiscoveryFastPollInterval">Helper process fast-discovery interval</s>
   <s name="AdvVpnServiceDiscoverySlowPollInterval">Helper process steady-discovery interval</s>
@@ -221,12 +223,15 @@
   <s name="AdvBridgeProviderRefreshConnectTimeout">Bridge list refresh connect timeout</s>
   <s name="AdvBridgeProviderRefreshRequestTimeout">Bridge list refresh total timeout</s>
 
+  <s name="AdvBridgeNameResolverMaxConcurrentLookups">Maximum concurrent encrypted bridge DNS lookups</s>
+
   <s name="AdvSessionEndpointsOnionMapRange">.onion virtual IPv4 map range</s>
 
   <s name="AdvSingBoxRunnerAdapterGoneTimeout">Previous virtual adapter removal timeout</s>
   <s name="AdvSingBoxRunnerAdapterUpTimeout">Virtual adapter startup timeout</s>
   <s name="AdvSingBoxRunnerAdapterPollInterval">Virtual adapter startup poll interval</s>
   <s name="AdvSingBoxRunnerAdapterAddressSettleDelay">Virtual adapter address settle delay</s>
+  <s name="AdvSingBoxRunnerMaxRecoveryAttempts">Maximum tunnel adapter recovery attempts</s>
 
   <s name="AdvSingBoxConfigBuilderTunIpv4">Tunnel IPv4 address (CIDR)</s>
   <s name="AdvSingBoxConfigBuilderTunIpv6">Tunnel IPv6 address (CIDR)</s>
@@ -237,8 +242,13 @@
   <s name="AdvEncryptedDnsTimeout">Encrypted DNS single-query timeout</s>
   <s name="AdvEncryptedDnsQueryRetryCount">Encrypted DNS retries per resolver</s>
   <s name="AdvEncryptedDnsTotalTimeout">Encrypted DNS total timeout per resolver</s>
+  <s name="AdvEncryptedDnsConnectTimeout">Encrypted DNS TCP connect timeout</s>
+  <s name="AdvEncryptedDnsUnhealthyResolverCooldown">Unhealthy DoH resolver cooldown</s>
+  <s name="AdvEncryptedDnsMaxCnameDepth">Encrypted DNS maximum CNAME chain depth</s>
 
   <s name="AdvNetworkProbeAdapterGonePollInterval">Adapter removal poll interval</s>
+
+  <s name="AdvWfpSessionTransactionTimeout">WFP firewall transaction timeout</s>
 
   <s name="AdvExitIpCheckerConnectTimeout">Exit IP check connect timeout</s>
   <s name="AdvExitIpCheckerRequestTimeout">Exit IP check total timeout</s>

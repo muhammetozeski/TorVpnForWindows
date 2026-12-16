@@ -9,6 +9,12 @@ using TorVpnForWindows.Config;
 namespace TorVpnForWindows.Core;
 
 /// <summary>
+/// Thrown when the configured pluggable-transport helper (<c>lyrebird.exe</c>) crashes or fails to launch,
+/// allowing immediate bundled fallback without penalizing the active bridge stage budget.
+/// </summary>
+public sealed class PluggableTransportFailureException(string message) : IOException(message);
+
+/// <summary>
 /// Owns the tor.exe process: writes its configuration, starts it, follows its bootstrap and keeps a
 /// control connection open for the lifetime of the session.
 /// </summary>
@@ -19,8 +25,14 @@ public sealed partial class TorRunner : IAsyncDisposable
     [ShowInUI(Min = 0.2, Max = 30, Order = 1)]
     public static TimeSpan BootstrapPollInterval = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// Tor emits 5% (<c>conn_pt</c>) and 10% (<c>conn_done_pt</c>) upon connecting to the local loopback
+    /// socket of <c>lyrebird.exe</c> BEFORE dialing any remote bridge; remote TLS/OR handshake completion
+    /// is 15% (<c>handshake_done</c>). Defaulting to 15 ensures dead PT bridges still fail fast once all
+    /// configured bridges report dial/OR errors.
+    /// </summary>
     [ShowInUI(Min = 1, Max = 100, UnitKey = nameof(Localization.Strings.AdvUnitPercent), Order = 2)]
-    public static int EarlyBridgeFailureMaxProgress = 10;
+    public static int EarlyBridgeFailureMaxProgress = 15;
 
     [ShowInUI(Min = 3, Max = 180, Order = 3)]
     public static TimeSpan ControlPortTimeout = TimeSpan.FromSeconds(30);
@@ -69,6 +81,7 @@ public sealed partial class TorRunner : IAsyncDisposable
     private readonly HashSet<int> _failedBridgeIndices = [];
     private IReadOnlyList<ConfiguredBridgeDescriptor> _bridgeDescriptors = [];
     private TaskCompletionSource<string>? _earlyBridgeFailure;
+    private TaskCompletionSource<string>? _fatalTransportFailure;
     private Binaries? _activeBinaries;
     private volatile bool _portBindFailed;
     private volatile bool _stateFileCorrupt;
@@ -85,7 +98,8 @@ public sealed partial class TorRunner : IAsyncDisposable
         Binaries binaries,
         CancellationToken cancellationToken,
         int fallbackAttempt = 0,
-        BridgeMode? explicitMode = null)
+        BridgeMode? explicitMode = null,
+        TimeSpan? dohLookupBudget = null)
     {
         _activeBinaries = binaries;
         ControlPortAuthenticated = false;
@@ -115,8 +129,27 @@ public sealed partial class TorRunner : IAsyncDisposable
             // Resolve bridge names over encrypted HTTPS first, filtering out any dead single front,
             // dead STUN helper, or dead custom bridge domain without exposing plaintext DNS or
             // discarding healthy sibling bridges.
-            var (usableLines, _) = await BridgeNameResolver.PrepareFilteredAsync(bridges.Lines, cancellationToken).ConfigureAwait(false);
-            bridges = bridges with { Lines = usableLines };
+            CancellationTokenSource? dohBudgetCts = null;
+            try
+            {
+                var dohToken = cancellationToken;
+                if (dohLookupBudget is { } maxDoh && maxDoh > TimeSpan.Zero)
+                {
+                    dohBudgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    dohBudgetCts.CancelAfter(maxDoh);
+                    dohToken = dohBudgetCts.Token;
+                }
+
+                var (usableLines, _) = await BridgeNameResolver.PrepareFilteredAsync(
+                    bridges.Lines,
+                    dohToken,
+                    outerCancellationToken: cancellationToken).ConfigureAwait(false);
+                bridges = bridges with { Lines = usableLines };
+            }
+            finally
+            {
+                dohBudgetCts?.Dispose();
+            }
         }
 
         BridgeLines = bridges.Lines;
@@ -126,6 +159,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             _bridgeDescriptors = descriptors;
             _failedBridgeIndices.Clear();
             _earlyBridgeFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _fatalTransportFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         // Allocate loopback ports immediately before launching tor.exe (after DoH lookups finish)
@@ -142,14 +176,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
 
         var torrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath, torTransportPath);
-        ExecuteResiliently(() =>
-        {
-            Directory.CreateDirectory(AppPaths.SessionDir);
-            var temp = AppPaths.TorRcFile + ".tmp";
-            File.WriteAllText(temp, torrc, new UTF8Encoding(false));
-            File.Move(temp, AppPaths.TorRcFile, overwrite: true);
-            return true;
-        }, static error => error is IOException or UnauthorizedAccessException);
+        AtomicFile.WriteAllText(AppPaths.TorRcFile, torrc);
 
         _portBindFailed = false;
         _stateFileCorrupt = false;
@@ -160,6 +187,11 @@ public sealed partial class TorRunner : IAsyncDisposable
             _suppressExitNotifications = true;
             await LaunchAndConnectControlAsync(torExe, cookiePath, cancellationToken).ConfigureAwait(false);
             _suppressExitNotifications = false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await StopAsync().ConfigureAwait(false);
+            throw;
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -201,18 +233,13 @@ public sealed partial class TorRunner : IAsyncDisposable
             TryDeleteStaleCookie(cookiePath);
             Endpoints = ResolveEndpoints(settings, forceDynamicPorts: _portBindFailed, rejectedPorts: _portBindFailed ? failedPorts : null);
             var freshTorrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath, torTransportPath);
-            ExecuteResiliently(() =>
-            {
-                var temp = AppPaths.TorRcFile + ".tmp";
-                File.WriteAllText(temp, freshTorrc, new UTF8Encoding(false));
-                File.Move(temp, AppPaths.TorRcFile, overwrite: true);
-                return true;
-            }, static error => error is IOException or UnauthorizedAccessException);
+            AtomicFile.WriteAllText(AppPaths.TorRcFile, freshTorrc);
 
             lock (_bridgeFailureGate)
             {
                 _failedBridgeIndices.Clear();
                 _earlyBridgeFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _fatalTransportFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             }
 
             _portBindFailed = false;
@@ -383,15 +410,28 @@ public sealed partial class TorRunner : IAsyncDisposable
             // Tor occasionally finishes without a final event reaching us; poll as a backstop
             // rather than waiting forever on an event that already fired.
             var earlyFailure = _earlyBridgeFailure?.Task;
+            var fatalTransport = _fatalTransportFailure?.Task;
             while (!completion.Task.IsCompleted)
             {
-                var finished = earlyFailure is not null
-                    ? await Task.WhenAny(completion.Task, earlyFailure, Task.Delay(BootstrapPollInterval, cancellationToken)).ConfigureAwait(false)
-                    : await Task.WhenAny(completion.Task, Task.Delay(BootstrapPollInterval, cancellationToken)).ConfigureAwait(false);
+                var waitTargets = new List<Task>(4)
+                {
+                    completion.Task,
+                    Task.Delay(BootstrapPollInterval, cancellationToken)
+                };
+                if (earlyFailure is not null) waitTargets.Add(earlyFailure);
+                if (fatalTransport is not null) waitTargets.Add(fatalTransport);
+
+                var finished = await Task.WhenAny(waitTargets).ConfigureAwait(false);
 
                 if (finished == completion.Task)
                 {
                     break;
+                }
+
+                if (fatalTransport is not null && finished == fatalTransport)
+                {
+                    var transportError = await fatalTransport.ConfigureAwait(false);
+                    throw new PluggableTransportFailureException(transportError);
                 }
 
                 if (earlyFailure is not null && finished == earlyFailure)
@@ -669,17 +709,22 @@ public sealed partial class TorRunner : IAsyncDisposable
             _stateFileCorrupt = true;
         }
 
-        if (e.Data.Contains("Managed proxy", StringComparison.OrdinalIgnoreCase) &&
-            (e.Data.Contains("has failed", StringComparison.OrdinalIgnoreCase) ||
-             e.Data.Contains("exited", StringComparison.OrdinalIgnoreCase) ||
-             e.Data.Contains("could not launch", StringComparison.OrdinalIgnoreCase) ||
-             e.Data.Contains("broken", StringComparison.OrdinalIgnoreCase)))
+        if ((e.Data.Contains("Managed proxy", StringComparison.OrdinalIgnoreCase) &&
+             (e.Data.Contains("has failed", StringComparison.OrdinalIgnoreCase) ||
+              e.Data.Contains("exited", StringComparison.OrdinalIgnoreCase) ||
+              e.Data.Contains("could not launch", StringComparison.OrdinalIgnoreCase) ||
+              e.Data.Contains("broken", StringComparison.OrdinalIgnoreCase))) ||
+            e.Data.Contains("Failed to spawn background process", StringComparison.OrdinalIgnoreCase))
         {
             _pathLyrebirdFailed = true;
             if (_activeBinaries?.Lyrebird is { Source: BinarySource.SystemPath } pathLyrebird)
             {
                 Binaries.MarkFaulty(pathLyrebird);
-                _earlyBridgeFailure?.TrySetResult("System PATH pluggable transport failed; falling back to bundled transport.");
+                _fatalTransportFailure?.TrySetResult("System PATH pluggable transport failed; falling back to bundled transport.");
+            }
+            else
+            {
+                _fatalTransportFailure?.TrySetResult($"Pluggable transport helper failed during bootstrap: {e.Data}");
             }
         }
 
@@ -798,6 +843,32 @@ public sealed partial class TorRunner : IAsyncDisposable
                     {
                         hasMultiFronts = true;
                     }
+                    else
+                    {
+                        var pipe = val.IndexOf('|');
+                        var targetUrlText = pipe >= 0 ? val[..pipe] : val;
+                        if (Uri.TryCreate(targetUrlText, UriKind.Absolute, out var targetUrl) &&
+                            !string.IsNullOrWhiteSpace(targetUrl.Host))
+                        {
+                            var defaultPort = targetUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ? 80 : 443;
+                            var port = targetUrl.IsDefaultPort ? defaultPort : targetUrl.Port;
+                            var hostFormatted = targetUrl.HostNameType == UriHostNameType.IPv6 && !targetUrl.Host.StartsWith('[')
+                                ? $"[{targetUrl.Host}]"
+                                : targetUrl.Host;
+                            urlEndpoints.Add($"{hostFormatted}:{port}");
+                            urlHosts.Add(targetUrl.Host.Trim('[', ']'));
+                        }
+
+                        if (pipe >= 0 && pipe + 1 < val.Length)
+                        {
+                            var singleFront = val[(pipe + 1)..].Trim().Trim('[', ']');
+                            if (singleFront.Length > 0)
+                            {
+                                urlEndpoints.Add($"{singleFront}:443");
+                                urlHosts.Add(singleFront);
+                            }
+                        }
+                    }
                 }
                 else if ((token.StartsWith("fronts=", StringComparison.OrdinalIgnoreCase) ||
                           token.StartsWith("front=", StringComparison.OrdinalIgnoreCase)) &&
@@ -894,14 +965,18 @@ public sealed partial class TorRunner : IAsyncDisposable
 
     private static string ExtractHostPart(string endpoint)
     {
+        if (NetworkProbe.TrySplitHostPort(endpoint, out var parsedHost, out _))
+        {
+            return parsedHost;
+        }
+
         if (endpoint.StartsWith('['))
         {
             var close = endpoint.IndexOf(']');
             return close > 1 ? endpoint[1..close] : string.Empty;
         }
 
-        var colon = endpoint.LastIndexOf(':');
-        return colon > 0 ? endpoint[..colon] : endpoint;
+        return endpoint;
     }
 
     public static string? TryExtractFailedBridgeKey(string line)

@@ -276,7 +276,7 @@ public static partial class Logger
         try
         {
             Directory.CreateDirectory(AppPaths.LogDir);
-            File.AppendAllText(Path.Combine(AppPaths.LogDir, "emergency.log"), text, Encoding.UTF8);
+            File.AppendAllText(AppPaths.EmergencyLogFile, text, Encoding.UTF8);
         }
         catch
         {

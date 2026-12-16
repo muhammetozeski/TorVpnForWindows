@@ -188,20 +188,12 @@ public static class EntryNodeChecker
 
     private static bool TryHostOf(string address, out string host)
     {
-        host = string.Empty;
-
-        // [IPv6]:port, IPv4:port, or a transport name with no address at all.
-        if (address.StartsWith('['))
+        if (NetworkProbe.TrySplitHostPort(address, out host, out _))
         {
-            var close = address.IndexOf(']');
-            host = close > 0 ? address[1..close] : string.Empty;
-        }
-        else
-        {
-            var colon = address.LastIndexOf(':');
-            host = colon > 0 ? address[..colon] : address;
+            return IPAddress.TryParse(host, out _);
         }
 
+        host = address.Trim().Trim('[', ']');
         return IPAddress.TryParse(host, out _);
     }
 }

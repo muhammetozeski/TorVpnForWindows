@@ -22,8 +22,7 @@ public static class PortableDataMigration
                 CopyFile(file, Path.Combine(AppPaths.UserData, Path.GetFileName(file)));
             }
             CopyTree(Path.Combine(AppPaths.LegacyRoot, "tor-data"), AppPaths.TorData);
-            CopyFile(Path.Combine(AppPaths.LegacyRoot, "bridges-cache.json"),
-                Path.Combine(AppPaths.UserCache, "bridges-cache.json"));
+            CopyFile(Path.Combine(AppPaths.LegacyRoot, "bridges-cache.json"), AppPaths.BridgesCacheFile);
             CopyFile(Path.Combine(AppPaths.LegacyRoot, "session", "children.json"), AppPaths.ChildProcessFile);
 
             Directory.CreateDirectory(AppPaths.UserData);

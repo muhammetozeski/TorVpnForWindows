@@ -16,8 +16,19 @@ $publish = Join-Path $PSScriptRoot 'publish'
 $stage = (& NewTemp TorVpnPublish | Select-Object -Last 1).Trim()
 $signing = 'C:\E\kp\aaBenimProgramlarim\Imza'
 $destination = 'C:\E\kp\aaBenimProgramlarim\TorVpnForWindows\TorVpnForWindows.exe'
-if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'AppData\Tools\tor\tor.exe'))) {
-    throw 'Bundled tools are missing. Run PrepareTools.ps1 first.'
+$requiredTools = @(
+    'AppData\Tools\tor\tor.exe',
+    'AppData\Tools\tor\pluggable_transports\lyrebird.exe',
+    'AppData\Tools\tor\data\geoip',
+    'AppData\Tools\tor\data\geoip6',
+    'AppData\Tools\sing-box\sing-box.exe',
+    'AppData\Tools\sing-box\wintun.dll'
+)
+foreach ($relTool in $requiredTools) {
+    $fullTool = Join-Path $PSScriptRoot $relTool
+    if (-not (Test-Path -LiteralPath $fullTool) -or (Get-Item -LiteralPath $fullTool).Length -le 0) {
+        throw "Bundled tool missing or empty ($relTool). Run PrepareTools.ps1 first."
+    }
 }
 if (Test-Path -LiteralPath $publish) {
     $resolved = (Resolve-Path -LiteralPath $publish).Path

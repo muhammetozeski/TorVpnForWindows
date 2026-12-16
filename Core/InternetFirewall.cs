@@ -21,8 +21,8 @@ namespace TorVpnForWindows.Core;
 public sealed class InternetFirewall : IDisposable
 {
     const bool IsLogEnabled = true;
-    private const ushort DnsPort = 53;
-    private const ushort HttpsPort = 443;
+    private const ushort DnsPort = WfpSession.PortDns;
+    private const ushort HttpsPort = EncryptedDns.DefaultHttpsPort;
 
     // Inside the firewall's own sublayer. Every permit outranks the blocks.
     private const byte WeightBlock = 1;
@@ -90,7 +90,10 @@ public sealed class InternetFirewall : IDisposable
 
                     try
                     {
-                        AddPermit(_session, spelling, "tunnel process");
+                        if (!AddPermit(_session, spelling, "tunnel process"))
+                        {
+                            _permittedInSession.Remove(spelling);
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -257,9 +260,9 @@ public sealed class InternetFirewall : IDisposable
 
         foreach (var entry in entries)
         {
-            if (sessionPermitted.Add(entry))
+            if (!sessionPermitted.Contains(entry) && AddPermit(session, entry, "white list"))
             {
-                AddPermit(session, entry, "white list");
+                sessionPermitted.Add(entry);
             }
         }
     }
@@ -270,17 +273,18 @@ public sealed class InternetFirewall : IDisposable
         session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermit, "permit IPv6 loopback", WfpSession.Loopback());
     }
 
-    private static void AddPermit(WfpSession session, string path, string reason)
+    private static bool AddPermit(WfpSession session, string path, string reason)
     {
         using var appId = WfpSession.AppId.For(path);
         if (appId is null)
         {
-            return;
+            return false;
         }
 
         var name = Path.GetFileName(path);
         session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionPermit, WeightPermit, $"permit {name}, {reason} (IPv4)", appId.Condition);
         session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermit, $"permit {name}, {reason} (IPv6)", appId.Condition);
+        return true;
     }
 
     public void Dispose()

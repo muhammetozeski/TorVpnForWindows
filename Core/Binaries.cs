@@ -122,7 +122,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 ?? throw new InvalidDataException("The application does not contain its distributed tools.");
             string digest = Convert.ToHexString(SHA256.HashData(payload));
             payload.Position = 0;
-            string stamp = Path.Combine(AppPaths.AppCache, "tools.sha256");
+            string stamp = AppPaths.ToolsStampFile;
             if (RequiredFilesPresent() && File.Exists(stamp))
             {
                 var existingStamp = ExecuteResiliently(
@@ -154,7 +154,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                     try
                     {
                         entry.ExtractToFile(temporary, overwrite: true);
-                        ClearReadOnlyIfPresent(destination);
+                        AtomicFile.ClearReadOnlyIfPresent(destination);
                         File.Move(temporary, destination, overwrite: true);
                         return true;
                     }
@@ -162,17 +162,10 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                     {
                         try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
                     }
-                }, error => error is IOException or UnauthorizedAccessException);
+                }, AtomicFile.IsSharingOrAccessCollision);
             }
             if (!RequiredFilesPresent()) throw new InvalidDataException("Embedded tools are incomplete.");
-            ExecuteResiliently(() =>
-            {
-                Directory.CreateDirectory(AppPaths.AppCache);
-                var tempStamp = stamp + ".tmp";
-                File.WriteAllText(tempStamp, digest);
-                File.Move(tempStamp, stamp, overwrite: true);
-                return true;
-            }, static error => error is IOException or UnauthorizedAccessException);
+            AtomicFile.WriteAllText(stamp, digest);
             Extracted = true;
             Log($"Embedded tools prepared at {AppPaths.Runtime}", isRun: IsLogEnabled);
         }
@@ -203,20 +196,6 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         {
             return false;
         }
-    }
-
-    private static void ClearReadOnlyIfPresent(string path)
-    {
-        try
-        {
-            if (!File.Exists(path)) return;
-            var attributes = File.GetAttributes(path);
-            if ((attributes & FileAttributes.ReadOnly) != 0)
-            {
-                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
-            }
-        }
-        catch { }
     }
 
     /// <summary>Registers an additional infrastructure executable spelling (such as a space-free PT alias).</summary>
@@ -276,7 +255,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
 
     /// <summary>Checks the required tools/data exist and are non-empty before trusting an extraction stamp.</summary>
     static bool RequiredFilesPresent() => new[] { AppPaths.BundledTorExe, AppPaths.BundledLyrebirdExe,
-        AppPaths.BundledSingBoxExe, System.IO.Path.Combine(System.IO.Path.GetDirectoryName(AppPaths.BundledSingBoxExe)!, "wintun.dll"),
+        AppPaths.BundledSingBoxExe, AppPaths.BundledWintunDll,
         AppPaths.GeoIpFile, AppPaths.GeoIpV6File }.All(static path =>
         {
             try { return File.Exists(path) && new FileInfo(path).Length > 0; }
@@ -313,8 +292,17 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         {
             var path = ExecutablePaths.Canonicalize(reported);
             if (path is null) continue;
+            bool isNew;
             lock (RuntimeGate)
-                if (RuntimePaths.Add(path)) added.Add(path);
+            {
+                isNew = RuntimePaths.Add(path);
+            }
+
+            if (isNew)
+            {
+                added.Add(path);
+                InfrastructurePathRegistered?.Invoke(path);
+            }
         }
         return added;
     }
@@ -474,6 +462,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             var startInfo = new ProcessStartInfo
             {
                 FileName = executablePath,
+                WorkingDirectory = Path.GetDirectoryName(executablePath) ?? AppPaths.Root,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -493,12 +482,14 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 return null;
             }
 
-            using var timeout = new CancellationTokenSource(VersionProbeTimeout);
+            var probeTimeoutMs = (int)Math.Clamp(VersionProbeTimeout.TotalMilliseconds, 1000, 60000);
+            using var timeout = new CancellationTokenSource(probeTimeoutMs);
             var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
             var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
 
-            if (!process.WaitForExit((int)Math.Clamp(VersionProbeTimeout.TotalMilliseconds, 500, 120000)))
+            if (!process.WaitForExit(probeTimeoutMs))
             {
+                try { timeout.Cancel(); } catch { }
                 try
                 {
                     process.Kill(entireProcessTree: true);
@@ -508,11 +499,15 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                     Log($"Could not stop the hung version probe for {executablePath}", ex, isRun: IsLogEnabled);
                 }
 
+                _ = stdout.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                _ = stderr.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                 return null;
             }
 
             if (process.ExitCode != 0)
             {
+                _ = stdout.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                _ = stderr.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                 return null;
             }
 

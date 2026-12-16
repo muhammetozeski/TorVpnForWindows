@@ -110,7 +110,8 @@ simultaneous-connection minimization (`fMinimizeConnections = 0`, `fSoftDisconne
 so Windows neither resets the Wi-Fi driver (`WLAN-AutoConfig` Event 4003) during bootstrap nor
 soft-disconnects auto-connected Wi-Fi (`WLAN-AutoConfig` Event 8003) when the Wintun adapter comes
 online. Original registry settings are snapshotted to `AppCache\session\connectivity-guard.json` and
-restored on disconnect, exit, or the next startup after an unexpected termination.
+restored on disconnect, application exit, Windows logoff/shutdown (`SessionEnding` and
+`SystemEvents.SessionEnding`), or the next startup after an unexpected power loss.
 
 ## VirtualBox, or something similar, breaks while connected
 

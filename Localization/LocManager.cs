@@ -45,8 +45,12 @@ internal static class LocManager
                 var found = Directory.GetFiles(Folder, "lang.*.xml")
                     .Select(file =>
                     {
-                        var parts = Path.GetFileName(file).Split('.');
-                        var code = parts.Length > 1 ? parts[1] : "??";
+                        var fileName = Path.GetFileName(file);
+                        var code = fileName.StartsWith("lang.", StringComparison.OrdinalIgnoreCase) &&
+                                   fileName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase) &&
+                                   fileName.Length > 9
+                            ? fileName[5..^4]
+                            : "??";
                         var name = code.ToUpperInvariant();
 
                         try
@@ -252,6 +256,10 @@ internal static class LocManager
                 {
                     ReadInto(path);
                 }
+                else if (string.Equals(language, "en", StringComparison.OrdinalIgnoreCase) && TryReadEmbeddedEnglish())
+                {
+                    Log("Loaded embedded English localization fallback because UserData\\lang.en.xml is absent.", isRun: IsLogEnabled);
+                }
                 else
                 {
                     Log($"Language file not found: {path}; keeping the Turkish defaults.", isRun: IsLogEnabled);
@@ -343,11 +351,27 @@ internal static class LocManager
         }
     }
 
-    private static void SaveDocumentAtomically(XDocument doc, string path)
+    private static void SaveDocumentAtomically(XDocument doc, string path) =>
+        AtomicFile.WriteAllText(path, doc.ToString());
+
+    private static bool TryReadEmbeddedEnglish()
     {
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, doc.ToString(), new UTF8Encoding(false));
-        File.Move(temp, path, overwrite: true);
+        try
+        {
+            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EnglishResource);
+            if (stream is null)
+            {
+                return false;
+            }
+
+            var doc = XDocument.Load(stream);
+            _ = ApplyDocumentToStrings(doc, EnglishResource);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>Reflection-loads values from an XML file over the matching fields.</summary>

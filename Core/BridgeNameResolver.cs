@@ -33,8 +33,18 @@ public sealed class BridgeDnsResolutionException(string message) : IOException(m
 public static partial class BridgeNameResolver
 {
     const bool IsLogEnabled = true;
-    private const string BlockStart = "# Tor VPN for Windows - begin (removed automatically)";
-    private const string BlockEnd = "# Tor VPN for Windows - end";
+
+    [ShowInUI(Min = 1, Max = 16, Order = 1)]
+    public static int MaxConcurrentLookups = 4;
+
+    private static readonly Lock HostsGate = new();
+
+    // Neutral markers containing zero "Tor" tokens so corporate endpoint/EDR hosts-file scanners
+    // cannot infer Tor usage whilelegacy markers from <= v2.1.2 are still cleaned automatically.
+    private const string BlockStart = "# Managed routing cache - begin (removed automatically)";
+    private const string BlockEnd = "# Managed routing cache - end";
+    private const string LegacyBlockStartPrefix = "# Tor VPN for Windows - begin";
+    private const string LegacyBlockEndPrefix = "# Tor VPN for Windows - end";
 
     private static string HostsFile => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.System),
@@ -53,6 +63,11 @@ public static partial class BridgeNameResolver
 
         foreach (var line in bridgeLines)
         {
+            if (TryExtractPositionalBridgeEndpoint(line, out var positionalHost, out _, out _, out _))
+            {
+                Add(names, positionalHost);
+            }
+
             foreach (Match match in FrontArgument().Matches(line))
             {
                 foreach (var name in match.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
@@ -114,7 +129,8 @@ public static partial class BridgeNameResolver
 
     public static async Task<(IReadOnlyList<string> UsableLines, int ResolvedHostCount)> PrepareFilteredAsync(
         IReadOnlyList<string> bridgeLines,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        CancellationToken outerCancellationToken = default)
     {
         var names = HostnamesIn(bridgeLines);
         if (names.Count == 0)
@@ -122,31 +138,43 @@ public static partial class BridgeNameResolver
             return (bridgeLines, 0);
         }
 
-        var resolvedConcurrent = new System.Collections.Concurrent.ConcurrentDictionary<string, System.Net.IPAddress>(StringComparer.OrdinalIgnoreCase);
-        using var concurrency = new SemaphoreSlim(4, 4);
-        var lookupTasks = names.Select(async name =>
-        {
-            await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var addresses = await EncryptedDns.ResolveAsync(name, cancellationToken).ConfigureAwait(false);
-                if (addresses.Count > 0)
-                {
-                    resolvedConcurrent[name] = addresses[0];
-                }
-                else
-                {
-                    Log($"Encrypted DNS could not resolve bridge host '{name}'; filtering affected bridge entries without plaintext fallback", isRun: IsLogEnabled);
-                }
-            }
-            finally
-            {
-                concurrency.Release();
-            }
-        });
+        var resolvedConcurrent = new System.Collections.Concurrent.ConcurrentDictionary<string, IReadOnlyList<System.Net.IPAddress>>(StringComparer.OrdinalIgnoreCase);
+        var maxParallel = Math.Clamp(MaxConcurrentLookups, 1, 16);
+        using var concurrency = new SemaphoreSlim(maxParallel, maxParallel);
 
-        await Task.WhenAll(lookupTasks).ConfigureAwait(false);
-        return FilterAndWriteResolvedBridges(bridgeLines, resolvedConcurrent);
+        try
+        {
+            var lookupTasks = names.Select(async name =>
+            {
+                await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    var addresses = await EncryptedDns.ResolveAllFamiliesAsync(name, cancellationToken).ConfigureAwait(false);
+                    if (addresses.Count > 0)
+                    {
+                        resolvedConcurrent[name] = addresses;
+                    }
+                    else
+                    {
+                        Log($"Encrypted DNS could not resolve bridge host '{name}'; filtering affected bridge entries without plaintext fallback", isRun: IsLogEnabled);
+                    }
+                }
+                finally
+                {
+                    concurrency.Release();
+                }
+            });
+
+            await Task.WhenAll(lookupTasks).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (outerCancellationToken.CanBeCanceled && !outerCancellationToken.IsCancellationRequested)
+        {
+            // DoH budget expired before all names finished: continue with any already-resolved hosts
+            // if they yield usable bridges; otherwise FilterAndWriteResolvedBridgesMulti throws BridgeDnsResolutionException.
+            Log("Encrypted DNS stage budget expired during bridge lookup; evaluating partially resolved hosts without plaintext fallback", isRun: IsLogEnabled);
+        }
+
+        return FilterAndWriteResolvedBridgesMulti(bridgeLines, resolvedConcurrent);
     }
 
     /// <summary>
@@ -157,6 +185,20 @@ public static partial class BridgeNameResolver
     public static (IReadOnlyList<string> UsableLines, int ResolvedHostCount) FilterAndWriteResolvedBridges(
         IReadOnlyList<string> bridgeLines,
         IReadOnlyDictionary<string, System.Net.IPAddress> resolvedMap,
+        Func<IReadOnlyList<(string Name, System.Net.IPAddress Address)>, bool>? hostsWriter = null)
+    {
+        var multiMap = new Dictionary<string, IReadOnlyList<System.Net.IPAddress>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in resolvedMap)
+        {
+            multiMap[key] = [value];
+        }
+
+        return FilterAndWriteResolvedBridgesMulti(bridgeLines, multiMap, hostsWriter);
+    }
+
+    public static (IReadOnlyList<string> UsableLines, int ResolvedHostCount) FilterAndWriteResolvedBridgesMulti(
+        IReadOnlyList<string> bridgeLines,
+        IReadOnlyDictionary<string, IReadOnlyList<System.Net.IPAddress>> resolvedMap,
         Func<IReadOnlyList<(string Name, System.Net.IPAddress Address)>, bool>? hostsWriter = null)
     {
         var writer = hostsWriter ?? Write;
@@ -181,7 +223,7 @@ public static partial class BridgeNameResolver
             }
 
             var remainingNames = HostnamesIn([sanitized]);
-            if (remainingNames.Any(n => !resolvedMap.ContainsKey(n)))
+            if (remainingNames.Any(n => !HasResolvedAddresses(resolvedMap, n)))
             {
                 Log($"Dropping bridge line because host(s) remained unresolved: {rawLine}", isRun: IsLogEnabled);
                 continue;
@@ -205,10 +247,21 @@ public static partial class BridgeNameResolver
             return (usableLines, 0);
         }
 
-        var entries = requiredNames
-            .Where(resolvedMap.ContainsKey)
-            .Select(n => (Name: n, Address: resolvedMap[n]))
-            .ToList();
+        var entries = new List<(string Name, System.Net.IPAddress Address)>(requiredNames.Count * 2);
+        var mappedHostCount = 0;
+        foreach (var name in requiredNames)
+        {
+            if (!resolvedMap.TryGetValue(name, out var addresses) || addresses.Count == 0)
+            {
+                continue;
+            }
+
+            mappedHostCount++;
+            foreach (var addr in addresses)
+            {
+                entries.Add((name, addr));
+            }
+        }
 
         if (!writer(entries))
         {
@@ -222,15 +275,20 @@ public static partial class BridgeNameResolver
         }
 
         Log(
-            $"Resolved {entries.Count} bridge name(s) over encrypted DNS ({usableLines.Count}/{bridgeLines.Count} bridge line(s) usable): " +
+            $"Resolved {mappedHostCount} bridge name(s) ({entries.Count} address record(s)) over encrypted DNS ({usableLines.Count}/{bridgeLines.Count} bridge line(s) usable): " +
             string.Join(", ", entries.Select(e => $"{e.Name} -> {e.Address}")), isRun: IsLogEnabled);
 
-        return (usableLines, entries.Count);
+        return (usableLines, mappedHostCount);
     }
+
+    private static bool HasResolvedAddresses(
+        IReadOnlyDictionary<string, IReadOnlyList<System.Net.IPAddress>> resolvedMap,
+        string hostname) =>
+        resolvedMap.TryGetValue(hostname, out var list) && list is { Count: > 0 };
 
     private static string? SanitizeLineForResolvedHosts(
         string line,
-        IReadOnlyDictionary<string, System.Net.IPAddress> resolvedMap)
+        IReadOnlyDictionary<string, IReadOnlyList<System.Net.IPAddress>> resolvedMap)
     {
         bool IsUsableHost(string? candidate)
         {
@@ -247,11 +305,30 @@ public static partial class BridgeNameResolver
 
             // Never treat single-label hostnames as safe to pass unmapped: Windows would query
             // corporate DNS / LLMNR / NetBIOS in plaintext. Every non-IP hostname must be resolved.
-            return resolvedMap.ContainsKey(trimmed);
+            return HasResolvedAddresses(resolvedMap, trimmed);
+        }
+
+        var workingLine = Config.BridgeProvider.StripBridgeDirective(line);
+
+        // Tor's Bridge directive requires a numeric IP literal in the positional [transport] <addr>:<port>
+        // slot. Rewrite any resolved hostname in that positional slot directly to its resolved IP literal.
+        if (TryExtractPositionalBridgeEndpoint(workingLine, out var positionalHost, out var positionalPort, out var tokenIndex, out var tokens) &&
+            !System.Net.IPAddress.TryParse(positionalHost, out _))
+        {
+            if (!resolvedMap.TryGetValue(positionalHost, out var resolvedList) || resolvedList.Count == 0)
+            {
+                return null;
+            }
+
+            var chosenIp = resolvedList[0];
+            tokens[tokenIndex] = chosenIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                ? $"[{chosenIp}]:{positionalPort}"
+                : $"{chosenIp}:{positionalPort}";
+            workingLine = string.Join(' ', tokens);
         }
 
         var failed = false;
-        var current = FrontArgument().Replace(line, match =>
+        var current = FrontArgument().Replace(workingLine, match =>
         {
             var key = match.Value[..match.Value.IndexOf('=')];
             var kept = match.Groups[1].Value
@@ -353,96 +430,95 @@ public static partial class BridgeNameResolver
     /// <summary>Takes the block back out. Safe to call when there is none.</summary>
     public static void Clear()
     {
-        try
+        lock (HostsGate)
         {
-            if (!File.Exists(HostsFile))
+            try
             {
-                return;
-            }
-
-            var removedAny = ExecuteResiliently(() =>
-            {
-                var kept = LinesWithoutBlock(File.ReadAllLines(HostsFile), out var removed);
-                if (!removed)
+                if (!File.Exists(HostsFile))
                 {
-                    return false;
+                    return;
                 }
 
-                ClearReadOnlyIfSet(HostsFile);
-                File.WriteAllLines(HostsFile, kept, new UTF8Encoding(false));
-                return true;
-            }, static error => error is IOException or UnauthorizedAccessException);
+                var removedAny = ExecuteResiliently(() =>
+                {
+                    var kept = LinesWithoutBlock(File.ReadAllLines(HostsFile), out var removed);
+                    if (!removed)
+                    {
+                        return false;
+                    }
 
-            if (removedAny)
-            {
-                Log("Removed the bridge name entries from the hosts file", isRun: IsLogEnabled);
+                    AtomicFile.ClearReadOnlyIfPresent(HostsFile);
+                    File.WriteAllLines(HostsFile, kept, new UTF8Encoding(false));
+                    return true;
+                }, AtomicFile.IsSharingOrAccessCollision);
+
+                if (removedAny)
+                {
+                    Log("Removed the bridge name entries from the hosts file", isRun: IsLogEnabled);
+                }
             }
-        }
-        catch (Exception ex)
-        {
-            Log("Could not clean the hosts file", ex, isRun: IsLogEnabled);
+            catch (Exception ex)
+            {
+                Log("Could not clean the hosts file", ex, isRun: IsLogEnabled);
+            }
         }
     }
 
     private static bool Write(IReadOnlyList<(string Name, System.Net.IPAddress Address)> entries)
     {
-        try
+        lock (HostsGate)
         {
-            return ExecuteResiliently(() =>
+            try
             {
-                var existing = File.Exists(HostsFile)
-                    ? LinesWithoutBlock(File.ReadAllLines(HostsFile), out _)
-                    : [];
-
-                var lines = new List<string>(existing);
-
-                // A file that does not end with a blank line would otherwise join the marker onto
-                // somebody else's entry.
-                if (lines.Count > 0 && !string.IsNullOrWhiteSpace(lines[^1]))
+                return ExecuteResiliently(() =>
                 {
-                    lines.Add(string.Empty);
-                }
+                    var existing = File.Exists(HostsFile)
+                        ? LinesWithoutBlock(File.ReadAllLines(HostsFile), out _)
+                        : [];
 
-                lines.Add(BlockStart);
+                    var lines = new List<string>(existing);
 
-                foreach (var (name, address) in entries)
-                {
-                    lines.Add($"{address} {name}");
-                }
+                    // A file that does not end with a blank line would otherwise join the marker onto
+                    // somebody else's entry.
+                    if (lines.Count > 0 && !string.IsNullOrWhiteSpace(lines[^1]))
+                    {
+                        lines.Add(string.Empty);
+                    }
 
-                lines.Add(BlockEnd);
+                    lines.Add(BlockStart);
 
-                ClearReadOnlyIfSet(HostsFile);
-                File.WriteAllLines(HostsFile, lines, new UTF8Encoding(false));
-                return true;
-            }, static error => error is IOException or UnauthorizedAccessException);
-        }
-        catch (Exception ex)
-        {
-            Log("Could not write the bridge names to the hosts file", ex, isRun: IsLogEnabled);
-            return false;
+                    foreach (var (name, address) in entries)
+                    {
+                        lines.Add($"{address} {name}");
+                    }
+
+                    lines.Add(BlockEnd);
+
+                    AtomicFile.ClearReadOnlyIfPresent(HostsFile);
+                    File.WriteAllLines(HostsFile, lines, new UTF8Encoding(false));
+                    return true;
+                }, AtomicFile.IsSharingOrAccessCollision);
+            }
+            catch (Exception ex)
+            {
+                Log("Could not write the bridge names to the hosts file", ex, isRun: IsLogEnabled);
+                return false;
+            }
         }
     }
 
-    private static void ClearReadOnlyIfSet(string path)
+    private static bool IsManagedBlockStart(string line)
     {
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return;
-            }
+        var trimmed = line.TrimStart();
+        return trimmed.StartsWith(BlockStart, StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith(LegacyBlockStartPrefix, StringComparison.OrdinalIgnoreCase);
+    }
 
-            var attributes = File.GetAttributes(path);
-            if ((attributes & FileAttributes.ReadOnly) != 0)
-            {
-                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
-            }
-        }
-        catch
-        {
-            // Let the subsequent write report any real permission error.
-        }
+    private static bool IsManagedBlockEnd(string line)
+    {
+        var trimmed = line.TrimStart();
+        return trimmed.StartsWith(BlockEnd, StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith(LegacyBlockEndPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
     private static List<string> LinesWithoutBlock(IReadOnlyList<string> lines, out bool removed)
@@ -455,14 +531,14 @@ public static partial class BridgeNameResolver
         for (var i = 0; i < lines.Count; i++)
         {
             var line = lines[i];
-            if (!inside && line.TrimStart().StartsWith(BlockStart, StringComparison.OrdinalIgnoreCase))
+            if (!inside && IsManagedBlockStart(line))
             {
                 inside = true;
                 removed = true;
                 hasClosingMarker = false;
                 for (var j = i + 1; j < lines.Count; j++)
                 {
-                    if (lines[j].TrimStart().StartsWith(BlockEnd, StringComparison.OrdinalIgnoreCase))
+                    if (IsManagedBlockEnd(lines[j]))
                     {
                         hasClosingMarker = true;
                         break;
@@ -474,7 +550,7 @@ public static partial class BridgeNameResolver
 
             if (inside)
             {
-                if (line.TrimStart().StartsWith(BlockEnd, StringComparison.OrdinalIgnoreCase))
+                if (IsManagedBlockEnd(line))
                 {
                     inside = false;
                     continue;
@@ -532,6 +608,11 @@ public static partial class BridgeNameResolver
             candidate = candidate[..query];
         }
 
+        if (NetworkProbe.TrySplitHostPort(candidate, out host, out _))
+        {
+            return true;
+        }
+
         if (candidate.StartsWith('['))
         {
             var close = candidate.IndexOf(']');
@@ -544,16 +625,48 @@ public static partial class BridgeNameResolver
             return false;
         }
 
-        var firstColon = candidate.IndexOf(':');
-        var lastColon = candidate.LastIndexOf(':');
-        if (firstColon > 0 && firstColon == lastColon)
-        {
-            host = candidate[..firstColon];
-            return host.Length > 0;
-        }
-
         host = candidate;
         return host.Length > 0;
+    }
+
+    private static bool TryExtractPositionalBridgeEndpoint(
+        string rawLine,
+        out string host,
+        out int port,
+        out int endpointTokenIndex,
+        out string[] tokens)
+    {
+        host = string.Empty;
+        port = 0;
+        endpointTokenIndex = -1;
+        var clean = Config.BridgeProvider.StripBridgeDirective(rawLine);
+        if (clean.Length == 0 || clean.StartsWith('#'))
+        {
+            tokens = [];
+            return false;
+        }
+
+        tokens = clean.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0)
+        {
+            return false;
+        }
+
+        if (NetworkProbe.TrySplitHostPort(tokens[0], out host, out port))
+        {
+            endpointTokenIndex = 0;
+            return true;
+        }
+
+        if (tokens.Length >= 2 &&
+            !tokens[0].Contains('=') &&
+            NetworkProbe.TrySplitHostPort(tokens[1], out host, out port))
+        {
+            endpointTokenIndex = 1;
+            return true;
+        }
+
+        return false;
     }
 
     private static void Add(HashSet<string> names, string? candidate)
@@ -587,7 +700,7 @@ public static partial class BridgeNameResolver
     [GeneratedRegex(@"\btargets=([^\s]+)", RegexOptions.IgnoreCase)]
     private static partial Regex TargetsArgument();
 
-    [GeneratedRegex(@"\burl=([^\s]+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:url|ampcache|sqsqueue)=([^\s]+)", RegexOptions.IgnoreCase)]
     private static partial Regex UrlArgument();
 
     [GeneratedRegex(@"\bice=([^\s]+)", RegexOptions.IgnoreCase)]

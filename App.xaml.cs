@@ -13,16 +13,18 @@ public partial class App : Application
 
     [ShowInUI(Min = 2, Max = 120, Order = 1)]
     public static TimeSpan ExitShutdownTimeout = TimeSpan.FromSeconds(15);
-    private const string ActivationPipeName = AppConstants.Id + ".SingleInstance.Activate";
+    private const string ActivationPipeName = AppConstants.ActivationPipeName;
     private Mutex? _singleInstance;
+    private EventWaitHandle? _shuttingDownEvent;
     private CancellationTokenSource? _activationListenerCts;
     private Task? _activationListenerTask;
     private readonly Lock _activationGate = new();
-    private string[]? _pendingForwardedArgs;
+    private readonly Queue<string[]> _pendingForwardedArgs = new();
     private AppSettings? _activeSettings;
     private MainWindow? _activeWindow;
     private VpnService? _vpn;
     private int _dispatcherErrorActive;
+    private int _shutdownCleanupCompleted;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -32,6 +34,8 @@ public partial class App : Application
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        SessionEnding += OnSessionEnding;
+        Microsoft.Win32.SystemEvents.SessionEnding += OnSystemSessionEnding;
 
         try
         {
@@ -56,13 +60,31 @@ public partial class App : Application
         }
         if (!ClaimSingleInstance())
         {
-            if (!TrySignalExistingInstance(args))
+            if (TrySignalExistingInstance(args))
             {
-                MessageBox.Show(Strings.ErrorAlreadyRunning, Strings.AppTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                Shutdown(0);
+                return;
             }
 
-            Shutdown(0);
-            return;
+            // If the existing instance is actively inside OnExit (activation pipe closed while
+            // tearing down routes/adapters), wait for its mutex release instead of popping up
+            // ErrorAlreadyRunning and leaving zero instances running.
+            if (!WaitForShuttingDownInstanceAndClaim())
+            {
+                MessageBox.Show(Strings.ErrorAlreadyRunning, Strings.AppTitle, MessageBoxButton.OK, MessageBoxImage.Information);
+                Shutdown(0);
+                return;
+            }
+        }
+
+        try
+        {
+            _shuttingDownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, AppConstants.ShutdownEventName);
+            _shuttingDownEvent.Reset();
+        }
+        catch
+        {
+            // Non-critical cross-instance teardown hint.
         }
 
         StartActivationListener();
@@ -137,10 +159,6 @@ public partial class App : Application
         if (settings.Values.StartMinimized && settings.Values.MinimizeToTray)
         {
             // Stay hidden in the system tray without flashing a top-level window at startup.
-            if (request.Connect || settings.Values.AutoConnect)
-            {
-                _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
-            }
         }
         else
         {
@@ -150,7 +168,13 @@ public partial class App : Application
             }
 
             window.Show();
-            if (request.Connect) _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+        }
+
+        // Trigger initial auto-connect / --connect in one central place so opening a tray-minimized
+        // window later never triggers a second unintended auto-connect via MainWindow.Loaded.
+        if (request.Connect || settings.Values.AutoConnect)
+        {
+            _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
         }
     }
 
@@ -195,13 +219,30 @@ public partial class App : Application
         return (profile, connect);
     }
 
-    private bool ClaimSingleInstance()
+    private bool WaitForShuttingDownInstanceAndClaim()
+    {
+        try
+        {
+            using var existingShutdown = EventWaitHandle.OpenExisting(AppConstants.ShutdownEventName);
+            if (!existingShutdown.WaitOne(0))
+            {
+                return false;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        var waitWindow = ExitShutdownTimeout + TimeSpan.FromSeconds(2);
+        return ClaimSingleInstance(waitWindow);
+    }
+
+    private bool ClaimSingleInstance(TimeSpan? waitTimeout = null)
     {
         Mutex? candidate = null;
         try
         {
-            // Global so a second elevated instance in another session is caught as well; two
-            // instances would fight over the TUN adapter and the default route.
             candidate = new Mutex(initiallyOwned: true, AppConstants.InstanceMutex, out var created);
             if (created)
             {
@@ -211,7 +252,7 @@ public partial class App : Application
 
             try
             {
-                if (candidate.WaitOne(TimeSpan.FromMilliseconds(250)))
+                if (candidate.WaitOne(waitTimeout ?? TimeSpan.FromMilliseconds(250)))
                 {
                     _singleInstance = candidate;
                     return true;
@@ -275,7 +316,7 @@ public partial class App : Application
                         window = _activeWindow;
                         if (settings is null || window is null)
                         {
-                            _pendingForwardedArgs = forwardedArgs;
+                            _pendingForwardedArgs.Enqueue(forwardedArgs);
                             continue;
                         }
                     }
@@ -297,18 +338,24 @@ public partial class App : Application
 
     private void AttachWindowToActivationListener(AppSettings settings, MainWindow window)
     {
-        string[]? pending;
+        List<string[]>? pending = null;
         lock (_activationGate)
         {
             _activeSettings = settings;
             _activeWindow = window;
-            pending = _pendingForwardedArgs;
-            _pendingForwardedArgs = null;
+            if (_pendingForwardedArgs.Count > 0)
+            {
+                pending = [.. _pendingForwardedArgs];
+                _pendingForwardedArgs.Clear();
+            }
         }
 
         if (pending is not null)
         {
-            DispatchForwardedActivation(settings, window, pending);
+            foreach (var args in pending)
+            {
+                DispatchForwardedActivation(settings, window, args);
+            }
         }
     }
 
@@ -319,11 +366,6 @@ public partial class App : Application
         {
             try
             {
-                if (!string.IsNullOrWhiteSpace(forwarded.Profile))
-                {
-                    settings.SelectProfile(forwarded.Profile);
-                }
-
                 window.Show();
                 if (window.WindowState == WindowState.Minimized)
                 {
@@ -331,9 +373,18 @@ public partial class App : Application
                 }
                 window.Activate();
 
-                if (forwarded.Connect && _vpn is not null)
+                var hasProfileRequest = !string.IsNullOrWhiteSpace(forwarded.Profile);
+                if (hasProfileRequest &&
+                    !settings.Profiles.Any(p => string.Equals(p.Name, forwarded.Profile!.Trim(), StringComparison.OrdinalIgnoreCase)))
                 {
-                    _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+                    Log($"Forwarded profile '{forwarded.Profile}' was not found; keeping active profile '{settings.ActiveProfileName}'", isRun: IsLogEnabled);
+                    hasProfileRequest = false;
+                }
+
+                if ((hasProfileRequest || forwarded.Connect) && _vpn is not null)
+                {
+                    var profileToSelect = hasProfileRequest ? forwarded.Profile : null;
+                    _ = RunSafelyAsync(_ => _vpn.SelectProfileAndConnectAsync(profileToSelect, forwarded.Connect));
                 }
             }
             catch (Exception ex)
@@ -379,8 +430,37 @@ public partial class App : Application
         }
     }
 
+    private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
+    {
+        Log($"Windows session ending ({e.ReasonSessionEnding}); tearing down tunnel and restoring system state cleanly", isRun: IsLogEnabled);
+        _activeWindow?.PrepareForSystemShutdown();
+        PerformShutdownCleanup();
+    }
+
+    private void OnSystemSessionEnding(object sender, Microsoft.Win32.SessionEndingEventArgs e)
+    {
+        Log($"SystemEvents session ending ({e.Reason}); tearing down tunnel and restoring system state cleanly", isRun: IsLogEnabled);
+        _activeWindow?.PrepareForSystemShutdown();
+        PerformShutdownCleanup();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        SessionEnding -= OnSessionEnding;
+        Microsoft.Win32.SystemEvents.SessionEnding -= OnSystemSessionEnding;
+        PerformShutdownCleanup();
+        base.OnExit(e);
+    }
+
+    private void PerformShutdownCleanup()
+    {
+        if (Interlocked.Exchange(ref _shutdownCleanupCompleted, 1) == 1)
+        {
+            return;
+        }
+
+        try { _shuttingDownEvent?.Set(); } catch { }
+
         try
         {
             _activationListenerCts?.Cancel();
@@ -410,8 +490,17 @@ public partial class App : Application
 
         try
         {
+            _shuttingDownEvent?.Reset();
+            _shuttingDownEvent?.Dispose();
+            _shuttingDownEvent = null;
+        }
+        catch { }
+
+        try
+        {
             _singleInstance?.ReleaseMutex();
             _singleInstance?.Dispose();
+            _singleInstance = null;
         }
         catch (Exception ex)
         {
@@ -420,7 +509,6 @@ public partial class App : Application
 
         Log("Tor VPN for Windows stopped", isRun: IsLogEnabled);
         Logger.Flush();
-        base.OnExit(e);
     }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)

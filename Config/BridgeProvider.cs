@@ -61,7 +61,7 @@ public static class BridgeProvider
     [ShowInUI(Min = 5, Max = 300, Order = 4)]
     public static TimeSpan RefreshRequestTimeout = TimeSpan.FromSeconds(60);
 
-    private static string CacheFile => Path.Combine(AppPaths.UserCache, "bridges-cache.json");
+    private static string CacheFile => AppPaths.BridgesCacheFile;
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -151,6 +151,14 @@ public static class BridgeProvider
         }
 
         var trimmed = rawLine.Trim();
+
+        // A bare "Bridge" directive with nothing after it carries no bridge; passing it through
+        // would emit an invalid "Bridge Bridge" torrc line and make tor.exe refuse to start.
+        if (trimmed.Equals("bridge", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
         if (trimmed.Length > 7 &&
             trimmed.StartsWith("bridge", StringComparison.OrdinalIgnoreCase) &&
             char.IsWhiteSpace(trimmed[6]))
@@ -161,13 +169,49 @@ public static class BridgeProvider
         return trimmed;
     }
 
+    public static List<string> CleanBridgeLines(IEnumerable<string?>? lines)
+    {
+        if (lines is null)
+        {
+            return [];
+        }
+
+        var cleaned = new List<string>();
+        foreach (var raw in lines)
+        {
+            var clean = StripBridgeDirective(raw);
+            if (clean.Length > 0 && !clean.StartsWith('#'))
+            {
+                cleaned.Add(clean);
+            }
+        }
+
+        return cleaned;
+    }
+
+    public static List<string> ParseCustomBridgeLines(string? rawText) =>
+        string.IsNullOrWhiteSpace(rawText)
+            ? []
+            : CleanBridgeLines(rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
+
+    public static HttpClient CreateTorSocksHttpClient(int socksPort, TimeSpan connectTimeout, TimeSpan requestTimeout)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            Proxy = new System.Net.WebProxy($"socks5://{AppConstants.LoopbackIpv4}:{socksPort}"),
+            UseProxy = true,
+            UseCookies = false,
+            ConnectTimeout = connectTimeout
+        };
+
+        var http = new HttpClient(handler, disposeHandler: true) { Timeout = requestTimeout };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.NeutralHttpUserAgent);
+        return http;
+    }
+
     public static bool HasCustomLines(SettingsValues settings) =>
         !settings.CustomBridges.IsDefault &&
-        settings.CustomBridges.Any(static line =>
-        {
-            var clean = StripBridgeDirective(line);
-            return clean.Length > 0 && !clean.StartsWith('#');
-        });
+        CleanBridgeLines(settings.CustomBridges).Count > 0;
 
     public static IReadOnlyList<BridgeMode> CandidateModes(SettingsValues settings) =>
         BuildPlan(settings).Stages.Select(stage => stage.Mode).ToArray();
@@ -202,10 +246,7 @@ public static class BridgeProvider
             var customSource = settings.CustomBridges.IsDefault
                 ? System.Collections.Immutable.ImmutableArray<string>.Empty
                 : settings.CustomBridges;
-            var lines = customSource
-                .Select(StripBridgeDirective)
-                .Where(static line => line.Length > 0 && !line.StartsWith('#'))
-                .ToList();
+            var lines = CleanBridgeLines(customSource);
 
             if (lines.Count == 0) throw new EmptyCustomBridgesException("Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
 
@@ -306,16 +347,7 @@ public static class BridgeProvider
     {
         try
         {
-            using var handler = new SocketsHttpHandler
-            {
-                Proxy = new System.Net.WebProxy($"socks5://127.0.0.1:{socksPort}"),
-                UseProxy = true,
-                UseCookies = false,
-                ConnectTimeout = RefreshConnectTimeout
-            };
-
-            using var http = new HttpClient(handler) { Timeout = RefreshRequestTimeout };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.HttpUserAgent);
+            using var http = CreateTorSocksHttpClient(socksPort, RefreshConnectTimeout, RefreshRequestTimeout);
 
             var json = await http.GetStringAsync(BuiltinUrl, cancellationToken).ConfigureAwait(false);
 
@@ -329,11 +361,10 @@ public static class BridgeProvider
                     continue;
                 }
 
-                var lines = property.Value.EnumerateArray()
-                    .Where(static item => item.ValueKind == JsonValueKind.String)
-                    .Select(static item => StripBridgeDirective(item.GetString()))
-                    .Where(static line => line.Length > 0 && !line.StartsWith('#'))
-                    .ToList();
+                var lines = CleanBridgeLines(
+                    property.Value.EnumerateArray()
+                        .Where(static item => item.ValueKind == JsonValueKind.String)
+                        .Select(static item => item.GetString()));
 
                 if (lines.Count > 0)
                 {
@@ -412,10 +443,7 @@ public static class BridgeProvider
                     continue;
                 }
 
-                var cleanLines = value
-                    .Select(StripBridgeDirective)
-                    .Where(static line => line.Length > 0 && !line.StartsWith('#'))
-                    .ToList();
+                var cleanLines = CleanBridgeLines(value);
                 if (cleanLines.Count > 0)
                 {
                     cleanTransports[key.Trim()] = cleanLines;
@@ -437,14 +465,7 @@ public static class BridgeProvider
     {
         try
         {
-            ExecuteResiliently(() =>
-            {
-                Directory.CreateDirectory(AppPaths.UserCache);
-                var temp = CacheFile + ".tmp";
-                File.WriteAllText(temp, JsonSerializer.Serialize(cache, SerializerOptions));
-                File.Move(temp, CacheFile, overwrite: true);
-                return true;
-            }, static error => error is IOException or UnauthorizedAccessException);
+            AtomicFile.WriteAllText(CacheFile, JsonSerializer.Serialize(cache, SerializerOptions));
         }
         catch (Exception ex)
         {

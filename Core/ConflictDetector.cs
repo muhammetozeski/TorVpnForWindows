@@ -117,7 +117,7 @@ public static class ConflictDetector
                 }
 
                 if (nic.Name.Equals(ownAdapterName, StringComparison.OrdinalIgnoreCase) ||
-                    (additionalOwnNames is not null && additionalOwnNames.Contains(nic.Name)))
+                    (additionalOwnNames is not null && additionalOwnNames.Any(n => n.Equals(nic.Name, StringComparison.OrdinalIgnoreCase))))
                 {
                     continue;
                 }

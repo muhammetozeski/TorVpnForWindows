@@ -20,11 +20,13 @@ public partial class BridgeFallbacksCard : UserControl
 
     private BridgeMode _primaryMode = BridgeMode.Obfs4;
     private bool _hasCustomBridges;
+    private bool _renderedOnce;
     private BridgeFallbacks _allFallbacks = BridgeFallbacks.Default;
-    private int _primaryTimeoutSeconds = 45;
+    private int _primaryTimeoutSeconds = BridgeFallbackRule.DefaultTimeoutFor(BridgeMode.Obfs4);
     private List<BridgeFallbackStep> _steps = [];
     private BridgeFallbackEndAction _endAction = BridgeFallbackEndAction.RestartChain;
     private bool _updatingControls;
+    private int _publishEpoch;
 
     private Border? _draggedRow;
     private int _draggedIndex = -1;
@@ -40,14 +42,39 @@ public partial class BridgeFallbacksCard : UserControl
     public void Bind(SettingsValues values)
     {
         CancelActiveDrag();
-        _primaryMode = values.BridgeMode == BridgeMode.None ? BridgeMode.Obfs4 : values.BridgeMode;
-        _hasCustomBridges = BridgeProvider.HasCustomLines(values);
-        _allFallbacks = (values.BridgeFallbacks ?? BridgeFallbacks.Default).Normalized();
+        var nextPrimaryMode = values.BridgeMode == BridgeMode.None ? BridgeMode.Obfs4 : values.BridgeMode;
+        var nextHasCustom = BridgeProvider.HasCustomLines(values);
+        var nextFallbacks = (values.BridgeFallbacks ?? BridgeFallbacks.Default).Normalized();
+        var rule = nextFallbacks.RuleFor(nextPrimaryMode);
 
-        var rule = _allFallbacks.RuleFor(_primaryMode);
+        var structureUnchanged = _renderedOnce &&
+                                 _primaryMode == nextPrimaryMode &&
+                                 _hasCustomBridges == nextHasCustom &&
+                                 _endAction == rule.EndAction &&
+                                 RowsPanel.Children.Count == rule.Steps.Length &&
+                                 _steps.SequenceEqual(rule.Steps);
+
+        _primaryMode = nextPrimaryMode;
+        _hasCustomBridges = nextHasCustom;
+        _allFallbacks = nextFallbacks;
         _primaryTimeoutSeconds = rule.PrimaryTimeoutSeconds;
         _steps = [.. rule.Steps];
         _endAction = rule.EndAction;
+
+        if (structureUnchanged)
+        {
+            _updatingControls = true;
+            try
+            {
+                PrimaryTimeoutBox.Text = _primaryTimeoutSeconds.ToString(CultureInfo.InvariantCulture);
+            }
+            finally
+            {
+                _updatingControls = false;
+            }
+
+            return;
+        }
 
         Render();
     }
@@ -59,27 +86,20 @@ public partial class BridgeFallbacksCard : UserControl
             return;
         }
 
-        if (PrimaryTimeoutBox.IsKeyboardFocusWithin)
-        {
-            CommitPrimaryTimeout();
-        }
-
-        FlushFocusedStepTimeouts();
+        CommitPrimaryTimeout();
+        FlushAllStepTimeouts();
     }
 
-    private void FlushFocusedStepTimeouts()
+    private void FlushAllStepTimeouts()
     {
         if (_updatingControls || !IsEnabled)
         {
             return;
         }
 
-        foreach (var (box, commit) in _stepTimeoutEditors.ToArray())
+        foreach (var (_, commit) in _stepTimeoutEditors.ToArray())
         {
-            if (box.IsKeyboardFocusWithin)
-            {
-                commit();
-            }
+            commit();
         }
     }
 
@@ -109,6 +129,7 @@ public partial class BridgeFallbacksCard : UserControl
 
     private void Render()
     {
+        _renderedOnce = true;
         _updatingControls = true;
         try
         {
@@ -562,10 +583,11 @@ public partial class BridgeFallbacksCard : UserControl
             row.ReleaseMouseCapture();
         }
 
-        FlushFocusedStepTimeouts();
+        var epochBeforeFlush = _publishEpoch;
+        FlushAllStepTimeouts();
         Render();
 
-        if (commit && wasDragging && before is not null && !before.SequenceEqual(_steps))
+        if (commit && wasDragging && before is not null && !before.SequenceEqual(_steps) && _publishEpoch == epochBeforeFlush)
         {
             Log($"UI action: reordered fallback steps for {_primaryMode} -> [{string.Join(" -> ", _steps.Select(s => $"{s.Mode}:{s.TimeoutSeconds}s"))}]", isRun: IsLogEnabled);
             Publish();
@@ -636,6 +658,7 @@ public partial class BridgeFallbacksCard : UserControl
 
     private void Publish()
     {
+        _publishEpoch++;
         var updatedRule = new BridgeFallbackRule
         {
             PrimaryTimeoutSeconds = _primaryTimeoutSeconds,

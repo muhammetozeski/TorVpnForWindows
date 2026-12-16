@@ -25,18 +25,16 @@ public sealed class NetworkPolicy
     public NetworkPolicy(SettingsValues settings, Binaries binaries)
     {
         InfrastructurePaths = binaries.InfrastructurePaths;
-        SingBoxPaths = ProgramListRules.SpellingsOf([binaries.SingBox.Path]);
+        SingBoxPaths = ProgramListRules.SpellingsOf([binaries.SingBox.Path, AppPaths.BundledSingBoxExe]);
         var singBoxSet = SingBoxPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         TunnelInfrastructurePaths = InfrastructurePaths.Where(path => !singBoxSet.Contains(path)).ToArray();
-        var trusted = InfrastructurePaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var self = Environment.ProcessPath;
-        if (self is not null)
-            trusted.UnionWith(ProgramListRules.SpellingsOf([self]));
 
         InternetMode = settings.InternetLists.Mode;
         TunnelMode = settings.TunnelLists.Mode;
-        InternetPaths = ResolveEntries(settings.InternetLists.ActiveEntries, trusted);
-        TunnelPaths = ResolveEntries(settings.TunnelLists.ActiveEntries, trusted);
+        InternetPaths = ProgramListRules.WithoutInfrastructure(
+            ProgramListRules.SpellingsOf(settings.InternetLists.ActiveEntries), binaries).ToArray();
+        TunnelPaths = ProgramListRules.WithoutInfrastructure(
+            ProgramListRules.SpellingsOf(settings.TunnelLists.ActiveEntries), binaries).ToArray();
         DirectPaths = TunnelMode == ProgramListMode.Blacklist ? TunnelPaths : [];
         TunnelOnlyPaths = TunnelMode == ProgramListMode.Whitelist ? TunnelPaths : null;
     }
@@ -49,11 +47,4 @@ public sealed class NetworkPolicy
     /// <param name="paths">Paths already selected by this policy.</param>
     /// <returns>Culture-independent, anchored expressions accepted by sing-box.</returns>
     public static string[] PathPatterns(IEnumerable<string> paths) => paths.Select(ExecutablePaths.ToGoRegex).ToArray();
-
-    /// <summary>Normalizes one list while removing executables owned by the tunnel itself.</summary>
-    /// <param name="entries">User-selected executable locations.</param>
-    /// <param name="trusted">Canonical and short spellings of the infrastructure.</param>
-    /// <returns>The locations that may participate in user rules.</returns>
-    static string[] ResolveEntries(IEnumerable<string> entries, HashSet<string> trusted) =>
-        ProgramListRules.SpellingsOf(entries).Where(path => !trusted.Contains(path)).ToArray();
 }

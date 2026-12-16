@@ -113,7 +113,7 @@ public partial class AdvancedSettingsCard : UserControl
 
         foreach (var row in _rows)
         {
-            if (row.Editor is TextBox { IsKeyboardFocusWithin: true } box)
+            if (row.Editor is TextBox box)
             {
                 CommitTextBox(row.Entry, box);
             }
@@ -144,6 +144,11 @@ public partial class AdvancedSettingsCard : UserControl
         if (e.OriginalSource is DependencyObject source && IsInsideButton(source))
         {
             return;
+        }
+
+        if (_expanded)
+        {
+            FlushPendingEdits();
         }
 
         _expanded = !_expanded;

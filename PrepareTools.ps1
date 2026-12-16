@@ -7,10 +7,10 @@
     The build embeds Tor, sing-box and Wintun into the application executable. Those
     binaries are not committed to the repository; this script fetches them from their
     official distribution points, verifies each archive against a pinned SHA-256 digest
-    and stages the required files under <repo>\payload.
+    and stages the required files under <repo>\AppData\Tools.
 
     Run this once before building. Re-running is cheap: verified archives are cached in
-    <repo>\payload\.cache and are not downloaded again.
+    a dedicated local temporary cache directory and are not downloaded again unless -Force is passed.
 
 .PARAMETER Force
     Delete the cache and the staged payload, then fetch everything again.
@@ -27,7 +27,7 @@ $ErrorActionPreference = 'Stop'
 # cache must live outside it.
 $RepoRoot   = $PSScriptRoot
 $PayloadDir = Join-Path $RepoRoot 'AppData\Tools'
-$CacheDir   = (& NewTemp TorVpnToolPreparation | Select-Object -Last 1).Trim()
+$CacheDir   = Join-Path ([IO.Path]::GetTempPath()) 'TorVpnToolPreparationCache'
 
 # --------------------------------------------------------------------------------------
 # Pinned sources. Digests were verified against the publishers' own checksum listings:
@@ -134,6 +134,12 @@ Write-Host "  repository : $RepoRoot"
 Write-Host "  payload    : $PayloadDir"
 Write-Host ''
 
+if ($Force -and (Test-Path -LiteralPath $CacheDir)) {
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($CacheDir,
+        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+}
+
 if ($Force -and (Test-Path $PayloadDir)) {
     $resolvedTools = (Resolve-Path -LiteralPath $PayloadDir).Path
     if ($resolvedTools -ne [IO.Path]::GetFullPath((Join-Path $RepoRoot 'AppData\Tools')) -or
@@ -165,6 +171,7 @@ foreach ($source in $Sources) {
 
         New-Item -ItemType Directory -Force (Split-Path $dst -Parent) | Out-Null
         Copy-Item $src $dst -Force
+        (Get-Item -LiteralPath $dst).LastWriteTimeUtc = [DateTime]::UtcNow
         $staged++
     }
 }

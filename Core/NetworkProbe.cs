@@ -19,12 +19,78 @@ public static class NetworkProbe
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     private static extern uint GetBestInterface(uint dwDestAddr, out uint pdwBestIfIndex);
 
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint GetBestInterfaceEx(byte[] pDestAddr, out uint pdwBestIfIndex);
+
+    private static readonly string[] ReservedNonTunIpv4Blocks =
+    [
+        "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"
+    ];
+
+    private static readonly string[] ProhibitedOnionIpv4Blocks =
+    [
+        "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"
+    ];
+
     [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 50, Max = 5000, Order = 1)]
     public static TimeSpan AdapterGonePollInterval = TimeSpan.FromMilliseconds(500);
 
     private static bool IsExcludedAdapter(string adapterName, string? excludeAdapterName, IReadOnlySet<string>? additionalExcludedNames = null) =>
         (!string.IsNullOrEmpty(excludeAdapterName) && adapterName.Equals(excludeAdapterName, StringComparison.OrdinalIgnoreCase)) ||
-        (additionalExcludedNames is not null && additionalExcludedNames.Contains(adapterName));
+        (additionalExcludedNames is not null && additionalExcludedNames.Any(n => n.Equals(adapterName, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>
+    /// Splits a <c>[ipv6]:port</c> or <c>host:port</c> endpoint without misinterpreting bare unbracketed IPv6 literals.
+    /// </summary>
+    public static bool TrySplitHostPort(string? endpoint, out string host, out int port)
+    {
+        host = string.Empty;
+        port = 0;
+
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return false;
+        }
+
+        var value = endpoint.Trim();
+        string portText;
+
+        if (value.StartsWith('['))
+        {
+            var close = value.IndexOf(']');
+            if (close <= 1 || close + 2 > value.Length || value[close + 1] != ':')
+            {
+                return false;
+            }
+
+            host = value[1..close].Trim();
+            portText = value[(close + 2)..];
+        }
+        else
+        {
+            var firstColon = value.IndexOf(':');
+            var lastColon = value.LastIndexOf(':');
+            if (firstColon <= 0 || firstColon != lastColon || lastColon >= value.Length - 1)
+            {
+                return false;
+            }
+
+            host = value[..lastColon].Trim();
+            portText = value[(lastColon + 1)..];
+        }
+
+        if (host.Length == 0 ||
+            !int.TryParse(portText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out port) ||
+            port is < 1 or > 65535)
+        {
+            host = string.Empty;
+            port = 0;
+            return false;
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// Recognizes point-to-point cellular/PPP links (PPP, WWANPP=243, WWANPP2=244), which Windows
@@ -493,30 +559,13 @@ public static class NetworkProbe
         IReadOnlyList<OccupiedIpv4Range>? occupiedOverride = null)
     {
         var adapterOccupied = occupiedOverride ?? GetOccupiedIpv4Subnets(excludeAdapterName, includeOnionMapRange: false);
-        var prohibited = new List<OccupiedIpv4Range>(adapterOccupied.Count + 4);
-        prohibited.AddRange(adapterOccupied);
-
-        // OnionMapRange must never overlap RFC 1918, link-local, loopback, multicast, reserved,
-        // or user-configured PrivateRanges excluded by AllowLan.
-        var reservedBlocks = new[]
-        {
-            "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
-            "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"
-        };
-        foreach (var privateCidr in reservedBlocks.Concat(SingBoxConfigBuilder.PrivateRanges ?? []))
-        {
-            if (TryParseIpv4Cidr(privateCidr, out _, out _, out var pStart, out var pEnd))
-            {
-                prohibited.Add(new OccupiedIpv4Range(pStart, pEnd, "Private/Reserved", privateCidr));
-            }
-        }
+        var prohibited = BuildProhibitedOnionRanges(adapterOccupied);
 
         var effectivePreferred = string.IsNullOrWhiteSpace(preferredRange)
             ? SessionEndpoints.DefaultOnionMapRange
             : preferredRange.Trim();
 
-        if (TryParseIpv4Cidr(effectivePreferred, out _, out var prefLen, out var prefStart, out var prefEnd) &&
-            prefLen is >= 8 and <= 16 &&
+        if (IsValidOnionMapRange(effectivePreferred, out var prefLen, out var prefStart, out var prefEnd) &&
             FindOverlap(prefStart, prefEnd, prohibited) is null)
         {
             return $"{FromUInt32(prefStart)}/{prefLen}";
@@ -524,7 +573,7 @@ public static class NetworkProbe
 
         foreach (var candidate in EnumerateCandidateOnionMapRanges())
         {
-            if (TryParseIpv4Cidr(candidate, out _, out var cLen, out var cStart, out var cEnd) &&
+            if (IsValidOnionMapRange(candidate, out var cLen, out var cStart, out var cEnd) &&
                 cLen <= 16 &&
                 FindOverlap(cStart, cEnd, prohibited) is null)
             {
@@ -534,6 +583,37 @@ public static class NetworkProbe
         }
 
         return SessionEndpoints.DefaultOnionMapRange;
+    }
+
+    public static bool IsValidOnionMapRange(string? cidr, out int prefixLength, out uint networkStart, out uint networkEnd)
+    {
+        prefixLength = 0;
+        networkStart = 0;
+        networkEnd = 0;
+
+        if (!TryParseIpv4Cidr(cidr ?? string.Empty, out _, out prefixLength, out networkStart, out networkEnd) ||
+            prefixLength is < 8 or > 16)
+        {
+            return false;
+        }
+
+        var prohibited = BuildProhibitedOnionRanges(Array.Empty<OccupiedIpv4Range>());
+        return FindOverlap(networkStart, networkEnd, prohibited) is null;
+    }
+
+    private static List<OccupiedIpv4Range> BuildProhibitedOnionRanges(IReadOnlyList<OccupiedIpv4Range> adapterOccupied)
+    {
+        var prohibited = new List<OccupiedIpv4Range>(adapterOccupied.Count + 12);
+        prohibited.AddRange(adapterOccupied);
+        foreach (var privateCidr in ProhibitedOnionIpv4Blocks.Concat(SingBoxConfigBuilder.PrivateRanges ?? []))
+        {
+            if (TryParseIpv4Cidr(privateCidr, out _, out _, out var pStart, out var pEnd))
+            {
+                prohibited.Add(new OccupiedIpv4Range(pStart, pEnd, "Private/Reserved", privateCidr));
+            }
+        }
+
+        return prohibited;
     }
 
     private static IEnumerable<string> EnumerateCandidateOnionMapRanges()
@@ -574,7 +654,7 @@ public static class NetworkProbe
         var occupied = occupiedOverride ?? GetOccupiedIpv4Subnets(excludeAdapterName, includeOnionMapRange: true, activeOnionMapRange: activeOnionMapRange);
         var effectivePreferred = string.IsNullOrWhiteSpace(preferredCidr) ? SingBoxConfigBuilder.DefaultTunIpv4 : preferredCidr.Trim();
 
-        if (TryParseIpv4Cidr(effectivePreferred, out _, out _, out var prefStart, out var prefEnd) &&
+        if (IsValidTunIpv4HostCidr(effectivePreferred, out _, out _, out var prefStart, out var prefEnd) &&
             (rejectedCidrs is null || !rejectedCidrs.Contains(effectivePreferred)))
         {
             if (FindOverlap(prefStart, prefEnd, occupied) is null)
@@ -583,7 +663,7 @@ public static class NetworkProbe
             }
         }
 
-        OccupiedIpv4Range? preferredConflict = TryParseIpv4Cidr(effectivePreferred, out _, out _, out var pStart, out var pEnd)
+        OccupiedIpv4Range? preferredConflict = IsValidTunIpv4HostCidr(effectivePreferred, out _, out _, out var pStart, out var pEnd)
             ? FindOverlap(pStart, pEnd, occupied)
             : null;
 
@@ -720,7 +800,7 @@ public static class NetworkProbe
     /// </summary>
     public static string SelectFallbackInterfaceName(string preferredName, IReadOnlySet<string> rejectedNames)
     {
-        var baseName = string.IsNullOrWhiteSpace(preferredName) ? "TorVPN" : preferredName.Trim();
+        var baseName = string.IsNullOrWhiteSpace(preferredName) ? Config.SettingDefinitions.Defaults.TunInterfaceName : preferredName.Trim();
         var existingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
@@ -783,6 +863,36 @@ public static class NetworkProbe
         return true;
     }
 
+    public static bool IsValidTunIpv4HostCidr(string? cidr, out uint hostAddress, out int prefixLength, out uint networkStart, out uint networkEnd)
+    {
+        hostAddress = 0;
+        prefixLength = 0;
+        networkStart = 0;
+        networkEnd = 0;
+
+        if (!TryParseIpv4Cidr(cidr ?? string.Empty, out hostAddress, out prefixLength, out networkStart, out networkEnd))
+        {
+            return false;
+        }
+
+        // Reject network and broadcast addresses on standard point-to-point/subnet prefixes (<= /30).
+        if (prefixLength <= 30 && (hostAddress == networkStart || hostAddress == networkEnd))
+        {
+            return false;
+        }
+
+        foreach (var block in ReservedNonTunIpv4Blocks)
+        {
+            if (TryParseIpv4Cidr(block, out _, out _, out var rStart, out var rEnd) &&
+                networkStart <= rEnd && networkEnd >= rStart)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public static bool TryParseIpv4Cidr(string cidr, out uint hostAddress, out int prefixLength, out uint networkStart, out uint networkEnd)
     {
         hostAddress = 0;
@@ -797,8 +907,7 @@ public static class NetworkProbe
 
         var parts = cidr.Trim().Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 2 ||
-            !IPAddress.TryParse(parts[0], out var ip) ||
-            ip.AddressFamily != AddressFamily.InterNetwork ||
+            !TryParseStrictDottedIpv4(parts[0], out var ip) ||
             !int.TryParse(parts[1], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out prefixLength) ||
             prefixLength is < 1 or > 32)
         {
@@ -807,6 +916,30 @@ public static class NetworkProbe
 
         hostAddress = ToUInt32(ip);
         (networkStart, networkEnd) = ComputeRange(hostAddress, prefixLength);
+        return true;
+    }
+
+    private static bool TryParseStrictDottedIpv4(string text, out IPAddress address)
+    {
+        address = IPAddress.None;
+        var octets = text.Trim().Split('.');
+        if (octets.Length != 4)
+        {
+            return false;
+        }
+
+        Span<byte> bytes = stackalloc byte[4];
+        for (var i = 0; i < 4; i++)
+        {
+            if (octets[i].Length == 0 ||
+                (octets[i].Length > 1 && octets[i][0] == '0') ||
+                !byte.TryParse(octets[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out bytes[i]))
+            {
+                return false;
+            }
+        }
+
+        address = new IPAddress(bytes);
         return true;
     }
 
@@ -956,34 +1089,24 @@ public static class NetworkProbe
         {
             var interfaces = NetworkInterface.GetAllNetworkInterfaces();
 
-            // Ask the Windows IPv4 routing table directly which interface carries traffic to the
-            // primary DoH IP, so multi-adapter machines never pick a higher-metric secondary adapter.
-            if (GetBestInterface(GetProbeDestinationIpv4NetworkOrder(), out var bestIndex) == 0)
+            // Ask the Windows IPv4 and IPv6 routing tables directly which interface carries traffic to the
+            // primary DoH IP, so multi-adapter and IPv6-only machines never pick a higher-metric secondary adapter.
+            if (GetBestInterface(GetProbeDestinationIpv4NetworkOrder(), out var bestIndex) == 0 &&
+                TryFindMatchingInterfaceName(interfaces, bestIndex, isIpv6: false, excludeAdapterName, additionalExcludedNames) is { } bestV4Name)
             {
-                foreach (var nic in interfaces)
-                {
-                    if (nic.OperationalStatus != OperationalStatus.Up ||
-                        nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                        IsExcludedAdapter(nic.Name, excludeAdapterName, additionalExcludedNames))
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        if ((uint)nic.GetIPProperties().GetIPv4Properties().Index == bestIndex)
-                        {
-                            return nic.Name;
-                        }
-                    }
-                    catch (NetworkInformationException)
-                    {
-                        // Adapter has no IPv4 properties; inspect remaining candidates below.
-                    }
-                }
+                return bestV4Name;
             }
 
+            if (TryGetBestIpv6InterfaceIndex(out var bestV6Index) &&
+                TryFindMatchingInterfaceName(interfaces, bestV6Index, isIpv6: true, excludeAdapterName, additionalExcludedNames) is { } bestV6Name)
+            {
+                return bestV6Name;
+            }
+
+            string? bestIpv4GatewayNic = null;
+            var bestIpv4Index = int.MaxValue;
             string? fallback = null;
+            var bestFallbackIndex = int.MaxValue;
 
             foreach (var nic in interfaces)
             {
@@ -997,26 +1120,33 @@ public static class NetworkProbe
                     }
 
                     var properties = nic.GetIPProperties();
+                    var candidateIndex = TryGetInterfaceIndex(properties);
                     foreach (var gateway in properties.GatewayAddresses)
                     {
                         if (gateway.Address.AddressFamily == AddressFamily.InterNetwork &&
-                            !gateway.Address.Equals(IPAddress.Any))
+                            !gateway.Address.Equals(IPAddress.Any) &&
+                            candidateIndex < bestIpv4Index)
                         {
-                            return nic.Name;
+                            bestIpv4Index = candidateIndex;
+                            bestIpv4GatewayNic = nic.Name;
                         }
 
                         if (gateway.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
-                            !gateway.Address.Equals(IPAddress.IPv6Any))
+                            !gateway.Address.Equals(IPAddress.IPv6Any) &&
+                            candidateIndex < bestFallbackIndex)
                         {
-                            fallback ??= nic.Name;
+                            bestFallbackIndex = candidateIndex;
+                            fallback = nic.Name;
                         }
                     }
 
                     if (IsPointToPointLink(nic.NetworkInterfaceType) &&
                         properties.UnicastAddresses.Any(u =>
-                            u.Address.AddressFamily == AddressFamily.InterNetwork || IsGlobalUnicastIpv6(u.Address)))
+                            u.Address.AddressFamily == AddressFamily.InterNetwork || IsGlobalUnicastIpv6(u.Address)) &&
+                        candidateIndex < bestFallbackIndex)
                     {
-                        fallback ??= nic.Name;
+                        bestFallbackIndex = candidateIndex;
+                        fallback = nic.Name;
                     }
                 }
                 catch
@@ -1025,7 +1155,7 @@ public static class NetworkProbe
                 }
             }
 
-            return fallback;
+            return bestIpv4GatewayNic ?? fallback;
         }
         catch (Exception ex)
         {
@@ -1033,6 +1163,69 @@ public static class NetworkProbe
         }
 
         return null;
+    }
+
+    private static string? TryFindMatchingInterfaceName(
+        NetworkInterface[] interfaces,
+        uint targetIndex,
+        bool isIpv6,
+        string? excludeAdapterName,
+        IReadOnlySet<string>? additionalExcludedNames)
+    {
+        foreach (var nic in interfaces)
+        {
+            if (nic.OperationalStatus != OperationalStatus.Up ||
+                nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
+                IsExcludedAdapter(nic.Name, excludeAdapterName, additionalExcludedNames))
+            {
+                continue;
+            }
+
+            try
+            {
+                var props = nic.GetIPProperties();
+                var idx = isIpv6 ? (uint)props.GetIPv6Properties().Index : (uint)props.GetIPv4Properties().Index;
+                if (idx == targetIndex)
+                {
+                    return nic.Name;
+                }
+            }
+            catch (NetworkInformationException)
+            {
+                // Adapter does not expose the requested IP family.
+            }
+        }
+
+        return null;
+    }
+
+    private static int TryGetInterfaceIndex(IPInterfaceProperties properties)
+    {
+        try { return properties.GetIPv4Properties().Index; } catch { }
+        try { return properties.GetIPv6Properties().Index; } catch { }
+        return int.MaxValue - 1;
+    }
+
+    private static bool TryGetBestIpv6InterfaceIndex(out uint bestIfIndex)
+    {
+        bestIfIndex = 0;
+        foreach (var resolver in EncryptedDns.ResolverAddresses)
+        {
+            if (!IPAddress.TryParse(resolver, out var ip) || ip.AddressFamily != AddressFamily.InterNetworkV6)
+            {
+                continue;
+            }
+
+            // SOCKADDR_IN6 layout (28 bytes): sin6_family=AF_INET6(23), sin6_port=443, sin6_flowinfo=0, sin6_addr(16), sin6_scope_id=0
+            var sockAddrIn6 = new byte[28];
+            sockAddrIn6[0] = 23; // AF_INET6 little-endian
+            sockAddrIn6[2] = 0x01;
+            sockAddrIn6[3] = 0xBB;
+            Buffer.BlockCopy(ip.GetAddressBytes(), 0, sockAddrIn6, 8, 16);
+            return GetBestInterfaceEx(sockAddrIn6, out bestIfIndex) == 0;
+        }
+
+        return false;
     }
 
     /// <summary>Reserves a free loopback TCP+UDP port while avoiding active wildcard/loopback listeners and already-chosen session ports.</summary>

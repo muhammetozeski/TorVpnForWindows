@@ -27,8 +27,21 @@ public static partial class WindowChromeHelper
             link.SetIconLocation(executable, 0);
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             string temporary = destination + ".pending";
-            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(temporary, true);
-            File.Move(temporary, destination, overwrite: true);
+            try
+            {
+                Resilience.ExecuteResiliently(() =>
+                {
+                    AtomicFile.ClearReadOnlyIfPresent(temporary);
+                    ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(temporary, true);
+                    AtomicFile.ClearReadOnlyIfPresent(destination);
+                    File.Move(temporary, destination, overwrite: true);
+                    return true;
+                }, AtomicFile.IsSharingOrAccessCollision);
+            }
+            finally
+            {
+                AtomicFile.TryDeleteTempFile(temporary);
+            }
         }
         finally { Marshal.FinalReleaseComObject(link); }
     }

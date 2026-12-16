@@ -101,7 +101,27 @@ public static class ProgramListRules
 
     private static void Add(List<string> spellings, string spelling)
     {
-        if (!spellings.Contains(spelling, StringComparer.OrdinalIgnoreCase))
+        AddExact(spellings, spelling);
+
+        // Long paths (>= MAX_PATH) may retain the Win32 extended device prefix (\\?\) from canonicalization,
+        // whereas QueryFullProcessImageNameW (used by sing-box process_path_regex) emits unprefixed Win32 paths.
+        if (spelling.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            AddExact(spellings, @"\\" + spelling[8..]);
+        }
+        else if (spelling.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase) &&
+                 spelling.Length > 6 &&
+                 char.IsAsciiLetter(spelling[4]) &&
+                 spelling[5] == ':')
+        {
+            AddExact(spellings, spelling[4..]);
+        }
+    }
+
+    private static void AddExact(List<string> spellings, string spelling)
+    {
+        if (!string.IsNullOrWhiteSpace(spelling) &&
+            !spellings.Contains(spelling, StringComparer.OrdinalIgnoreCase))
         {
             spellings.Add(spelling);
         }

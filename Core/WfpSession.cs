@@ -31,7 +31,17 @@ internal sealed class WfpSession : IDisposable
 
     private const uint ConditionFlagIsLoopback = 0x00000001;
 
+    public const byte ProtocolTcp = 6;
     public const byte ProtocolUdp = 17;
+    public const ushort PortDns = 53;
+    public const ushort PortNetBiosNs = 137;
+    public const ushort PortNetBiosDgm = 138;
+    public const ushort PortMdns = 5353;
+    public const ushort PortLlmnr = 5355;
+
+    [ShowInUI(Min = 1, Max = 120, Order = 1)]
+    public static TimeSpan TransactionTimeout = TimeSpan.FromSeconds(15);
+
     public static string WindowsServiceHost => Path.Combine(Environment.SystemDirectory, "svchost.exe");
 
     /// <summary>Permits lease renewal only from the exact Windows service host, not arbitrary traffic on lease ports.</summary>
@@ -375,7 +385,7 @@ internal sealed class WfpSession : IDisposable
         var session = new FwpmSession0
         {
             Flags = SessionFlagDynamic,
-            TxnWaitTimeoutInMSec = 15000,
+            TxnWaitTimeoutInMSec = (uint)Math.Clamp(TransactionTimeout.TotalMilliseconds, 1000, 120000),
             DisplayData = new FwpmDisplayData0
             {
                 Name = Marshal.StringToHGlobalUni(_displayName),

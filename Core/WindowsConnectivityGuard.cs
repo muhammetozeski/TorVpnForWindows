@@ -105,16 +105,18 @@ public sealed class WindowsConnectivityGuard : IDisposable
         RestoreLeftovers(root, AppPaths.ConnectivityGuardFile);
     }
 
-    public static void RestoreLeftovers(RegistryKey rootKey, string stateFilePath)
+    public static bool RestoreLeftovers(RegistryKey rootKey, string stateFilePath)
     {
         if (!File.Exists(stateFilePath))
         {
-            return;
+            return true;
         }
 
         try
         {
-            var json = File.ReadAllText(stateFilePath);
+            var json = ExecuteResiliently(
+                () => File.ReadAllText(stateFilePath),
+                AtomicFile.IsSharingOrAccessCollision);
             GuardState? state = null;
             try
             {
@@ -124,7 +126,7 @@ public sealed class WindowsConnectivityGuard : IDisposable
             {
                 Log($"Corrupt Windows connectivity guard snapshot at '{stateFilePath}' ({jsonEx.GetType().Name}); removing broken snapshot", isRun: IsLogEnabled);
                 DeleteStateFile(stateFilePath);
-                return;
+                return true;
             }
 
             if (state is not null)
@@ -134,10 +136,12 @@ public sealed class WindowsConnectivityGuard : IDisposable
 
             DeleteStateFile(stateFilePath);
             Log("Restored Windows connectivity settings left behind by a previous run", isRun: IsLogEnabled);
+            return true;
         }
         catch (Exception ex)
         {
             Log("Could not restore leftover Windows connectivity settings", ex, isRun: IsLogEnabled);
+            return false;
         }
     }
 
@@ -162,9 +166,10 @@ public sealed class WindowsConnectivityGuard : IDisposable
             try
             {
                 // Never snapshot values left by an uncleaned crash as if they were the baseline.
-                if (File.Exists(_stateFilePath))
+                if (File.Exists(_stateFilePath) && !RestoreLeftovers(_rootKey, _stateFilePath))
                 {
-                    RestoreLeftovers(_rootKey, _stateFilePath);
+                    Log("Aborting Windows connectivity guard engagement because a previous snapshot could not be restored safely", isRun: IsLogEnabled);
+                    return false;
                 }
 
                 var state = CaptureBaseline(_rootKey);
@@ -192,7 +197,17 @@ public sealed class WindowsConnectivityGuard : IDisposable
 
                 // Persist the exact subset of rules that were actually writable so Release only
                 // touches keys we truly modified.
-                PersistState(_stateFilePath, state);
+                try
+                {
+                    PersistState(_stateFilePath, state);
+                }
+                catch
+                {
+                    RestoreStateCore(_rootKey, state);
+                    DeleteStateFile(_stateFilePath);
+                    throw;
+                }
+
                 _activeState = state;
                 Log($"Windows connectivity guard engaged ({appliedCount}/{Rules.Length} rule(s) active); Wi-Fi auto-disconnect and blocked active probes suppressed", isRun: IsLogEnabled);
                 return true;
@@ -454,32 +469,21 @@ public sealed class WindowsConnectivityGuard : IDisposable
 
     private static void PersistState(string stateFilePath, GuardState state)
     {
-        var directory = Path.GetDirectoryName(stateFilePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var temp = stateFilePath + ".tmp";
         var bytes = JsonSerializer.SerializeToUtf8Bytes(state, SerializerOptions);
-        ExecuteResiliently(() =>
-        {
-            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-            {
-                stream.Write(bytes);
-                stream.Flush(flushToDisk: true);
-            }
-
-            File.Move(temp, stateFilePath, overwrite: true);
-            return true;
-        }, static error => error is IOException or UnauthorizedAccessException);
+        AtomicFile.WriteAllBytes(stateFilePath, bytes, writeThrough: true);
     }
 
     private static void DeleteStateFile(string stateFilePath)
     {
-        if (File.Exists(stateFilePath))
+        ExecuteResiliently(() =>
         {
-            File.Delete(stateFilePath);
-        }
+            if (File.Exists(stateFilePath))
+            {
+                AtomicFile.ClearReadOnlyIfPresent(stateFilePath);
+                File.Delete(stateFilePath);
+            }
+
+            return true;
+        }, AtomicFile.IsSharingOrAccessCollision);
     }
 }

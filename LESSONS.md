@@ -321,3 +321,44 @@ RFC 8200 `Mtu >= 1280` whenever IPv6 is enabled on TUN. `AppSettings.Write` flus
 `AppSettings.CreateRecoveryFallback` (`AppCache\session\recovery-settings.json`) without modifying an
 unreadable `UserData\settings.json`. Verified across 187 checks in `Verification\Program.cs` and live
 WebTunnel deployment (`v2.1.2`).
+
+## Stealth metadata leaks, local PT 10% progress suppression, Tunnel Whitelist DNS leaks, and OS shutdown cleanup
+
+**Symptom:** a second full 7-auditor adversarial review plus a live Windows reboot uncovered four subtle
+privacy, fallback, and shutdown issues:
+1. Outgoing HTTP probes (`VpnService.ReachableWithoutProxyAsync`, `ExitIpChecker`, `BridgeProvider`) sent
+   `User-Agent: TorVpnForWindows/2.1.2`, `BridgeNameResolver` wrote `# Tor VPN for Windows - begin` into
+   `drivers\etc\hosts`, and `TorRcBuilder` omitted an explicit invariant rejecting 0-bridge `torrc` output
+   when `BridgeMode != None`; `BridgeNameResolver` also missed non-IP positional `<host>:<port>` bridge
+   endpoints, Snowflake `ampcache=`/`sqsqueue=` URLs, and dual-stack `AAAA` `hosts` entries.
+2. With pluggable transports, `tor.exe` reports `10%` (`conn_done_pt`) as soon as it connects to the local
+   loopback socket of `lyrebird.exe` before dialing any remote bridge, which suppressed
+   `EarlyBridgeFailureMaxProgress = 10` fast-fail detection; meanwhile, blackholed DoH resolvers or
+   repeated malformed-bridge `tor.exe` startup exits could reset `stageElapsed = 0` without advancing the
+   fallback chain.
+3. In `SingBoxConfigBuilder.Build`, `HijackDns` preceded the `MulticastAndBroadcastRanges` drop rule, and
+   in `KillSwitchGuard.OpenTunnel` for Tunnel Whitelist mode (`_allowDirectWithTunnel`), the unrestricted
+   low-weight direct permit allowed `svchost.exe` (`Dnscache`) and non-whitelisted apps to send plaintext
+   DNS (`53`), mDNS (`5353`), LLMNR (`5355`), and NetBIOS (`137`/`138`) onto physical corporate Wi-Fi
+   whenever `AllowLan` excluded RFC 1918 ranges from TUN routes.
+4. During a Windows restart/logoff while `MinimizeToTray` was enabled, `MainWindow.OnClosing` set
+   `e.Cancel = true` and `App` did not subscribe to `SessionEnding` / `SystemEvents.SessionEnding`,
+   causing `csrss.exe` to terminate `sing-box.exe` (`0x40010004`) and kill the host before `OnExit` could
+   clean `drivers\etc\hosts` and `connectivity-guard.json`.
+
+**Fix:** `AppConstants.NeutralHttpUserAgent` removes all `"Tor"` / `"TorVpnForWindows"` tokens from HTTP
+headers; `BridgeNameResolver` writes neutral `# Managed routing cache` `hosts` markers (cleaning legacy
+markers too), serializes `hosts` updates under `HostsGate`, resolves positional hostnames (rewriting
+`<host>:<port>` to numeric IP literals), resolves `ampcache=`/`sqsqueue=` domains, and writes both `A` and
+`AAAA` records on dual-stack hosts; `TorRcBuilder.Build` enforces `EmptyCustomBridgesException` whenever
+`BridgeMode != None` yields zero valid bridges (including bare `"Bridge"` lines). `TorRunner` raises
+`EarlyBridgeFailureMaxProgress` to `15` (`handshake_done`), tracks fatal PT crashes separately
+(`PluggableTransportFailureException`), bounds DoH lookups by the stage budget, and parses single-front
+`targets=url|front`; `VpnService` caps pre-ControlPort startup loops (`MaxConsecutivePreControlFailures`),
+honours `DirectPlanTimeout`, binds process-exit callbacks to the active attempt token, and ignores OS
+shutdown exit codes (`0x40010004` / `0xC000013A`) for `Binaries.MarkFaulty`. `SingBoxConfigBuilder` drops
+`MulticastAndBroadcastRanges` before `Sniff`/`HijackDns`, `KillSwitchGuard.OpenTunnel` blocks ports `53`,
+`5353`, `5355`, `137`, and `138` outside the tunnel at weight `4` in Tunnel Whitelist mode, `AtomicFile`
+centralizes resilient temp-file persistence across all writers, and `App` handles `SessionEnding` +
+`SystemEvents.SessionEnding` to tear down the tunnel and restore `hosts`/registry state cleanly before OS
+shutdown. Verified across 206 checks in `Verification\Program.cs` and live `v2.1.3` WebTunnel deployment.

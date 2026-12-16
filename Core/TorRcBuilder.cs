@@ -55,13 +55,13 @@ public static class TorRcBuilder
         sb.AppendLine();
 
         sb.AppendLine("# sing-box hands TCP connections to this SOCKS port and DNS queries to DNSPort.");
-        sb.AppendLine($"SocksPort 127.0.0.1:{endpoints.SocksPort} IPv6Traffic");
-        sb.AppendLine($"DNSPort 127.0.0.1:{endpoints.DnsPort}");
+        sb.AppendLine($"SocksPort {AppConstants.LoopbackIpv4}:{endpoints.SocksPort} IPv6Traffic");
+        sb.AppendLine($"DNSPort {AppConstants.LoopbackIpv4}:{endpoints.DnsPort}");
         sb.AppendLine("SocksPolicy accept 127.0.0.0/8");
         sb.AppendLine("SocksPolicy reject *");
         sb.AppendLine();
 
-        sb.AppendLine($"ControlPort 127.0.0.1:{endpoints.ControlPort}");
+        sb.AppendLine($"ControlPort {AppConstants.LoopbackIpv4}:{endpoints.ControlPort}");
         sb.AppendLine("CookieAuthentication 1");
         sb.AppendLine();
 
@@ -80,7 +80,14 @@ public static class TorRcBuilder
             sb.AppendLine();
         }
 
-        if (bridges.Count > 0)
+        var cleanBridges = BridgeProvider.CleanBridgeLines(bridges);
+        if (settings.BridgeMode != BridgeMode.None && cleanBridges.Count == 0)
+        {
+            throw new EmptyCustomBridgesException(
+                "Bridge mode is enabled, so starting Tor without at least one valid Bridge directive is forbidden.");
+        }
+
+        if (cleanBridges.Count > 0)
         {
             var exec = string.IsNullOrWhiteSpace(preResolvedTransportPath)
                 ? ExecutablePathForTor(lyrebirdPath)
@@ -91,13 +98,9 @@ public static class TorRcBuilder
             sb.AppendLine($"ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel exec {exec}");
             sb.AppendLine($"ClientTransportPlugin snowflake exec {exec}");
 
-            foreach (var bridge in bridges)
+            foreach (var cleanBridge in cleanBridges)
             {
-                var cleanBridge = BridgeProvider.StripBridgeDirective(bridge);
-                if (cleanBridge.Length > 0 && !cleanBridge.StartsWith('#'))
-                {
-                    sb.AppendLine($"Bridge {cleanBridge}");
-                }
+                sb.AppendLine($"Bridge {cleanBridge}");
             }
 
             sb.AppendLine();
@@ -125,22 +128,10 @@ public static class TorRcBuilder
             return path;
         }
 
-        var buffer = new StringBuilder(1024);
-        var length = GetShortPathNameW(path, buffer, (uint)buffer.Capacity);
-        if (length >= buffer.Capacity)
+        if (ExecutablePaths.ShortFormOf(path) is string shortPath && !shortPath.Contains(' '))
         {
-            buffer = new StringBuilder((int)length + 1);
-            length = GetShortPathNameW(path, buffer, (uint)buffer.Capacity);
-        }
-
-        if (length > 0 && length < buffer.Capacity)
-        {
-            var shortPath = buffer.ToString();
-            if (!shortPath.Contains(' '))
-            {
-                Log($"Using the short path '{shortPath}' for the pluggable transport", isRun: IsLogEnabled);
-                return shortPath;
-            }
+            Log($"Using the short path '{shortPath}' for the pluggable transport", isRun: IsLogEnabled);
+            return shortPath;
         }
 
         if (TryEnsureSpaceFreeTransportPath(path) is string spaceFreePath && !spaceFreePath.Contains(' '))
@@ -175,21 +166,37 @@ public static class TorRcBuilder
                 System.Security.Cryptography.SHA256.HashData(
                     Encoding.UTF8.GetBytes(sourceDir.ToUpperInvariant())))[..12];
 
-            var baseCandidates = new[]
+            string? aliasParent = null;
+            foreach (var candidateRoot in AppPaths.StagedPtRoots)
             {
-                AppPaths.AppCache,
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TorVpnForWindows"),
-                Path.Combine(Path.GetPathRoot(sourceExecutable) ?? @"C:\", "ProgramData", "TorVpnForWindows")
-            };
+                if (string.IsNullOrWhiteSpace(candidateRoot))
+                {
+                    continue;
+                }
 
-            var spaceFreeRoot = baseCandidates.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c) && !c.Contains(' '));
-            if (spaceFreeRoot is null)
+                try
+                {
+                    Directory.CreateDirectory(candidateRoot);
+                    var resolvedCandidate = !candidateRoot.Contains(' ')
+                        ? candidateRoot
+                        : ExecutablePaths.ShortFormOf(candidateRoot) ?? candidateRoot;
+                    if (!resolvedCandidate.Contains(' '))
+                    {
+                        aliasParent = resolvedCandidate;
+                        break;
+                    }
+                }
+                catch
+                {
+                    // Try next candidate staging root.
+                }
+            }
+
+            if (aliasParent is null)
             {
                 return null;
             }
 
-            var aliasParent = Path.Combine(spaceFreeRoot, "pt");
-            Directory.CreateDirectory(aliasParent);
             var linkDir = Path.Combine(aliasParent, $"dir_{hash}");
             var linkedExe = Path.Combine(linkDir, fileName);
 
@@ -230,10 +237,8 @@ public static class TorRcBuilder
             var dstInfo = new FileInfo(stagedExe);
             if (!dstInfo.Exists || dstInfo.Length != srcInfo.Length || dstInfo.LastWriteTimeUtc != srcInfo.LastWriteTimeUtc)
             {
-                var temp = stagedExe + ".tmp";
-                File.Copy(sourceExecutable, temp, overwrite: true);
-                File.SetLastWriteTimeUtc(temp, srcInfo.LastWriteTimeUtc);
-                File.Move(temp, stagedExe, overwrite: true);
+                AtomicFile.WriteAllBytes(stagedExe, File.ReadAllBytes(sourceExecutable));
+                File.SetLastWriteTimeUtc(stagedExe, srcInfo.LastWriteTimeUtc);
             }
 
             return stagedExe;
@@ -244,14 +249,4 @@ public static class TorRcBuilder
             return null;
         }
     }
-
-    // DllImport rather than LibraryImport: the source generator does not marshal StringBuilder.
-    [System.Runtime.InteropServices.DllImport(
-        "kernel32.dll",
-        CharSet = System.Runtime.InteropServices.CharSet.Unicode,
-        SetLastError = true)]
-    private static extern uint GetShortPathNameW(
-        string lpszLongPath,
-        StringBuilder lpszShortPath,
-        uint cchBuffer);
 }

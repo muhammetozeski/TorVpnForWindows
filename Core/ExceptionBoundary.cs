@@ -164,8 +164,8 @@ internal static class ExceptionBoundary
                 {
                     lock (EmergencyLogLock)
                     {
-                        Directory.CreateDirectory(AppPaths.AppCache);
-                        File.AppendAllText(Path.Combine(AppPaths.AppCache, "ExceptionBoundary.Emergency.log"), emergencyMessage);
+                        Directory.CreateDirectory(AppPaths.LogDir);
+                        File.AppendAllText(AppPaths.EmergencyLogFile, emergencyMessage, System.Text.Encoding.UTF8);
                     }
                 }
                 catch (Exception emergencyException)

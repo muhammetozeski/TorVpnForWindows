@@ -40,6 +40,7 @@ public sealed class NetworkWatcher : IDisposable
     private readonly Timer _timer;
 
     private HashSet<string> _baseline;
+    private readonly HashSet<string> _seenDuringSettle = new(StringComparer.Ordinal);
     private bool _lostSomething;
     private bool _disposed;
 
@@ -66,7 +67,30 @@ public sealed class NetworkWatcher : IDisposable
     }
 
     /// <summary>Whether any real adapter has an address and a gateway to send traffic through.</summary>
-    public bool HasUsableNetwork => Snapshot().Count > 0;
+    public bool HasUsableNetwork
+    {
+        get
+        {
+            var now = Snapshot();
+            if (now.Count > 0)
+            {
+                lock (_gate)
+                {
+                    if (!_disposed && _baseline.Count == 0)
+                    {
+                        if (_seenDuringSettle.Any(atom => !now.Contains(atom)))
+                        {
+                            _lostSomething = true;
+                        }
+
+                        _seenDuringSettle.UnionWith(now);
+                    }
+                }
+            }
+
+            return now.Count > 0;
+        }
+    }
 
     private void OnAvailabilityEvent(object? sender, NetworkAvailabilityEventArgs e) => OnNetworkEvent(sender, e);
 
@@ -83,13 +107,16 @@ public sealed class NetworkWatcher : IDisposable
 
                 var now = Snapshot();
 
-                // A drop that comes back with the same address inside the settle time still broke
-                // every connection Tor had open on it, so the dip itself counts.
-                if (_baseline.Any(atom => !now.Contains(atom)))
+                // A drop that comes back with the same address inside the settle time (including when the
+                // machine started offline and briefly bounced inside SettleTime) still broke every connection
+                // Tor had open on it, so the dip itself counts.
+                if (_baseline.Any(atom => !now.Contains(atom)) ||
+                    _seenDuringSettle.Any(atom => !now.Contains(atom)))
                 {
                     _lostSomething = true;
                 }
 
+                _seenDuringSettle.UnionWith(now);
                 _timer.Change(SettleTime, Timeout.InfiniteTimeSpan);
             }
         }
@@ -115,7 +142,9 @@ public sealed class NetworkWatcher : IDisposable
                 }
 
                 var now = Snapshot();
-                lost = _lostSomething || _baseline.Any(atom => !now.Contains(atom));
+                lost = _lostSomething ||
+                       _baseline.Any(atom => !now.Contains(atom)) ||
+                       _seenDuringSettle.Any(atom => !now.Contains(atom));
                 var arrived = _baseline.Count == 0 && now.Count > 0;
 
                 changed = lost || arrived;
@@ -127,6 +156,7 @@ public sealed class NetworkWatcher : IDisposable
                 }
 
                 _baseline = now;
+                _seenDuringSettle.Clear();
                 _lostSomething = false;
             }
         }

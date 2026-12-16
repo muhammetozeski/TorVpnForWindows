@@ -14,8 +14,9 @@ sidecar (which injects conflicting flags and spawns wrapper processes), missing 
 `wintun.dll` for `sing-box.exe`, or marked faulty after a runtime or TUN startup failure, in which
 case resolution falls back to the bundled binary (`WithBundledSingBoxFallback`) and synchronously
 notifies active WFP sessions (`Binaries.InfrastructurePathRegistered`). The transport's whitespace
-restriction is handled by `TorRcBuilder` using an available short path or a staged space-free alias
-beneath `AppCache\pt`.
+restriction is handled by `TorRcBuilder` using `ExecutablePaths.ShortFormOf` or a staged space-free alias
+beneath `AppPaths.StagedPtRoots` (`AppCache\pt` first, with neutral temporary fallback directories swept on
+teardown and startup recovery).
 
 `PortableDataMigration.Run` imports the former per-user layout only when portable settings are
 absent and a legacy `settings.json` exists. It copies current languages,
@@ -36,8 +37,9 @@ expansion or non-empty override load, records each field's compiled `CodeDefault
 live static values across profile loads, switches and resets without cross-profile leakage. Saving
 succeeds before a replacement value is published.
 
-`AppSettings.Save` writes a temporary file with `FileOptions.WriteThrough` and `Flush(flushToDisk: true)`
-before atomically replacing the only settings document;
+`AppSettings.Save` delegates to `AtomicFile.WriteAllBytes(..., writeThrough: true)` (`FileOptions.WriteThrough`
+and `Flush(flushToDisk: true)`), which is the shared atomic persistence path across settings, bridge cache,
+session configurations, tool stamps, child-process records, connectivity-guard snapshots and editable language files;
 no previous/broken/recovery copy is generated next to `settings.json`. The temporary file is removed after success or
 failure. Sharing violations receive bounded retries. Save failure reaches the action's boundary
 and leaves the selected in-memory value unchanged. Unreadable settings are reported by `AppSettings.Load`

@@ -17,12 +17,13 @@ namespace TorVpnForWindows.Core;
 public sealed class KillSwitchGuard : IDisposable
 {
     const bool IsLogEnabled = true;
-    private const ushort HttpsPort = 443;
+    private const ushort HttpsPort = EncryptedDns.DefaultHttpsPort;
 
     // Weights inside our own sublayer. The block sits at the bottom; every permit outranks it.
     private const byte WeightBlock = 1;
     private const byte WeightPermitDirectWhenConnected = 2;
     private const byte WeightBlockWhitelist = 3;
+    private const byte WeightBlockPlaintextNameLeaks = 4;
     private const byte WeightPermitDhcp = 6;
     private const byte WeightPermitEncryptedDns = 7;
     private const byte WeightPermitLoopback = 8;
@@ -123,12 +124,13 @@ public sealed class KillSwitchGuard : IDisposable
                     }
                 }
 
+                var attemptedPermits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var newlyPermitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var executable in permittedExecutables)
                 {
-                    if (newlyPermitted.Add(executable))
+                    if (attemptedPermits.Add(executable) && AddApplicationPermit(next, executable))
                     {
-                        AddApplicationPermit(next, executable);
+                        newlyPermitted.Add(executable);
                     }
                 }
 
@@ -145,10 +147,11 @@ public sealed class KillSwitchGuard : IDisposable
                     _permittedInSession.Add(item);
                 }
 
-                _armedConfiguration = configuration;
                 // Fail-closed: if any whitelist target could not be converted into a WFP AppId,
-                // keep direct non-tunnel bypass disabled so that unreadable target cannot leak.
+                // keep direct non-tunnel bypass disabled so that unreadable target cannot leak,
+                // and leave _armedConfiguration uncached so subsequent Arm calls retry.
                 _allowDirectWithTunnel = blockOnly is not null && allWhitelistBlocksInstalled;
+                _armedConfiguration = allWhitelistBlocksInstalled ? configuration : null;
 
                 Log(blockOnly is null
                     ? $"Kill switch {(wasArmed ? "rebuilt" : "armed")}; {permittedExecutables.Count} executable(s) permitted"
@@ -197,6 +200,12 @@ public sealed class KillSwitchGuard : IDisposable
 
                 if (_allowDirectWithTunnel)
                 {
+                    // Block plaintext DNS (53), mDNS (5353), LLMNR (5355), and NetBIOS (137/138) outside the
+                    // tunnel (weight 4 < WeightPermitLoopback 8 < WeightPermitTunnel 9) so Windows Dnscache
+                    // (svchost.exe) and non-whitelisted apps never leak DNS or local discovery queries onto
+                    // corporate Wi-Fi when AllowLan excludes RFC 1918 subnets from TUN routes.
+                    AddPlaintextNameLeakBlocks(_session, _tunnelFilterIds);
+
                     // Listed applications have a heavier block and still require the tunnel.
                     // Put these first so CloseTunnel revokes direct access before the tunnel permit.
                     _tunnelFilterIds.Insert(0, _session.AddFilter(WfpSession.LayerAleAuthConnectV4, WfpSession.ActionPermit,
@@ -245,8 +254,14 @@ public sealed class KillSwitchGuard : IDisposable
 
                 try
                 {
-                    AddApplicationPermit(_session, spelling);
-                    Log($"Kill switch: also permitting {spelling}", isRun: IsLogEnabled);
+                    if (AddApplicationPermit(_session, spelling))
+                    {
+                        Log($"Kill switch: also permitting {spelling}", isRun: IsLogEnabled);
+                    }
+                    else
+                    {
+                        _permittedInSession.Remove(spelling);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -370,18 +385,43 @@ public sealed class KillSwitchGuard : IDisposable
         return true;
     }
 
-    private static void AddApplicationPermit(WfpSession session, string executablePath)
+    private static void AddPlaintextNameLeakBlocks(WfpSession session, List<ulong> filterIds)
+    {
+        foreach (var layer in new[] { WfpSession.LayerAleAuthConnectV4, WfpSession.LayerAleAuthConnectV6 })
+        {
+            filterIds.Add(session.AddFilter(layer, WfpSession.ActionBlock, WeightBlockPlaintextNameLeaks,
+                "block plaintext UDP DNS outside tunnel",
+                WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(WfpSession.PortDns)));
+            filterIds.Add(session.AddFilter(layer, WfpSession.ActionBlock, WeightBlockPlaintextNameLeaks,
+                "block plaintext TCP DNS outside tunnel",
+                WfpSession.Protocol(WfpSession.ProtocolTcp), WfpSession.RemotePort(WfpSession.PortDns)));
+            filterIds.Add(session.AddFilter(layer, WfpSession.ActionBlock, WeightBlockPlaintextNameLeaks,
+                "block mDNS outside tunnel",
+                WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(WfpSession.PortMdns)));
+            filterIds.Add(session.AddFilter(layer, WfpSession.ActionBlock, WeightBlockPlaintextNameLeaks,
+                "block LLMNR outside tunnel",
+                WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(WfpSession.PortLlmnr)));
+            filterIds.Add(session.AddFilter(layer, WfpSession.ActionBlock, WeightBlockPlaintextNameLeaks,
+                "block NetBIOS-NS outside tunnel",
+                WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(WfpSession.PortNetBiosNs)));
+            filterIds.Add(session.AddFilter(layer, WfpSession.ActionBlock, WeightBlockPlaintextNameLeaks,
+                "block NetBIOS-DGM outside tunnel",
+                WfpSession.Protocol(WfpSession.ProtocolUdp), WfpSession.RemotePort(WfpSession.PortNetBiosDgm)));
+        }
+    }
+
+    private static bool AddApplicationPermit(WfpSession session, string executablePath)
     {
         if (!File.Exists(executablePath))
         {
             Log($"Kill switch: not permitting {executablePath}, the file does not exist", isRun: IsLogEnabled);
-            return;
+            return false;
         }
 
         using var appId = WfpSession.AppId.For(executablePath);
         if (appId is null)
         {
-            return;
+            return false;
         }
 
         var name = Path.GetFileName(executablePath);
@@ -389,6 +429,7 @@ public sealed class KillSwitchGuard : IDisposable
             $"permit IPv4 for {name}", appId.Condition);
         session.AddFilter(WfpSession.LayerAleAuthConnectV6, WfpSession.ActionPermit, WeightPermitApp,
             $"permit IPv6 for {name}", appId.Condition);
+        return true;
     }
 
     private bool CloseTunnelCore()

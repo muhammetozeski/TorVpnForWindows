@@ -97,6 +97,9 @@ internal static class ControlCases
             }
             Check("sending after disposal throws IOException instead of ObjectDisposedException", disposedCleanly && !control.IsConnected);
 
+            Check("515 cookie-rotation auth retry closes first socket cleanly without poisoning retry reader",
+                await VerifyCookieRotationAuthRetryAsync(folder));
+
             Check("SOCKS5 client connects with remote domain resolution (ATYP 0x03)",
                 await VerifySocks5DomainHandshakeAsync());
         }
@@ -217,6 +220,70 @@ internal static class ControlCases
         var observed = await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
         return observed.Atyp == 0x03 &&
                string.Equals(observed.Host, "check.torproject.org", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<bool> VerifyCookieRotationAuthRetryAsync(string folder)
+    {
+        var retryCookiePath = Path.Combine(folder, "retry_auth_cookie");
+        var staleCookie = Enumerable.Range(0, 32).Select(i => (byte)(0xA0 + i)).ToArray();
+        var freshCookie = Enumerable.Range(0, 32).Select(i => (byte)(0x10 + i)).ToArray();
+        var freshHex = Convert.ToHexString(freshCookie);
+        await File.WriteAllBytesAsync(retryCookiePath, staleCookie);
+
+        using var retryListener = new TcpListener(IPAddress.Loopback, 0);
+        retryListener.Start();
+        var port = ((IPEndPoint)retryListener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            // Connection 1: client authenticates with stale cookie -> overwrite cookie with freshCookie and reply 515.
+            using (var first = await retryListener.AcceptTcpClientAsync())
+            await using (var s1 = first.GetStream())
+            using (var r1 = new StreamReader(s1, Encoding.ASCII))
+            await using (var w1 = new StreamWriter(s1, Encoding.ASCII) { AutoFlush = true, NewLine = "\r\n" })
+            {
+                _ = await r1.ReadLineAsync();
+                await File.WriteAllBytesAsync(retryCookiePath, freshCookie);
+                await w1.WriteLineAsync("515 Authentication failed: Wrong length or stale cookie");
+            }
+
+            // Connection 2: client must reconnect with freshCookie and complete SETEVENTS + GETINFO cleanly.
+            using (var second = await retryListener.AcceptTcpClientAsync())
+            await using (var s2 = second.GetStream())
+            using (var r2 = new StreamReader(s2, Encoding.ASCII))
+            await using (var w2 = new StreamWriter(s2, Encoding.ASCII) { AutoFlush = true, NewLine = "\r\n" })
+            {
+                var authLine = await r2.ReadLineAsync();
+                if (!string.Equals(authLine, $"AUTHENTICATE {freshHex}", StringComparison.OrdinalIgnoreCase))
+                {
+                    await w2.WriteLineAsync("515 Unexpected cookie");
+                    return false;
+                }
+
+                await w2.WriteLineAsync("250 OK");
+                var setEvents = await r2.ReadLineAsync();
+                if (setEvents is null || !setEvents.StartsWith("SETEVENTS ", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                await w2.WriteLineAsync("250 OK");
+                var getInfo = await r2.ReadLineAsync();
+                if (string.Equals(getInfo, "GETINFO status/circuit-established", StringComparison.Ordinal))
+                {
+                    await w2.WriteLineAsync("250-status/circuit-established=1");
+                    await w2.WriteLineAsync("250 OK");
+                }
+
+                return true;
+            }
+        });
+
+        await using var retryClient = new TorControlClient();
+        await retryClient.ConnectAsync(port, retryCookiePath, CancellationToken.None);
+        var val = await retryClient.GetInfoAsync("status/circuit-established");
+        var serverOk = await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+        return serverOk && val == "1";
     }
 
     private static void Check(string name, bool passed)

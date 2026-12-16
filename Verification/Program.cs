@@ -208,7 +208,9 @@ internal static class Program
 
         Check(asyncDelayEntry.TryParseInput("450", out var msParsed), "TimeSpan FromMilliseconds entry parses milliseconds");
         settings.SetAdvanced(asyncDelayEntry, msParsed);
-        Check(BridgeProvider.CacheLifetime == TimeSpan.FromDays(3), "Unchanged [ShowInUI] entry keeps its compiled default");
+        Check((TimeSpan)asyncDelayEntry.GetLiveValue() == TimeSpan.FromMilliseconds(450) &&
+              BridgeProvider.CacheLifetime == TimeSpan.FromDays(3),
+            "[ShowInUI] FromMilliseconds updates live TimeSpan while unchanged entries keep compiled defaults");
 
         Check(cacheLifeEntry.TryParseInput("5", out var daysParsed), "TimeSpan FromDays entry parses days");
         settings.SetAdvanced(cacheLifeEntry, daysParsed);
@@ -311,15 +313,18 @@ internal static class Program
                   selfDropRule.GetProperty("process_path_regex").EnumerateArray()
                       .Any(x => Regex.IsMatch("C:\\Tools\\sing-box.exe", x.GetString()!, RegexOptions.CultureInvariant)),
                 $"{mode}: first route rule drops any self-routed sing-box.exe packet entering tun-in");
+            var multicastDropIndex = Array.FindIndex(routeRules, static r =>
+                r.GetProperty("action").GetString() == "reject" &&
+                r.TryGetProperty("method", out var m) && m.GetString() == "drop" &&
+                r.TryGetProperty("ip_cidr", out var cidrs) &&
+                cidrs.EnumerateArray().Select(c => c.GetString()).SequenceEqual(["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"]));
+            var hijackDnsIndex = Array.FindIndex(routeRules, static r => r.GetProperty("action").GetString() == "hijack-dns");
+            Check(multicastDropIndex == 1 && hijackDnsIndex > multicastDropIndex,
+                $"{mode}: multicast and broadcast ranges are dropped BEFORE sniff/hijack-dns so mDNS/LLMNR never leak into DNS");
             Check(!routeRules.Where(r => r.TryGetProperty("outbound", out var ob) && ob.GetString() == "direct-out" && r.TryGetProperty("process_path_regex", out _))
                       .SelectMany(r => r.GetProperty("process_path_regex").EnumerateArray())
                       .Any(x => Regex.IsMatch("C:\\Tools\\sing-box.exe", x.GetString()!, RegexOptions.CultureInvariant)),
                 $"{mode}: sing-box.exe never matches a direct-out route rule");
-            Check(routeRules.Any(r => r.GetProperty("action").GetString() == "reject" &&
-                                      r.TryGetProperty("method", out var m) && m.GetString() == "drop" &&
-                                      r.TryGetProperty("ip_cidr", out var cidrs) &&
-                                      cidrs.EnumerateArray().Select(c => c.GetString()).SequenceEqual(["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"])),
-                $"{mode}: multicast and broadcast ranges are dropped on tun-in before direct-out rules");
             Check(routeRules.Any(r => r.GetProperty("action").GetString() == "reject" &&
                                       r.TryGetProperty("ip_cidr", out var v6) &&
                                       v6.EnumerateArray().Select(c => c.GetString()).SequenceEqual(["::/0"])),
@@ -390,6 +395,19 @@ internal static class Program
         }
 
         // Dynamic TUN subnet collision avoidance (e.g. Hyper-V Default Switch randomly claiming 172.19.0.1/20 at boot):
+        Check(!NetworkProbe.TryParseIpv4Cidr("198.18/15", out _, out _, out _, out _) &&
+              !NetworkProbe.TryParseIpv4Cidr("172.19.1/30", out _, out _, out _, out _) &&
+              !NetworkProbe.IsValidTunIpv4HostCidr("172.19.0.0/30", out _, out _, out _, out _) &&
+              !NetworkProbe.IsValidTunIpv4HostCidr("172.19.0.3/30", out _, out _, out _, out _) &&
+              !NetworkProbe.IsValidTunIpv4HostCidr("169.254.1.1/30", out _, out _, out _, out _) &&
+              !NetworkProbe.IsValidOnionMapRange("10.0.0.0/15", out _, out _, out _),
+            "Strict CIDR validators reject inet_aton shorthand, /30 network/broadcast addresses, link-local TUNs, and RFC 1918 OnionMapRanges");
+        Check(NetworkProbe.TrySplitHostPort("[2001:db8::42]:8443", out var splitV6Host, out var splitV6Port) &&
+              splitV6Host == "2001:db8::42" && splitV6Port == 8443 &&
+              NetworkProbe.TrySplitHostPort("bridge.example.com:443", out var splitDnsHost, out var splitDnsPort) &&
+              splitDnsHost == "bridge.example.com" && splitDnsPort == 443 &&
+              !NetworkProbe.TrySplitHostPort("2001:db8::42", out _, out _),
+            "Centralized NetworkProbe.TrySplitHostPort parses bracketed IPv6 and host:port while rejecting unbracketed IPv6");
         Check(NetworkProbe.TryParseIpv4Cidr("172.19.0.1/20", out _, out _, out var hvStart, out var hvEnd),
             "CIDR parser computes Hyper-V /20 network bounds");
         Check(NetworkProbe.TryParseIpv4Cidr("10.240.137.70/24", out _, out _, out var lanStart, out var lanEnd),
@@ -757,6 +775,70 @@ internal static class Program
         Check(singleFrontDialFail.Count == 0 && fullMeekOrFail.SetEquals([0]),
             "Multi-front Meek bridge ignores single-front lyrebird dial rotation errors and only marks line failed on full OR connection failure");
 
+        // Stealth User-Agent, anti-unbridged TorRcBuilder invariant, positional hostname & Snowflake ampcache/sqsqueue DoH resolution,
+        // dual-stack A+AAAA hosts mapping, EarlyBridgeFailureMaxProgress >= 15, and single-front targets= correlation:
+        Check(!AppConstants.NeutralHttpUserAgent.Contains("tor", StringComparison.OrdinalIgnoreCase) &&
+              !AppConstants.HttpUserAgent.Contains("tor", StringComparison.OrdinalIgnoreCase),
+            "Outgoing HTTP User-Agent carries zero Tor or application-identifying tokens");
+
+        bool rejectedEmptyBridgedTorRc = false;
+        try
+        {
+            _ = TorRcBuilder.Build(
+                new SettingsValues { BridgeMode = BridgeMode.Obfs4 },
+                new SessionEndpoints(9250, 9253, 9251),
+                ["# comment only", "   ", "Bridge   "],
+                "C:\\Tools\\lyrebird.exe");
+        }
+        catch (EmptyCustomBridgesException)
+        {
+            rejectedEmptyBridgedTorRc = true;
+        }
+        Check(rejectedEmptyBridgedTorRc,
+            "TorRcBuilder refuses to emit an unbridged or 0-Bridge torrc whenever BridgeMode != None");
+
+        var positionalAndAmpLines = new[]
+        {
+            "obfs4 relay.positional.example:8443 5EDAC3B810E12B01F6FD8050D2FD3E277B289A08 cert=example iat-mode=0",
+            "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://snowflake-broker.torproject.net/ ampcache=https://amp.cache.example/ sqsqueue=https://sqs.us-east-1.amazonaws.com/queue ice=stun:stun.voip.blackberry.com:3478"
+        };
+        var extractedPositionalNames = BridgeNameResolver.HostnamesIn(positionalAndAmpLines);
+        Check(extractedPositionalNames.Contains("relay.positional.example", StringComparer.OrdinalIgnoreCase) &&
+              extractedPositionalNames.Contains("amp.cache.example", StringComparer.OrdinalIgnoreCase) &&
+              extractedPositionalNames.Contains("sqs.us-east-1.amazonaws.com", StringComparer.OrdinalIgnoreCase),
+            "BridgeNameResolver extracts positional bridge hostnames plus Snowflake ampcache= and sqsqueue= domains");
+
+        List<(string Name, System.Net.IPAddress Address)>? dualStackWritten = null;
+        var multiFamilyMap = new Dictionary<string, IReadOnlyList<System.Net.IPAddress>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["relay.positional.example"] = [System.Net.IPAddress.Parse("198.51.100.77"), System.Net.IPAddress.Parse("2001:db8::77")],
+            ["snowflake-broker.torproject.net"] = [System.Net.IPAddress.Parse("198.51.100.88"), System.Net.IPAddress.Parse("2001:db8::88")],
+            ["amp.cache.example"] = [System.Net.IPAddress.Parse("198.51.100.89")],
+            ["sqs.us-east-1.amazonaws.com"] = [System.Net.IPAddress.Parse("198.51.100.90")],
+            ["stun.voip.blackberry.com"] = [System.Net.IPAddress.Parse("198.51.100.91")]
+        };
+        var (rewrittenPositional, _) = BridgeNameResolver.FilterAndWriteResolvedBridgesMulti(
+            positionalAndAmpLines,
+            multiFamilyMap,
+            entries => { dualStackWritten = [.. entries]; return true; });
+        Check(rewrittenPositional.Count == 2 &&
+              rewrittenPositional[0].StartsWith("obfs4 198.51.100.77:8443 ", StringComparison.Ordinal) &&
+              dualStackWritten is not null &&
+              dualStackWritten.Any(e => e.Name.Equals("snowflake-broker.torproject.net", StringComparison.OrdinalIgnoreCase) &&
+                                        e.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) &&
+              dualStackWritten.Any(e => e.Name.Equals("snowflake-broker.torproject.net", StringComparison.OrdinalIgnoreCase) &&
+                                        e.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6),
+            "Positional bridge hostnames rewrite to numeric IP literals and dual-stack hosts write both A and AAAA entries");
+
+        var singleTargetMeek = MeekFronts.ApplyTo(
+            ["meek_lite 192.0.2.20:80 97700DFE9F483596DDA6264C4D7DF7641E1E39CE url=https://1603026938.rsc.cdn77.org front=www.phpmyadmin.net"],
+            "www.phpmyadmin.net");
+        var singleTargetFail = TorRunner.MatchFailedBridgeIndices(
+            singleTargetMeek,
+            ["Dec 16 12:00:02.000 [err] Managed proxy \"lyrebird.exe\": Error dialing: error dialing www.phpmyadmin.net:443: timeout"]);
+        Check(TorRunner.EarlyBridgeFailureMaxProgress >= 15 && singleTargetFail.SetEquals([0]),
+            "EarlyBridgeFailureMaxProgress sits past local 10% conn_done_pt and single-front targets= dial failures match accurately");
+
         // Single-label intranet hostname leak prevention + IPv6/bare STUN host extraction:
         var iceAndSingleLabel = new[]
         {
@@ -866,6 +948,24 @@ internal static class Program
             string shortcut = Path.Combine(folder, "typed.lnk");
             TorVpnForWindows.Ui.WindowChromeHelper.CreateShortcut(shortcut, Environment.ProcessPath!, "--profile \"Work\"");
             Check(new FileInfo(shortcut).Length > 0, "Typed shell interface creates a real shortcut");
+
+            // >= 260-char extended path emits unprefixed Win32 spelling for sing-box process_path_regex matching:
+            string veryLongWin32 = @"C:\" + string.Join(@"\", Enumerable.Repeat("LongDirectorySegmentName12345", 10)) + @"\App.exe";
+            string extendedLong = @"\\?\" + veryLongWin32;
+            var longSpellings = ProgramListRules.SpellingsOf([extendedLong]);
+            Check(longSpellings.Contains(veryLongWin32, StringComparer.OrdinalIgnoreCase) &&
+                  NetworkPolicy.PathPatterns(longSpellings).Any(p => Regex.IsMatch(veryLongWin32, p, RegexOptions.CultureInvariant)),
+                "Long (>= 260-char) \\\\?\\ executable spellings also emit unprefixed Win32 path regexes for sing-box");
+
+            // Tray tooltip truncation, embedded state icons, and embedded English fallback:
+            Check(TorVpnForWindows.Ui.TrayIcon.TruncateTooltip(new string('A', 120)).Length == TorVpnForWindows.Ui.TrayIcon.MaxTooltipLength,
+                "TrayIcon truncates >= 64-character localized tooltips safely below WinForms NotifyIcon limit");
+            foreach (var state in Enum.GetValues<VpnState>())
+            {
+                Check(TorVpnForWindows.Ui.StateIcons.ForTray(state) is not null &&
+                      TorVpnForWindows.Ui.StateIcons.ForWindow(state) is not null,
+                    $"Embedded icon loads cleanly for VpnState.{state}");
+            }
         }
         finally { Environment.SetEnvironmentVariable("PATH", originalPath); Environment.CurrentDirectory = originalDirectory; }
     }

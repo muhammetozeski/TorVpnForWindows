@@ -12,6 +12,7 @@ namespace TorVpnForWindows.Ui;
 public sealed class TrayIcon : IDisposable
 {
     const bool IsLogEnabled = true;
+    public const int MaxTooltipLength = 62;
     private readonly NotifyIcon _icon;
     private readonly ToolStripMenuItem _showItem;
     private readonly ToolStripMenuItem _connectItem;
@@ -49,7 +50,7 @@ public sealed class TrayIcon : IDisposable
         _icon = new NotifyIcon
         {
             Icon = StateIcons.ForTray(VpnState.Disconnected),
-            Text = Strings.TrayTipDisconnected,
+            Text = TruncateTooltip(Strings.TrayTipDisconnected),
             Visible = true,
             ContextMenuStrip = menu
         };
@@ -71,7 +72,7 @@ public sealed class TrayIcon : IDisposable
         if (_disposed) return;
         // The tooltip is capped at 63 characters by the shell, so keep it to the essentials.
         var text = connected ? Strings.TrayTipConnected : Strings.TrayTipDisconnected;
-        _icon.Text = text.Length > 62 ? text[..62] : text;
+        _icon.Text = TruncateTooltip(text);
 
         try
         {
@@ -86,6 +87,16 @@ public sealed class TrayIcon : IDisposable
         // only disconnect makes sense.
         _connectItem.Enabled = state is VpnState.Disconnected or VpnState.Failed;
         _disconnectItem.Enabled = state is not (VpnState.Disconnected or VpnState.Disconnecting);
+    }
+
+    public static string TruncateTooltip(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return AppConstants.DisplayName;
+        }
+
+        return text.Length > MaxTooltipLength ? text[..MaxTooltipLength] : text;
     }
 
     public void Dispose()

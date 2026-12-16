@@ -159,7 +159,10 @@ public static class ChildProcessRegistry
         // Also sweep any orphaned process executing from THIS installation's own AppData\Tools
         // directory (never touching external Scoop or Tor Browser binaries), in case a hard power
         // loss or crash stranded a bundled helper holding tor-data\lock or the Wintun adapter.
-        KillOrphanedBundledHelpers();
+        foreach (var path in AppPaths.StagedPtRoots)
+        {
+            SweepStagedTransportArtifacts(path);
+        }
     }
 
     private static void KillOrphanedBundledHelpers()
@@ -171,12 +174,23 @@ public static class ChildProcessRegistry
             ("lyrebird", AppPaths.BundledLyrebirdExe)
         ];
 
-        var stagedPtRoot = Path.GetFullPath(Path.Combine(AppPaths.AppCache, "pt")) + Path.DirectorySeparatorChar;
+        var stagedPtPrefixes = AppPaths.StagedPtRoots
+            .Where(static root => !string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
+            .SelectMany(static root =>
+            {
+                var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
+                var shortForm = ExecutablePaths.ShortFormOf(root);
+                return !string.IsNullOrWhiteSpace(shortForm)
+                    ? new[] { full, Path.TrimEndingDirectorySeparator(Path.GetFullPath(shortForm)) + Path.DirectorySeparatorChar }
+                    : [full];
+            })
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
 
         foreach (var (processName, bundledPath) in targets)
         {
             var bundledExists = File.Exists(bundledPath);
-            var checkStagedPt = processName.Equals("lyrebird", StringComparison.OrdinalIgnoreCase) && Directory.Exists(stagedPtRoot);
+            var checkStagedPt = processName.Equals("lyrebird", StringComparison.OrdinalIgnoreCase) && stagedPtPrefixes.Length > 0;
             if (!bundledExists && !checkStagedPt)
             {
                 continue;
@@ -214,9 +228,10 @@ public static class ChildProcessRegistry
                         continue;
                     }
 
+                    var fullImagePath = Path.GetFullPath(imagePath);
                     var matchesBundled = bundledExists && ExecutablePaths.SameFile(imagePath, bundledPath);
                     var matchesStagedPt = checkStagedPt &&
-                        Path.GetFullPath(imagePath).StartsWith(stagedPtRoot, StringComparison.OrdinalIgnoreCase);
+                        stagedPtPrefixes.Any(prefix => fullImagePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
                     if (!matchesBundled && !matchesStagedPt)
                     {
                         continue;
@@ -224,7 +239,7 @@ public static class ChildProcessRegistry
 
                     Log($"Stopping orphaned bundled helper {processName} (PID {process.Id}) at {imagePath}", isRun: IsLogEnabled);
                     process.Kill(entireProcessTree: true);
-                    process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000));
+                    process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 500, 30000));
                 }
                 catch (Exception ex)
                 {
@@ -238,18 +253,54 @@ public static class ChildProcessRegistry
         }
     }
 
+    private static void SweepStagedTransportArtifacts(string? root)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(root) ||
+                string.Equals(Path.GetFullPath(root), Path.GetFullPath(AppPaths.PtStagingDir), StringComparison.OrdinalIgnoreCase) ||
+                !Directory.Exists(root))
+            {
+                return;
+            }
+
+            foreach (var entry in Directory.GetDirectories(root))
+            {
+                var name = Path.GetFileName(entry);
+                if (!name.StartsWith("dir_", StringComparison.OrdinalIgnoreCase) &&
+                    !name.StartsWith("bin_", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        Directory.Delete(entry);
+                    }
+                    else
+                    {
+                        Directory.Delete(entry, recursive: true);
+                    }
+                }
+                catch
+                {
+                    // Active or locked file; next startup sweep cleans it.
+                }
+            }
+        }
+        catch
+        {
+            // Non-critical temporary staging sweep.
+        }
+    }
+
     private static void Persist()
     {
         try
         {
-            ExecuteResiliently(() =>
-            {
-                Directory.CreateDirectory(AppPaths.SessionDir);
-                var temp = AppPaths.ChildProcessFile + ".tmp";
-                File.WriteAllText(temp, JsonSerializer.Serialize(Current, SerializerOptions));
-                File.Move(temp, AppPaths.ChildProcessFile, overwrite: true);
-                return true;
-            }, static error => error is IOException or UnauthorizedAccessException);
+            AtomicFile.WriteAllText(AppPaths.ChildProcessFile, JsonSerializer.Serialize(Current, SerializerOptions));
         }
         catch (Exception ex)
         {

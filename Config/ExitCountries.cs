@@ -28,18 +28,7 @@ public static class ExitCountries
 
         foreach (var code in Codes)
         {
-            string name;
-            try
-            {
-                name = new RegionInfo(code.ToUpperInvariant()).DisplayName;
-            }
-            catch (ArgumentException)
-            {
-                // Windows does not know this region; fall back to the raw code rather than dropping it.
-                name = code.ToUpperInvariant();
-            }
-
-            items.Add(new ExitCountry(code, name));
+            items.Add(new ExitCountry(code, DisplayNameOf(code)));
         }
 
         items.Sort((a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCulture));

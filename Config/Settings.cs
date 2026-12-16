@@ -476,8 +476,7 @@ public record SettingsValues
                 ? MeekFronts.Mixed
                 : MeekFronts.IsKnown(front) ? front : null,
             BridgeMode = Enum.IsDefined(BridgeMode) ? BridgeMode : defaults.BridgeMode,
-            CustomBridges = CustomBridges.IsDefault ? [] : [.. CustomBridges.Select(line => line?.Trim() ?? string.Empty)
-                .Where(line => line.Length > 0 && !line.StartsWith('#'))],
+            CustomBridges = CustomBridges.IsDefault ? [] : [.. BridgeProvider.CleanBridgeLines(CustomBridges)],
             BridgeFallbacks = (BridgeFallbacks ?? BridgeFallbacks.Default).Normalized(),
             InternetLists = (InternetLists ?? new()).Normalized(),
             TunnelLists = (TunnelLists ?? new()).Normalized(),
@@ -1006,31 +1005,8 @@ public sealed class AppSettings
     /// <param name="document">The transaction's complete staged state.</param>
     void Write(SettingsDocument document)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        string temporary = FilePath + ".tmp";
-        try
-        {
-            var payload = JsonSerializer.SerializeToUtf8Bytes(document, SerializerOptions);
-            ExecuteResiliently(() =>
-            {
-                using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-                {
-                    stream.Write(payload);
-                    stream.Flush(flushToDisk: true);
-                }
-
-                if (File.Exists(FilePath)) File.Replace(temporary, FilePath, null); else File.Move(temporary, FilePath);
-                return true;
-            }, IsSharingViolation);
-        }
-        finally
-        {
-            try
-            {
-                ExecuteResiliently(() => { if (File.Exists(temporary)) File.Delete(temporary); return true; }, IsSharingViolation);
-            }
-            catch (Exception cleanupError) { Log("Removing the settings temporary file failed", cleanupError, isRun: IsLogEnabled); }
-        }
+        var payload = JsonSerializer.SerializeToUtf8Bytes(document, SerializerOptions);
+        AtomicFile.WriteAllBytes(FilePath, payload, writeThrough: true);
         Log($"Saved profile '{document.SelectedProfileName}' to {FilePath}", isRun: IsLogEnabled);
     }
 

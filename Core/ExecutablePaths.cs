@@ -58,7 +58,7 @@ public static partial class ExecutablePaths
         {
             // Open with zero desired data access (metadata only) so ACL-restricted WindowsApps
             // packages and exclusively locked files still resolve symlinks, junctions and casing.
-            using var metadataHandle = CreateFileW(full, 0, FileShareAll, nint.Zero, OpenExisting, FileFlagBackupSemantics, nint.Zero);
+            using var metadataHandle = CreateFileW(EnsureWin32LongPathPrefix(full), 0, FileShareAll, nint.Zero, OpenExisting, FileFlagBackupSemantics, nint.Zero);
             if (!metadataHandle.IsInvalid)
             {
                 var finalFromMetadata = FinalPathOf(metadataHandle);
@@ -407,32 +407,54 @@ public static partial class ExecutablePaths
         return path;
     }
 
-    private static string? LongFormOf(string path)
+    private static string EnsureWin32LongPathPrefix(string path)
     {
-        var buffer = new char[1024];
-        var length = GetLongPathNameW(path, buffer, (uint)buffer.Length);
-
-        if (length >= buffer.Length)
+        if (path.Length < 260 || path.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
-            buffer = new char[length + 1];
-            length = GetLongPathNameW(path, buffer, (uint)buffer.Length);
+            return path;
         }
 
-        return length == 0 || length >= buffer.Length ? null : new string(buffer, 0, (int)length);
+        if (path.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return @"\\?\UNC\" + path[2..];
+        }
+
+        return @"\\?\" + path;
     }
 
-    private static string? ShortFormOf(string path)
+    private static string? LongFormOf(string path)
     {
+        var target = EnsureWin32LongPathPrefix(path);
         var buffer = new char[1024];
-        var length = GetShortPathNameW(path, buffer, (uint)buffer.Length);
+        var length = GetLongPathNameW(target, buffer, (uint)buffer.Length);
 
         if (length >= buffer.Length)
         {
             buffer = new char[length + 1];
-            length = GetShortPathNameW(path, buffer, (uint)buffer.Length);
+            length = GetLongPathNameW(target, buffer, (uint)buffer.Length);
         }
 
-        return length == 0 || length >= buffer.Length ? null : new string(buffer, 0, (int)length);
+        return length == 0 || length >= buffer.Length ? null : StripDevicePrefix(new string(buffer, 0, (int)length));
+    }
+
+    public static string? ShortFormOf(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        var target = EnsureWin32LongPathPrefix(path);
+        var buffer = new char[1024];
+        var length = GetShortPathNameW(target, buffer, (uint)buffer.Length);
+
+        if (length >= buffer.Length)
+        {
+            buffer = new char[length + 1];
+            length = GetShortPathNameW(target, buffer, (uint)buffer.Length);
+        }
+
+        return length == 0 || length >= buffer.Length ? null : StripDevicePrefix(new string(buffer, 0, (int)length));
     }
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
