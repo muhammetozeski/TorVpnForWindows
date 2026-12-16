@@ -53,15 +53,28 @@ public sealed partial class TorRunner : IAsyncDisposable
     /// <summary>Raised when tor.exe exits without being asked to.</summary>
     public event Action<int>? Exited;
 
+    /// <summary>True once tor.exe has opened and authenticated its local control port during this StartAsync call.</summary>
+    public bool ControlPortAuthenticated { get; private set; }
+
+    private sealed record ConfiguredBridgeDescriptor(
+        int Index,
+        bool HasMultiFronts,
+        string? AddrPort,
+        string? Fingerprint,
+        HashSet<string> UrlEndpoints,
+        HashSet<string> UrlHosts);
+
     private readonly Lock _bridgeFailureGate = new();
-    private readonly HashSet<string> _failedBridges = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _progressGate = new();
+    private readonly HashSet<int> _failedBridgeIndices = [];
+    private IReadOnlyList<ConfiguredBridgeDescriptor> _bridgeDescriptors = [];
     private TaskCompletionSource<string>? _earlyBridgeFailure;
     private Binaries? _activeBinaries;
     private volatile bool _portBindFailed;
     private volatile bool _stateFileCorrupt;
     private volatile bool _pathLyrebirdFailed;
-    private bool _stopRequested;
-    private bool _suppressExitNotifications;
+    private volatile bool _stopRequested;
+    private volatile bool _suppressExitNotifications;
     private volatile int _lastReportedProgress = -1;
 
     /// <summary>The effective bridge mode this Tor process was started with.</summary>
@@ -75,6 +88,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         BridgeMode? explicitMode = null)
     {
         _activeBinaries = binaries;
+        ControlPortAuthenticated = false;
         var torExe = binaries.Tor.Path;
 
         if (!File.Exists(torExe))
@@ -93,11 +107,6 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         var bridges = await BridgeProvider.ResolveAsync(settings, cancellationToken, fallbackAttempt, explicitMode).ConfigureAwait(false);
         EffectiveBridgeMode = bridges.EffectiveMode;
-        lock (_bridgeFailureGate)
-        {
-            _failedBridges.Clear();
-            _earlyBridgeFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        }
 
         if (bridges.Lines.Count > 0)
         {
@@ -111,6 +120,13 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
 
         BridgeLines = bridges.Lines;
+        var descriptors = BuildBridgeDescriptors(BridgeLines);
+        lock (_bridgeFailureGate)
+        {
+            _bridgeDescriptors = descriptors;
+            _failedBridgeIndices.Clear();
+            _earlyBridgeFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
 
         // Allocate loopback ports immediately before launching tor.exe (after DoH lookups finish)
         // so another process cannot claim an ephemeral port during network resolution.
@@ -118,13 +134,14 @@ public sealed partial class TorRunner : IAsyncDisposable
         Log($"Tor ports: socks={Endpoints.SocksPort} dns={Endpoints.DnsPort} control={Endpoints.ControlPort}, onionRange={Endpoints.EffectiveOnionMapRange}", isRun: IsLogEnabled);
 
         var activeLyrebirdPath = binaries.Lyrebird.Path;
+        string? torTransportPath = null;
         if (bridges.Lines.Count > 0)
         {
-            var torTransportPath = TorRcBuilder.ExecutablePathForTor(activeLyrebirdPath);
+            torTransportPath = TorRcBuilder.ExecutablePathForTor(activeLyrebirdPath);
             binaries.RegisterInfrastructurePath(torTransportPath);
         }
 
-        var torrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath);
+        var torrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath, torTransportPath);
         ExecuteResiliently(() =>
         {
             Directory.CreateDirectory(AppPaths.SessionDir);
@@ -174,7 +191,8 @@ public sealed partial class TorRunner : IAsyncDisposable
             {
                 Binaries.MarkFaulty(binaries.Lyrebird);
                 activeLyrebirdPath = AppPaths.BundledLyrebirdExe;
-                binaries.RegisterInfrastructurePath(TorRcBuilder.ExecutablePathForTor(activeLyrebirdPath));
+                torTransportPath = TorRcBuilder.ExecutablePathForTor(activeLyrebirdPath);
+                binaries.RegisterInfrastructurePath(torTransportPath);
             }
 
             Log($"Tor failed during initial startup ({ex.GetType().Name}: {ex.Message}); clearing transient Tor cache and retrying once", isRun: IsLogEnabled);
@@ -182,7 +200,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             PurgeTransientTorCache(includeCorruptStateFile: _stateFileCorrupt || (earlyExitNonZero && !_portBindFailed));
             TryDeleteStaleCookie(cookiePath);
             Endpoints = ResolveEndpoints(settings, forceDynamicPorts: _portBindFailed, rejectedPorts: _portBindFailed ? failedPorts : null);
-            var freshTorrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath);
+            var freshTorrc = TorRcBuilder.Build(settings, Endpoints, bridges.Lines, activeLyrebirdPath, torTransportPath);
             ExecuteResiliently(() =>
             {
                 var temp = AppPaths.TorRcFile + ".tmp";
@@ -191,12 +209,20 @@ public sealed partial class TorRunner : IAsyncDisposable
                 return true;
             }, static error => error is IOException or UnauthorizedAccessException);
 
+            lock (_bridgeFailureGate)
+            {
+                _failedBridgeIndices.Clear();
+                _earlyBridgeFailure = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
             _portBindFailed = false;
             _stateFileCorrupt = false;
-            _suppressExitNotifications = false;
+            _pathLyrebirdFailed = false;
+            _suppressExitNotifications = true;
             try
             {
                 await LaunchAndConnectControlAsync(torExe, cookiePath, cancellationToken).ConfigureAwait(false);
+                _suppressExitNotifications = false;
             }
             catch
             {
@@ -258,6 +284,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         };
 
         await _control.ConnectAsync(Endpoints.ControlPort, cookiePath, cancellationToken).ConfigureAwait(false);
+        ControlPortAuthenticated = true;
     }
 
     /// <summary>
@@ -378,10 +405,25 @@ public sealed partial class TorRunner : IAsyncDisposable
                     earlyFailure = null;
                 }
 
-                if (_process is { HasExited: true })
+                if (_process is { } currentProc)
                 {
-                    throw new InvalidOperationException(
-                        $"tor.exe exited with code {_process.ExitCode} before finishing its bootstrap.");
+                    bool exited = false;
+                    int exitCode = -1;
+                    try
+                    {
+                        exited = currentProc.HasExited;
+                        if (exited) exitCode = currentProc.ExitCode;
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+                    {
+                        exited = true;
+                    }
+
+                    if (exited)
+                    {
+                        throw new InvalidOperationException(
+                            $"tor.exe exited with code {exitCode} before finishing its bootstrap.");
+                    }
                 }
 
                 if (await IsBootstrappedAsync(cancellationToken).ConfigureAwait(false))
@@ -545,10 +587,25 @@ public sealed partial class TorRunner : IAsyncDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (_process is { HasExited: true })
+            if (_process is { } currentProc)
             {
-                throw new InvalidOperationException(
-                    $"tor.exe exited with code {_process.ExitCode} before opening its control port on 127.0.0.1:{port}.");
+                bool exited = false;
+                int exitCode = -1;
+                try
+                {
+                    exited = currentProc.HasExited;
+                    if (exited) exitCode = currentProc.ExitCode;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+                {
+                    exited = true;
+                }
+
+                if (exited)
+                {
+                    throw new InvalidOperationException(
+                        $"tor.exe exited with code {exitCode} before opening its control port on 127.0.0.1:{port}.");
+                }
             }
 
             var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
@@ -569,12 +626,15 @@ public sealed partial class TorRunner : IAsyncDisposable
 
     private void ReportBootstrap(BootstrapStatus status)
     {
-        if (status.Progress == _lastReportedProgress)
+        lock (_progressGate)
         {
-            return;
-        }
+            if (status.Progress <= _lastReportedProgress)
+            {
+                return;
+            }
 
-        _lastReportedProgress = status.Progress;
+            _lastReportedProgress = status.Progress;
+        }
 
         try
         {
@@ -651,7 +711,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             int recordedFailures;
             lock (_bridgeFailureGate)
             {
-                recordedFailures = _failedBridges.Count;
+                recordedFailures = _failedBridgeIndices.Count;
             }
 
             if (recordedFailures > 0)
@@ -663,17 +723,15 @@ public sealed partial class TorRunner : IAsyncDisposable
             return;
         }
 
-        var key = TryExtractFailedBridgeKey(line);
-        if (key is null)
-        {
-            return;
-        }
-
         int failedCount;
         lock (_bridgeFailureGate)
         {
-            _failedBridges.Add(key);
-            failedCount = _failedBridges.Count;
+            if (!RecordBridgeFailureOnDescriptors(_bridgeDescriptors, _failedBridgeIndices, line))
+            {
+                return;
+            }
+
+            failedCount = _failedBridgeIndices.Count;
         }
 
         if (failedCount >= totalBridges && _lastReportedProgress < maxProgress)
@@ -681,6 +739,169 @@ public sealed partial class TorRunner : IAsyncDisposable
             _earlyBridgeFailure?.TrySetResult(
                 $"All {totalBridges} configured bridge(s) failed to connect (stuck at {Math.Max(0, _lastReportedProgress)}%).");
         }
+    }
+
+    /// <summary>
+    /// Evaluates a sequence of Tor/pluggable-transport log lines against <paramref name="bridgeLines"/>
+    /// and returns the distinct 0-based bridge line indices confirmed to have failed.
+    /// </summary>
+    public static HashSet<int> MatchFailedBridgeIndices(IReadOnlyList<string> bridgeLines, IEnumerable<string> logLines)
+    {
+        var descriptors = BuildBridgeDescriptors(bridgeLines);
+        var failed = new HashSet<int>();
+        foreach (var line in logLines)
+        {
+            RecordBridgeFailureOnDescriptors(descriptors, failed, line);
+        }
+
+        return failed;
+    }
+
+    private static IReadOnlyList<ConfiguredBridgeDescriptor> BuildBridgeDescriptors(IReadOnlyList<string> bridgeLines)
+    {
+        var list = new List<ConfiguredBridgeDescriptor>(bridgeLines.Count);
+        for (var i = 0; i < bridgeLines.Count; i++)
+        {
+            var clean = BridgeProvider.StripBridgeDirective(bridgeLines[i]);
+            var tokens = clean.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0)
+            {
+                continue;
+            }
+
+            var hasTransport = tokens.Length > 1 && !tokens[0].Contains(':');
+            var addrToken = hasTransport ? tokens[1] : tokens[0];
+            var fingerprint = tokens.FirstOrDefault(static t => t.Length == 40 && t.All(Uri.IsHexDigit));
+
+            var hasMultiFronts = false;
+            var urlEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var urlHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var token in tokens)
+            {
+                if (token.StartsWith("url=", StringComparison.OrdinalIgnoreCase) &&
+                    Uri.TryCreate(token[4..], UriKind.Absolute, out var parsedUrl) &&
+                    !string.IsNullOrWhiteSpace(parsedUrl.Host))
+                {
+                    var defaultPort = parsedUrl.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ? 80 : 443;
+                    var port = parsedUrl.IsDefaultPort ? defaultPort : parsedUrl.Port;
+                    var hostFormatted = parsedUrl.HostNameType == UriHostNameType.IPv6 && !parsedUrl.Host.StartsWith('[')
+                        ? $"[{parsedUrl.Host}]"
+                        : parsedUrl.Host;
+                    urlEndpoints.Add($"{hostFormatted}:{port}");
+                    urlHosts.Add(parsedUrl.Host.Trim('[', ']'));
+                }
+                else if (token.StartsWith("targets=", StringComparison.OrdinalIgnoreCase))
+                {
+                    var val = token["targets=".Length..];
+                    if (val.Contains('+') || val.Contains(','))
+                    {
+                        hasMultiFronts = true;
+                    }
+                }
+                else if ((token.StartsWith("fronts=", StringComparison.OrdinalIgnoreCase) ||
+                          token.StartsWith("front=", StringComparison.OrdinalIgnoreCase)) &&
+                         token.Contains(','))
+                {
+                    hasMultiFronts = true;
+                }
+            }
+
+            list.Add(new ConfiguredBridgeDescriptor(i, hasMultiFronts, addrToken, fingerprint, urlEndpoints, urlHosts));
+        }
+
+        return list;
+    }
+
+    private static bool RecordBridgeFailureOnDescriptors(
+        IReadOnlyList<ConfiguredBridgeDescriptor> descriptors,
+        HashSet<int> failedIndices,
+        string line)
+    {
+        if (descriptors.Count == 0)
+        {
+            return false;
+        }
+
+        var dial = DialFailurePattern().Match(line);
+        if (dial.Success)
+        {
+            var endpoint = dial.Groups[1].Value;
+            var hostOnly = ExtractHostPart(endpoint);
+            var matchedAny = false;
+
+            // 1. Prefer exact url= endpoint/host or direct non-multi-front AddrPort matches.
+            // Multi-front Meek/Snowflake lines rotate through sibling fronts inside lyrebird on a
+            // single dial failure, so a single front dial failure must not abort the bridge line.
+            var candidates = descriptors
+                .Where(d => !d.HasMultiFronts &&
+                            (string.Equals(d.AddrPort, endpoint, StringComparison.OrdinalIgnoreCase) ||
+                             d.UrlEndpoints.Contains(endpoint) ||
+                             (hostOnly.Length > 0 && d.UrlHosts.Contains(hostOnly))))
+                .ToList();
+
+            foreach (var c in candidates)
+            {
+                failedIndices.Add(c.Index);
+                matchedAny = true;
+            }
+
+            return matchedAny;
+        }
+
+        var orConn = OrProxyFailurePattern().Match(line);
+        if (orConn.Success)
+        {
+            var endpoint = orConn.Groups[1].Value;
+            var fpMatch = OrIdentityFingerprintPattern().Match(line);
+            if (fpMatch.Success)
+            {
+                var fp = fpMatch.Groups[1].Value;
+                var byFp = descriptors.Where(d => string.Equals(d.Fingerprint, fp, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (byFp.Count > 0)
+                {
+                    foreach (var d in byFp) failedIndices.Add(d.Index);
+                    return true;
+                }
+            }
+
+            var byAddr = descriptors
+                .Where(d => string.Equals(d.AddrPort, endpoint, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (byAddr.Count == 1)
+            {
+                failedIndices.Add(byAddr[0].Index);
+                return true;
+            }
+
+            if (byAddr.Count > 1)
+            {
+                // Several WebTunnel/Snowflake bridges share the same dummy placeholder IP (e.g. 192.0.2.3:1)
+                // and ID=<none>. If one of those lines was already recorded via lyrebird's URL dial error,
+                // this Tor OR notice is the second half of that same failure and must not mark a healthy sibling.
+                if (byAddr.Any(d => failedIndices.Contains(d.Index)))
+                {
+                    return true;
+                }
+
+                failedIndices.Add(byAddr[0].Index);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string ExtractHostPart(string endpoint)
+    {
+        if (endpoint.StartsWith('['))
+        {
+            var close = endpoint.IndexOf(']');
+            return close > 1 ? endpoint[1..close] : string.Empty;
+        }
+
+        var colon = endpoint.LastIndexOf(':');
+        return colon > 0 ? endpoint[..colon] : endpoint;
     }
 
     public static string? TryExtractFailedBridgeKey(string line)
@@ -743,9 +964,12 @@ public sealed partial class TorRunner : IAsyncDisposable
     [GeneratedRegex("SUMMARY=\"([^\"]*)\"")]
     private static partial Regex SummaryPattern();
 
-    [GeneratedRegex(@"error dialing\s+([^\s:]+:\d+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"error dialing\s+(\[[0-9a-fA-F:]+\]:\d+|[^\s:]+:\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex DialFailurePattern();
 
     [GeneratedRegex(@"unable to connect OR connection\b.*?\bwith\s+([^\s]+)", RegexOptions.IgnoreCase)]
     private static partial Regex OrProxyFailurePattern();
+
+    [GeneratedRegex(@"\b(?:RSA_)?ID=([0-9A-Fa-f]{40})\b")]
+    private static partial Regex OrIdentityFingerprintPattern();
 }

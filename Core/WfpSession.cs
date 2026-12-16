@@ -174,6 +174,7 @@ internal sealed class WfpSession : IDisposable
 
         if (engine == nint.Zero)
         {
+            GC.SuppressFinalize(this);
             return;
         }
 
@@ -182,7 +183,11 @@ internal sealed class WfpSession : IDisposable
         {
             Log($"FwpmEngineClose0 returned 0x{result:X8}", isRun: IsLogEnabled);
         }
+
+        GC.SuppressFinalize(this);
     }
+
+    ~WfpSession() => Dispose();
 
     // ------------------------------------------------------------------ conditions
 
@@ -551,5 +556,5 @@ internal sealed class WfpSession : IDisposable
     private static extern uint FwpmGetAppIdFromFileName0(string fileName, out nint appId);
 
     [DllImport("fwpuclnt.dll")]
-    private static extern uint FwpmFreeMemory0(ref nint p);
+    private static extern void FwpmFreeMemory0(ref nint p);
 }

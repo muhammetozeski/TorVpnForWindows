@@ -16,11 +16,18 @@ public partial class App : Application
     private const string ActivationPipeName = AppConstants.Id + ".SingleInstance.Activate";
     private Mutex? _singleInstance;
     private CancellationTokenSource? _activationListenerCts;
+    private Task? _activationListenerTask;
+    private readonly Lock _activationGate = new();
+    private string[]? _pendingForwardedArgs;
+    private AppSettings? _activeSettings;
+    private MainWindow? _activeWindow;
     private VpnService? _vpn;
+    private int _dispatcherErrorActive;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        LocManager.ApplyInMemoryForSystem();
 
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
@@ -58,11 +65,24 @@ public partial class App : Application
             return;
         }
 
+        StartActivationListener();
         AppPaths.EnsureDirectories();
-        ChildProcessRegistry.KillLeftovers();
         PortableDataMigration.Run();
+        ChildProcessRegistry.KillLeftovers();
 
-        var settings = AppSettings.Load();
+        AppSettings settings;
+        Exception? corruptSettingsError = null;
+        try
+        {
+            settings = AppSettings.Load();
+        }
+        catch (Exception loadEx) when (loadEx is System.Text.Json.JsonException or InvalidDataException)
+        {
+            corruptSettingsError = loadEx;
+            Log("settings.json could not be parsed; preserving UserData\\settings.json untouched and starting in isolated recovery mode", loadEx, isRun: IsLogEnabled);
+            settings = AppSettings.CreateRecoveryFallback();
+        }
+
         var request = ParseStartup(args);
         if (request.Profile is string requested)
         {
@@ -77,6 +97,15 @@ public partial class App : Application
         if (settings.IsFirstRun) settings.Save();
 
         Log($"Tor VPN for Windows {AppPaths.PayloadVersion} starting, language {LocManager.Current}", isRun: IsLogEnabled);
+
+        if (corruptSettingsError is not null && !request.Connect && !settings.Values.StartMinimized)
+        {
+            MessageBox.Show(
+                $"{AppPaths.SettingsFile}\n\n{corruptSettingsError.Message}",
+                Strings.ErrorTitle,
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
 
         // A run that was killed rather than closed leaves its bridge names behind in the hosts
         // file and its connectivity overrides in the registry. Restore both before anything else.
@@ -103,26 +132,48 @@ public partial class App : Application
 
         var window = new MainWindow(settings, _vpn);
         MainWindow = window;
-        StartActivationListener(settings, window);
-        window.Show();
-        if (request.Connect) _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+        AttachWindowToActivationListener(settings, window);
+
+        if (settings.Values.StartMinimized && settings.Values.MinimizeToTray)
+        {
+            // Stay hidden in the system tray without flashing a top-level window at startup.
+            if (request.Connect || settings.Values.AutoConnect)
+            {
+                _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+            }
+        }
+        else
+        {
+            if (settings.Values.StartMinimized)
+            {
+                window.WindowState = WindowState.Minimized;
+            }
+
+            window.Show();
+            if (request.Connect) _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+        }
     }
 
     /// <summary>Reads profile identity and explicit connection intent without crashing on unknown flags.</summary>
-    static (string? Profile, bool Connect) ParseStartup(string[] arguments)
+    static (string? Profile, bool Connect) ParseStartup(string?[] arguments)
     {
         string? profile = null;
         bool connect = false;
         for (int index = 0; index < arguments.Length; index++)
         {
             var arg = arguments[index];
+            if (string.IsNullOrWhiteSpace(arg))
+            {
+                continue;
+            }
+
             switch (arg)
             {
                 case "--connect":
                     connect = true;
                     break;
                 case "--profile":
-                    if (index + 1 < arguments.Length)
+                    if (index + 1 < arguments.Length && !string.IsNullOrWhiteSpace(arguments[index + 1]))
                     {
                         profile = arguments[++index];
                     }
@@ -190,11 +241,11 @@ public partial class App : Application
         }
     }
 
-    private void StartActivationListener(AppSettings settings, MainWindow window)
+    private void StartActivationListener()
     {
         _activationListenerCts = new CancellationTokenSource();
         var token = _activationListenerCts.Token;
-        _ = Task.Run(async () =>
+        _activationListenerTask = Task.Run(async () =>
         {
             while (!token.IsCancellationRequested)
             {
@@ -205,60 +256,103 @@ public partial class App : Application
                         System.IO.Pipes.PipeDirection.In,
                         1,
                         System.IO.Pipes.PipeTransmissionMode.Byte,
-                        System.IO.Pipes.PipeOptions.Asynchronous);
+                        System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
                     await server.WaitForConnectionAsync(token).ConfigureAwait(false);
+                    using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    readTimeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
                     using var reader = new StreamReader(server, System.Text.Encoding.UTF8);
-                    var payload = await reader.ReadToEndAsync(token).ConfigureAwait(false);
-                    var forwardedArgs = string.IsNullOrWhiteSpace(payload)
+                    var payload = await reader.ReadToEndAsync(readTimeoutCts.Token).ConfigureAwait(false);
+                    var rawArgs = string.IsNullOrWhiteSpace(payload)
                         ? []
-                        : System.Text.Json.JsonSerializer.Deserialize<string[]>(payload) ?? [];
-                    var forwarded = ParseStartup(forwardedArgs);
+                        : System.Text.Json.JsonSerializer.Deserialize<string?[]>(payload) ?? [];
+                    var forwardedArgs = rawArgs.Where(static a => a is not null).Select(static a => a!).ToArray();
 
-                    _ = Dispatcher.BeginInvoke(() =>
+                    AppSettings? settings;
+                    MainWindow? window;
+                    lock (_activationGate)
                     {
-                        try
+                        settings = _activeSettings;
+                        window = _activeWindow;
+                        if (settings is null || window is null)
                         {
-                            if (!string.IsNullOrWhiteSpace(forwarded.Profile))
-                            {
-                                settings.SelectProfile(forwarded.Profile);
-                            }
-
-                            window.Show();
-                            if (window.WindowState == WindowState.Minimized)
-                            {
-                                window.WindowState = WindowState.Normal;
-                            }
-                            window.Activate();
-
-                            if (forwarded.Connect && _vpn is not null)
-                            {
-                                _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
-                            }
+                            _pendingForwardedArgs = forwardedArgs;
+                            continue;
                         }
-                        catch (Exception ex)
-                        {
-                            Log("Handling secondary instance activation failed", ex, isRun: IsLogEnabled);
-                        }
-                    });
+                    }
+
+                    DispatchForwardedActivation(settings, window, forwardedArgs);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     break;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Log("Activation pipe listener encountered an error", ex, isRun: IsLogEnabled);
                     try { await Task.Delay(500, token).ConfigureAwait(false); } catch { break; }
                 }
             }
         }, CancellationToken.None);
     }
 
+    private void AttachWindowToActivationListener(AppSettings settings, MainWindow window)
+    {
+        string[]? pending;
+        lock (_activationGate)
+        {
+            _activeSettings = settings;
+            _activeWindow = window;
+            pending = _pendingForwardedArgs;
+            _pendingForwardedArgs = null;
+        }
+
+        if (pending is not null)
+        {
+            DispatchForwardedActivation(settings, window, pending);
+        }
+    }
+
+    private void DispatchForwardedActivation(AppSettings settings, MainWindow window, string[] forwardedArgs)
+    {
+        var forwarded = ParseStartup(forwardedArgs);
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(forwarded.Profile))
+                {
+                    settings.SelectProfile(forwarded.Profile);
+                }
+
+                window.Show();
+                if (window.WindowState == WindowState.Minimized)
+                {
+                    window.WindowState = WindowState.Normal;
+                }
+                window.Activate();
+
+                if (forwarded.Connect && _vpn is not null)
+                {
+                    _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("Handling secondary instance activation failed", ex, isRun: IsLogEnabled);
+            }
+        });
+    }
+
     private static bool TrySignalExistingInstance(string[] args)
     {
         try
         {
-            using var client = new System.IO.Pipes.NamedPipeClientStream(".", ActivationPipeName, System.IO.Pipes.PipeDirection.Out);
-            client.Connect(750);
+            using var client = new System.IO.Pipes.NamedPipeClientStream(
+                ".",
+                ActivationPipeName,
+                System.IO.Pipes.PipeDirection.Out,
+                System.IO.Pipes.PipeOptions.CurrentUserOnly);
+            client.Connect(1500);
             var payload = System.Text.Json.JsonSerializer.Serialize(args);
             using var writer = new StreamWriter(client, new System.Text.UTF8Encoding(false));
             writer.Write(payload);
@@ -290,8 +384,10 @@ public partial class App : Application
         try
         {
             _activationListenerCts?.Cancel();
+            try { _activationListenerTask?.Wait(TimeSpan.FromSeconds(1)); } catch { }
             _activationListenerCts?.Dispose();
             _activationListenerCts = null;
+            _activationListenerTask = null;
         }
         catch { }
 
@@ -331,11 +427,29 @@ public partial class App : Application
     {
         Log("Unhandled exception on the UI thread", e.Exception, isRun: IsLogEnabled);
 
-        MessageBox.Show(
-            e.Exception.Message,
-            Strings.ErrorTitle,
-            MessageBoxButton.OK,
-            MessageBoxImage.Error);
+        if (MainWindow is not { IsLoaded: true })
+        {
+            e.Handled = true;
+            MessageBox.Show(e.Exception.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _dispatcherErrorActive, 1) == 0)
+        {
+            try
+            {
+                MessageBox.Show(
+                    e.Exception.Message,
+                    Strings.ErrorTitle,
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _dispatcherErrorActive, 0);
+            }
+        }
 
         // The window stays usable: a failed action should not take the whole tunnel down with it.
         e.Handled = true;

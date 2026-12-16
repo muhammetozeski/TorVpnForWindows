@@ -26,6 +26,13 @@ public static class NetworkProbe
         (!string.IsNullOrEmpty(excludeAdapterName) && adapterName.Equals(excludeAdapterName, StringComparison.OrdinalIgnoreCase)) ||
         (additionalExcludedNames is not null && additionalExcludedNames.Contains(adapterName));
 
+    /// <summary>
+    /// Recognizes point-to-point cellular/PPP links (PPP, WWANPP=243, WWANPP2=244), which Windows
+    /// frequently reports with an on-link <c>0.0.0.0</c> gateway while actively carrying internet.
+    /// </summary>
+    internal static bool IsPointToPointLink(NetworkInterfaceType interfaceType) =>
+        interfaceType is NetworkInterfaceType.Ppp or (NetworkInterfaceType)243 or (NetworkInterfaceType)244;
+
     private static uint GetProbeDestinationIpv4NetworkOrder()
     {
         foreach (var resolver in EncryptedDns.ResolverAddresses)
@@ -64,6 +71,10 @@ public static class NetworkProbe
                     catch { return false; }
                 });
 
+            var ipv4Dns = new List<string>();
+            var ipv6Dns = new List<string>();
+            var allowGlobalV6 = HasGlobalIpv6(excludeAdapterName, additionalExcludedNames);
+
             foreach (var nic in orderedNics)
             {
                 if (nic.OperationalStatus != OperationalStatus.Up ||
@@ -73,36 +84,54 @@ public static class NetworkProbe
                     continue;
                 }
 
-                var properties = nic.GetIPProperties();
+                IPInterfaceProperties properties;
+                try
+                {
+                    properties = nic.GetIPProperties();
+                }
+                catch
+                {
+                    continue;
+                }
+
                 var hasRealGateway = properties.GatewayAddresses.Any(g =>
                     (g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)) ||
                     (g.Address.AddressFamily == AddressFamily.InterNetworkV6 && !g.Address.Equals(IPAddress.IPv6Any)));
 
                 // An interface with no real gateway (other than point-to-point cellular/PPP links) is not carrying general internet traffic.
-                if (!hasRealGateway && nic.NetworkInterfaceType != NetworkInterfaceType.Ppp)
+                if (!hasRealGateway && !IsPointToPointLink(nic.NetworkInterfaceType))
                 {
                     continue;
                 }
 
                 foreach (var dns in properties.DnsAddresses)
                 {
-                    if (dns.AddressFamily != AddressFamily.InterNetwork)
+                    if (dns.AddressFamily == AddressFamily.InterNetwork)
                     {
-                        continue; // Keep the list IPv4-only: it is only a fallback resolver.
-                    }
+                        if (IPAddress.IsLoopback(dns) || dns.Equals(IPAddress.Any))
+                        {
+                            continue;
+                        }
 
-                    if (IPAddress.IsLoopback(dns) || dns.Equals(IPAddress.Any))
-                    {
-                        continue;
+                        var text = dns.ToString();
+                        if (!ipv4Dns.Contains(text, StringComparer.Ordinal))
+                        {
+                            ipv4Dns.Add(text);
+                        }
                     }
-
-                    var text = dns.ToString();
-                    if (!result.Contains(text, StringComparer.Ordinal))
+                    else if (allowGlobalV6 && IsGlobalUnicastIpv6(dns) && dns.ScopeId == 0)
                     {
-                        result.Add(text);
+                        var text = dns.ToString();
+                        if (!ipv6Dns.Contains(text, StringComparer.OrdinalIgnoreCase))
+                        {
+                            ipv6Dns.Add(text);
+                        }
                     }
                 }
             }
+
+            result.AddRange(ipv4Dns);
+            result.AddRange(ipv6Dns);
         }
         catch (Exception ex)
         {
@@ -131,68 +160,78 @@ public static class NetworkProbe
     /// a <c>::/0</c> route that physical egress cannot carry. Only real gateway/PPP adapters other
     /// than the tunnel itself are considered.
     /// </summary>
-    public static bool HasUsableIpv6(string? excludeAdapterName = null) =>
-        ProbePhysicalIpv6(excludeAdapterName, requireGlobalRoute: false);
+    public static bool HasUsableIpv6(string? excludeAdapterName = null, IReadOnlySet<string>? additionalExcludedNames = null) =>
+        ProbePhysicalIpv6(excludeAdapterName, requireGlobalRoute: false, additionalExcludedNames);
 
     /// <summary>
     /// Whether any active physical adapter has global IPv6 connectivity (an IPv6 gateway or PPP
     /// link plus a global IPv6 unicast address) capable of carrying <c>direct-out</c> IPv6 traffic.
     /// </summary>
-    public static bool HasGlobalIpv6(string? excludeAdapterName = null) =>
-        ProbePhysicalIpv6(excludeAdapterName, requireGlobalRoute: true);
+    public static bool HasGlobalIpv6(string? excludeAdapterName = null, IReadOnlySet<string>? additionalExcludedNames = null) =>
+        ProbePhysicalIpv6(excludeAdapterName, requireGlobalRoute: true, additionalExcludedNames);
 
-    private static bool ProbePhysicalIpv6(string? excludeAdapterName, bool requireGlobalRoute)
+    private static bool ProbePhysicalIpv6(
+        string? excludeAdapterName,
+        bool requireGlobalRoute,
+        IReadOnlySet<string>? additionalExcludedNames = null)
     {
         try
         {
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
-                if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                    (!string.IsNullOrEmpty(excludeAdapterName) && nic.Name.Equals(excludeAdapterName, StringComparison.OrdinalIgnoreCase)))
+                try
                 {
-                    continue;
-                }
-
-                if (!nic.Supports(NetworkInterfaceComponent.IPv6))
-                {
-                    continue;
-                }
-
-                var properties = nic.GetIPProperties();
-                var hasIpv4Gateway = properties.GatewayAddresses.Any(g =>
-                    g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
-                var hasIpv6Gateway = properties.GatewayAddresses.Any(g =>
-                    g.Address.AddressFamily == AddressFamily.InterNetworkV6 && !g.Address.Equals(IPAddress.IPv6Any));
-                var isPpp = nic.NetworkInterfaceType == NetworkInterfaceType.Ppp;
-
-                // Gateway-less virtual switches (Hyper-V, WSL, VirtualBox Host-Only) do not carry upstream internet.
-                if (!hasIpv4Gateway && !hasIpv6Gateway && !isPpp)
-                {
-                    continue;
-                }
-
-                if (requireGlobalRoute)
-                {
-                    if (!hasIpv6Gateway && !isPpp)
+                    if (nic.OperationalStatus != OperationalStatus.Up ||
+                        nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
+                        IsExcludedAdapter(nic.Name, excludeAdapterName, additionalExcludedNames))
                     {
                         continue;
                     }
 
-                    var hasGlobal6 = properties.UnicastAddresses
-                        .Select(u => u.Address)
-                        .Any(IsGlobalUnicastIpv6);
-                    if (hasGlobal6)
+                    if (!nic.Supports(NetworkInterfaceComponent.IPv6))
+                    {
+                        continue;
+                    }
+
+                    var properties = nic.GetIPProperties();
+                    var hasIpv4Gateway = properties.GatewayAddresses.Any(g =>
+                        g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+                    var hasIpv6Gateway = properties.GatewayAddresses.Any(g =>
+                        g.Address.AddressFamily == AddressFamily.InterNetworkV6 && !g.Address.Equals(IPAddress.IPv6Any));
+                    var isPpp = IsPointToPointLink(nic.NetworkInterfaceType);
+
+                    // Gateway-less virtual switches (Hyper-V, WSL, VirtualBox Host-Only) do not carry upstream internet.
+                    if (!hasIpv4Gateway && !hasIpv6Gateway && !isPpp)
+                    {
+                        continue;
+                    }
+
+                    if (requireGlobalRoute)
+                    {
+                        if (!hasIpv6Gateway && !isPpp)
+                        {
+                            continue;
+                        }
+
+                        var hasGlobal6 = properties.UnicastAddresses
+                            .Select(u => u.Address)
+                            .Any(IsGlobalUnicastIpv6);
+                        if (hasGlobal6)
+                        {
+                            return true;
+                        }
+
+                        continue;
+                    }
+
+                    if (properties.UnicastAddresses.Any(u => u.Address.AddressFamily == AddressFamily.InterNetworkV6))
                     {
                         return true;
                     }
-
-                    continue;
                 }
-
-                if (properties.UnicastAddresses.Any(u => u.Address.AddressFamily == AddressFamily.InterNetworkV6))
+                catch
                 {
-                    return true;
+                    // Skip a virtual adapter tearing down concurrently without aborting physical NIC checks.
                 }
             }
         }
@@ -250,23 +289,28 @@ public static class NetworkProbe
     {
         try
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            var matching = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic => nic.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(static nic => nic.OperationalStatus == OperationalStatus.Up);
+
+            foreach (var nic in matching)
             {
-                if (!nic.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var properties = nic.GetIPProperties();
-
                 try
                 {
-                    return properties.GetIPv4Properties().Index;
+                    var properties = nic.GetIPProperties();
+                    try
+                    {
+                        return properties.GetIPv4Properties().Index;
+                    }
+                    catch (NetworkInformationException)
+                    {
+                        // No IPv4 on this adapter; the IPv6 index is the same value on Windows.
+                        return properties.GetIPv6Properties().Index;
+                    }
                 }
-                catch (NetworkInformationException)
+                catch
                 {
-                    // No IPv4 on this adapter; the IPv6 index is the same value on Windows.
-                    return properties.GetIPv6Properties().Index;
+                    continue;
                 }
             }
         }
@@ -452,12 +496,18 @@ public static class NetworkProbe
         var prohibited = new List<OccupiedIpv4Range>(adapterOccupied.Count + 4);
         prohibited.AddRange(adapterOccupied);
 
-        // OnionMapRange must never overlap RFC 1918 or link-local ranges excluded by AllowLan.
-        foreach (var privateCidr in new[] { "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8" })
+        // OnionMapRange must never overlap RFC 1918, link-local, loopback, multicast, reserved,
+        // or user-configured PrivateRanges excluded by AllowLan.
+        var reservedBlocks = new[]
+        {
+            "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
+            "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"
+        };
+        foreach (var privateCidr in reservedBlocks.Concat(SingBoxConfigBuilder.PrivateRanges ?? []))
         {
             if (TryParseIpv4Cidr(privateCidr, out _, out _, out var pStart, out var pEnd))
             {
-                prohibited.Add(new OccupiedIpv4Range(pStart, pEnd, "Private/Loopback", privateCidr));
+                prohibited.Add(new OccupiedIpv4Range(pStart, pEnd, "Private/Reserved", privateCidr));
             }
         }
 
@@ -937,34 +987,41 @@ public static class NetworkProbe
 
             foreach (var nic in interfaces)
             {
-                if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                    IsExcludedAdapter(nic.Name, excludeAdapterName, additionalExcludedNames))
+                try
                 {
-                    continue;
-                }
-
-                var properties = nic.GetIPProperties();
-                foreach (var gateway in properties.GatewayAddresses)
-                {
-                    if (gateway.Address.AddressFamily == AddressFamily.InterNetwork &&
-                        !gateway.Address.Equals(IPAddress.Any))
+                    if (nic.OperationalStatus != OperationalStatus.Up ||
+                        nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
+                        IsExcludedAdapter(nic.Name, excludeAdapterName, additionalExcludedNames))
                     {
-                        return nic.Name;
+                        continue;
                     }
 
-                    if (gateway.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
-                        !gateway.Address.Equals(IPAddress.IPv6Any))
+                    var properties = nic.GetIPProperties();
+                    foreach (var gateway in properties.GatewayAddresses)
+                    {
+                        if (gateway.Address.AddressFamily == AddressFamily.InterNetwork &&
+                            !gateway.Address.Equals(IPAddress.Any))
+                        {
+                            return nic.Name;
+                        }
+
+                        if (gateway.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                            !gateway.Address.Equals(IPAddress.IPv6Any))
+                        {
+                            fallback ??= nic.Name;
+                        }
+                    }
+
+                    if (IsPointToPointLink(nic.NetworkInterfaceType) &&
+                        properties.UnicastAddresses.Any(u =>
+                            u.Address.AddressFamily == AddressFamily.InterNetwork || IsGlobalUnicastIpv6(u.Address)))
                     {
                         fallback ??= nic.Name;
                     }
                 }
-
-                if (nic.NetworkInterfaceType == NetworkInterfaceType.Ppp &&
-                    properties.UnicastAddresses.Any(u =>
-                        u.Address.AddressFamily == AddressFamily.InterNetwork || IsGlobalUnicastIpv6(u.Address)))
+                catch
                 {
-                    fallback ??= nic.Name;
+                    continue;
                 }
             }
 

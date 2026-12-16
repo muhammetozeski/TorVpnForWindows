@@ -45,7 +45,8 @@ Tor cannot reach the network. Check the log tab: the lines from Tor say what it 
 
 If the network filters or blocks Tor, turn bridges on in the settings. obfs4 is the usual first
 choice. The built-in lists are public, so a network that specifically blocks Tor may already block
-them; individual bridges from <https://bridges.torproject.org> can be pasted into the custom list.
+them; individual bridges from <https://bridges.torproject.org> can be pasted into the custom list (with or
+without a leading `Bridge ` directive).
 When a configured bridge mode (`Custom`, `obfs4`, `Snowflake`, or `meek`) does not reach `Connected`
 within its configured start timeout, `VpnService` walks that selection's "Conditional fallback rules"
 card (`Ui\BridgeFallbacksCard`) from top to bottom — trying each enabled step for its own timeout and

@@ -61,9 +61,18 @@ public static class ProgramListRules
     /// </summary>
     public static IReadOnlyList<string> WithoutInfrastructure(IReadOnlyList<string> spellings, Binaries binaries)
     {
-        var infrastructure = new[] { binaries.Tor.Path, binaries.Lyrebird.Path, binaries.SingBox.Path, Environment.ProcessPath }
-            .Where(path => !string.IsNullOrEmpty(path))
-            .SelectMany(path => SpellingsOf([path!]))
+        var infrastructure = binaries.InfrastructurePaths
+            .Concat([
+                binaries.Tor.Path,
+                binaries.Lyrebird.Path,
+                binaries.SingBox.Path,
+                AppPaths.BundledTorExe,
+                AppPaths.BundledLyrebirdExe,
+                AppPaths.BundledSingBoxExe,
+                Environment.ProcessPath
+            ])
+            .Where(static path => !string.IsNullOrEmpty(path))
+            .SelectMany(static path => SpellingsOf([path!]))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var kept = new List<string>();

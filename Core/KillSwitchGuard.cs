@@ -68,6 +68,11 @@ public sealed class KillSwitchGuard : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return false;
+            }
+
             var configuration = DescribeConfiguration(permittedExecutables, blockOnly);
             var wasArmed = _session is not null;
 
@@ -176,7 +181,7 @@ public sealed class KillSwitchGuard : IDisposable
     {
         lock (_gate)
         {
-            if (_session is null)
+            if (_disposed || _session is null)
             {
                 return false;
             }
@@ -230,17 +235,24 @@ public sealed class KillSwitchGuard : IDisposable
     {
         lock (_gate)
         {
-            if (_session is null || string.IsNullOrWhiteSpace(executablePath)) return;
-            if (!_permittedInSession.Add(executablePath)) return;
-            try
+            if (_disposed || _session is null || string.IsNullOrWhiteSpace(executablePath)) return;
+            foreach (var spelling in ProgramListRules.SpellingsOf([executablePath]))
             {
-                AddApplicationPermit(_session, executablePath);
-                Log($"Kill switch: also permitting {executablePath}", isRun: IsLogEnabled);
-            }
-            catch (Exception ex)
-            {
-                _permittedInSession.Remove(executablePath);
-                Log($"Kill switch: permitting {executablePath} failed", ex, isRun: IsLogEnabled);
+                if (!File.Exists(spelling) || !_permittedInSession.Add(spelling))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    AddApplicationPermit(_session, spelling);
+                    Log($"Kill switch: also permitting {spelling}", isRun: IsLogEnabled);
+                }
+                catch (Exception ex)
+                {
+                    _permittedInSession.Remove(spelling);
+                    Log($"Kill switch: permitting {spelling} failed", ex, isRun: IsLogEnabled);
+                }
             }
         }
     }
@@ -250,6 +262,11 @@ public sealed class KillSwitchGuard : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             try
             {
                 if (CloseTunnelCore())
@@ -412,13 +429,24 @@ public sealed class KillSwitchGuard : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            try
+            {
+                DisarmCore();
+            }
+            catch (Exception ex)
+            {
+                Log("Disarming the kill switch failed", ex, isRun: IsLogEnabled);
+            }
         }
 
-        _disposed = true;
-        Disarm();
         GC.SuppressFinalize(this);
     }
 

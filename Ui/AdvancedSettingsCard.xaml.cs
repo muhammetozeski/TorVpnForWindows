@@ -104,6 +104,22 @@ public partial class AdvancedSettingsCard : UserControl
         RefreshRowValues();
     }
 
+    public void FlushPendingEdits()
+    {
+        if (!_built || _binding || !_isEditable)
+        {
+            return;
+        }
+
+        foreach (var row in _rows)
+        {
+            if (row.Editor is TextBox { IsKeyboardFocusWithin: true } box)
+            {
+                CommitTextBox(row.Entry, box);
+            }
+        }
+    }
+
     private void UpdateHeaderIndicators()
     {
         ChevronText.Text = _expanded ? "\u25BE" : "\u25B8";

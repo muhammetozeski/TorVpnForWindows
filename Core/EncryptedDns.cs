@@ -28,13 +28,29 @@ public static class EncryptedDns
     private static readonly TimeSpan UnhealthyResolverCooldown = TimeSpan.FromMinutes(2);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> UnhealthyResolvers =
         new(StringComparer.OrdinalIgnoreCase);
+    private static readonly SocketsHttpHandler SharedHandler = new()
+    {
+        // Nothing here should ever consult the ordinary resolver, and a proxy would be a second
+        // way for that to happen.
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        AutomaticDecompression = DecompressionMethods.All,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        ConnectTimeout = TimeSpan.FromSeconds(5)
+    };
+    private static readonly HttpClient SharedHttpClient = new(SharedHandler, disposeHandler: false)
+    {
+        // Leave per-attempt timeout strictly to ExecuteResilientlyAsync so HttpClient never races
+        // Polly with an unretried TaskCanceledException.
+        Timeout = System.Threading.Timeout.InfiniteTimeSpan
+    };
 
     /// <summary>
     /// Public DNS-over-HTTPS resolvers whose TLS certificates carry their numeric IP in Subject
     /// Alternative Name, ordered with Quad9 first and Cloudflare as last-resort fallback. All of
     /// them speak standard RFC 8484 binary DNS wireformat (<c>application/dns-message</c>).
     /// </summary>
-    [ShowInUI(Effect = TorVpnForWindows.Config.SettingsEffect.Connection, Order = 1)]
+    [ShowInUI(Effect = TorVpnForWindows.Config.SettingsEffect.Connection | TorVpnForWindows.Config.SettingsEffect.Internet, Order = 1)]
     public static string[] DefaultResolvers =
     [
         "9.9.9.9",
@@ -73,16 +89,35 @@ public static class EncryptedDns
         }
 
         candidate = candidate.Trim('[', ']');
-        if (IPAddress.TryParse(candidate, out var parsed) &&
-            parsed.AddressFamily is System.Net.Sockets.AddressFamily.InterNetwork or System.Net.Sockets.AddressFamily.InterNetworkV6 &&
-            !IPAddress.IsLoopback(parsed) &&
-            !parsed.Equals(IPAddress.Any) &&
-            !parsed.Equals(IPAddress.IPv6Any))
+        if (candidate.Contains('%'))
         {
-            return parsed.ToString();
+            return null;
         }
 
-        return null;
+        if (!IPAddress.TryParse(candidate, out var parsed) ||
+            parsed.AddressFamily is not (System.Net.Sockets.AddressFamily.InterNetwork or System.Net.Sockets.AddressFamily.InterNetworkV6) ||
+            IPAddress.IsLoopback(parsed) ||
+            parsed.Equals(IPAddress.Any) ||
+            parsed.Equals(IPAddress.IPv6Any) ||
+            parsed.Equals(IPAddress.Broadcast))
+        {
+            return null;
+        }
+
+        if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            var octets = parsed.GetAddressBytes();
+            if (octets[0] == 0 || octets[0] >= 224 || (octets[0] == 169 && octets[1] == 254))
+            {
+                return null;
+            }
+        }
+        else if (parsed.IsIPv6LinkLocal || parsed.IsIPv6SiteLocal || parsed.IsIPv6Multicast || parsed.ScopeId != 0)
+        {
+            return null;
+        }
+
+        return parsed.ToString();
     }
 
     /// <summary>
@@ -129,9 +164,12 @@ public static class EncryptedDns
     /// queried first, followed by the remaining fallbacks, while temporarily deprioritizing
     /// resolvers that recently timed out on the current network.
     /// </summary>
-    public static IReadOnlyList<string> OrderedResolvers(IReadOnlyList<string>? upstreamDnsServers = null)
+    public static IReadOnlyList<string> OrderedResolvers(
+        IReadOnlyList<string>? upstreamDnsServers = null,
+        bool? allowIpv6 = null)
     {
         var configuredResolvers = ResolverAddresses;
+        var canUseIpv6 = allowIpv6 ?? NetworkProbe.HasGlobalIpv6();
         var upstream = upstreamDnsServers ?? NetworkProbe.GetUpstreamDnsServers();
         var ordered = new List<string>(configuredResolvers.Count);
 
@@ -157,9 +195,20 @@ public static class EncryptedDns
             }
         }
 
+        if (!canUseIpv6)
+        {
+            var ipv4Only = ordered
+                .Where(static r => IPAddress.TryParse(r, out var ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                .ToList();
+            if (ipv4Only.Count > 0)
+            {
+                ordered = ipv4Only;
+            }
+        }
+
         var now = DateTimeOffset.UtcNow;
         var healthy = new List<string>(ordered.Count);
-        var coolingDown = new List<string>();
+        var coolingDown = new List<(string Resolver, DateTimeOffset Until)>();
 
         foreach (var resolver in ordered)
         {
@@ -167,7 +216,7 @@ public static class EncryptedDns
             {
                 if (until > now)
                 {
-                    coolingDown.Add(resolver);
+                    coolingDown.Add((resolver, until));
                     continue;
                 }
 
@@ -177,7 +226,17 @@ public static class EncryptedDns
             healthy.Add(resolver);
         }
 
-        healthy.AddRange(coolingDown);
+        if (healthy.Count == 0)
+        {
+            healthy.AddRange(coolingDown.OrderBy(static c => c.Until).Select(static c => c.Resolver));
+        }
+        else if (coolingDown.Count > 0)
+        {
+            // Keep at most one cooling-down backup behind healthy servers instead of re-timing-out
+            // every dead resolver on every hostname in a multi-host bridge set.
+            healthy.Add(coolingDown.OrderBy(static c => c.Until).First().Resolver);
+        }
+
         return healthy;
     }
 
@@ -185,8 +244,8 @@ public static class EncryptedDns
     /// Picks the encrypted DoH server for excluded direct traffic, honouring the machine's
     /// configured upstream DoH address (such as Quad9 9.9.9.11 or 9.9.9.9) before falling back.
     /// </summary>
-    public static string SelectDirectResolver(IReadOnlyList<string> upstreamDnsServers) =>
-        OrderedResolvers(upstreamDnsServers)[0];
+    public static string SelectDirectResolver(IReadOnlyList<string> upstreamDnsServers, bool? allowIpv6 = null) =>
+        OrderedResolvers(upstreamDnsServers, allowIpv6)[0];
 
     /// <summary>
     /// Picks the encrypted DoH server used inside Tor (<c>tor-dns</c>). When the machine is
@@ -255,35 +314,72 @@ public static class EncryptedDns
             return [];
         }
 
-        var resolvers = OrderedResolvers(upstreamDnsServers);
-        ushort[] recordTypes = NetworkProbe.HasGlobalIpv6() ? [(ushort)1, (ushort)28] : [(ushort)1];
+        try
+        {
+            _ = BuildWireQuery(hostname, 1);
+        }
+        catch (ArgumentException ex)
+        {
+            Log($"Encrypted DNS: skipping malformed hostname '{hostname}' ({ex.Message})", isRun: IsLogEnabled);
+            return [];
+        }
+
+        var hasGlobalV6 = NetworkProbe.HasGlobalIpv6();
+        var resolvers = OrderedResolvers(upstreamDnsServers, allowIpv6: hasGlobalV6);
+        ushort[] recordTypes = hasGlobalV6 ? [(ushort)1, (ushort)28] : [(ushort)1];
 
         foreach (var recordType in recordTypes)
         {
+            var nxdomainAgreements = 0;
             foreach (var resolver in resolvers)
             {
                 try
                 {
-                    var addresses = await ExecuteResilientlyAsync(
+                    var (addresses, rcode) = await ExecuteResilientlyAsync(
                         token => QueryWithCnameFollowAsync(resolver, hostname, recordType, token),
-                        static exception => exception is HttpRequestException or IOException or Polly.Timeout.TimeoutRejectedException,
+                        exception => exception is HttpRequestException or IOException or Polly.Timeout.TimeoutRejectedException ||
+                                     (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested),
                         cancellationToken, retryCount: Math.Max(0, QueryRetryCount), attemptTimeout: Timeout,
                         totalTimeout: TotalTimeout).ConfigureAwait(false);
 
-                    UnhealthyResolvers.TryRemove(resolver, out _);
-
                     if (addresses.Count > 0)
                     {
+                        UnhealthyResolvers.TryRemove(resolver, out _);
                         Log($"Encrypted DNS: {hostname} resolved via {resolver} -> {string.Join(", ", addresses)}", isRun: IsLogEnabled);
                         return addresses;
                     }
 
-                    Log($"Encrypted DNS: {resolver} returned no {(recordType == 28 ? "AAAA" : "A")} record for {hostname}", isRun: IsLogEnabled);
-                    break; // Authoritative empty/NXDOMAIN answer from a working resolver; no need to ask 7 other resolvers the same question.
+                    if (rcode == 0)
+                    {
+                        UnhealthyResolvers.TryRemove(resolver, out _);
+                        Log($"Encrypted DNS: {resolver} returned authoritative NODATA for {hostname} ({(recordType == 28 ? "AAAA" : "A")})", isRun: IsLogEnabled);
+                        break;
+                    }
+
+                    if (rcode == 3)
+                    {
+                        UnhealthyResolvers.TryRemove(resolver, out _);
+                        nxdomainAgreements++;
+                        Log($"Encrypted DNS: {resolver} returned NXDOMAIN for {hostname} (agreement #{nxdomainAgreements})", isRun: IsLogEnabled);
+                        if (nxdomainAgreements >= 2)
+                        {
+                            break;
+                        }
+
+                        continue;
+                    }
+
+                    UnhealthyResolvers[resolver] = DateTimeOffset.UtcNow + UnhealthyResolverCooldown;
+                    Log($"Encrypted DNS: {resolver} returned non-success RCODE {rcode} for {hostname}; trying next resolver", isRun: IsLogEnabled);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
+                }
+                catch (ArgumentException ex)
+                {
+                    Log($"Encrypted DNS: invalid query label during CNAME follow for {hostname}: {ex.Message}", isRun: IsLogEnabled);
+                    return [];
                 }
                 catch (Exception ex)
                 {
@@ -296,32 +392,35 @@ public static class EncryptedDns
         return [];
     }
 
-    private static async Task<IReadOnlyList<IPAddress>> QueryWithCnameFollowAsync(
+    private static async Task<(IReadOnlyList<IPAddress> Addresses, int Rcode)> QueryWithCnameFollowAsync(
         string resolver,
         string hostname,
         ushort recordType,
         CancellationToken cancellationToken)
     {
         var currentName = hostname;
+        var lastRcode = -1;
         for (var depth = 0; depth < 4; depth++)
         {
             var payload = await QueryRawAsync(resolver, currentName, recordType, cancellationToken).ConfigureAwait(false);
-            var (records, cnameTarget) = ParseWireAnswerRecords(payload, recordType);
+            var (records, cnameTarget, rcode) = ParseWireAnswerRecordsWithRcode(payload, recordType);
+            lastRcode = rcode;
             if (records.Count > 0)
             {
-                return records;
+                return (records, rcode);
             }
 
-            if (string.IsNullOrWhiteSpace(cnameTarget) ||
+            if (rcode != 0 ||
+                string.IsNullOrWhiteSpace(cnameTarget) ||
                 cnameTarget.Equals(currentName, StringComparison.OrdinalIgnoreCase))
             {
-                return [];
+                return ([], rcode);
             }
 
             currentName = cnameTarget;
         }
 
-        return [];
+        return ([], lastRcode);
     }
 
     private static async Task<byte[]> QueryRawAsync(
@@ -336,21 +435,6 @@ public static class EncryptedDns
             .Replace('+', '-')
             .Replace('/', '_');
 
-        var connectTimeout = TimeSpan.FromMilliseconds(Math.Clamp(Timeout.TotalMilliseconds * 0.5, 1000, 6000));
-        using var handler = new SocketsHttpHandler
-        {
-            // Nothing here should ever consult the ordinary resolver, and a proxy would be a second
-            // way for that to happen.
-            UseProxy = false,
-            AllowAutoRedirect = false,
-            AutomaticDecompression = DecompressionMethods.All,
-            ConnectTimeout = connectTimeout
-        };
-
-        // Leave per-attempt timeout strictly to ExecuteResilientlyAsync so HttpClient never races
-        // Polly with an unretried TaskCanceledException.
-        using var http = new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
-
         using var request = new HttpRequestMessage(
             HttpMethod.Get,
             $"https://{FormatUriHost(resolver)}{DefaultDohPath}?dns={base64Url}")
@@ -361,7 +445,7 @@ public static class EncryptedDns
 
         request.Headers.Accept.ParseAdd("application/dns-message");
 
-        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await SharedHttpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
@@ -408,15 +492,23 @@ public static class EncryptedDns
         ReadOnlySpan<byte> packet,
         ushort expectedRecordType = 1)
     {
+        var (addresses, cnameTarget, _) = ParseWireAnswerRecordsWithRcode(packet, expectedRecordType);
+        return (addresses, cnameTarget);
+    }
+
+    public static (IReadOnlyList<IPAddress> Addresses, string? CnameTarget, int Rcode) ParseWireAnswerRecordsWithRcode(
+        ReadOnlySpan<byte> packet,
+        ushort expectedRecordType = 1)
+    {
         if (packet.Length < 12)
         {
-            return ([], null);
+            return ([], null, -1);
         }
 
         var rcode = packet[3] & 0x0F;
         if (rcode != 0)
         {
-            return ([], null);
+            return ([], null, rcode);
         }
 
         var qdCount = (packet[4] << 8) | packet[5];
@@ -427,7 +519,7 @@ public static class EncryptedDns
         {
             if (!TrySkipName(packet, ref offset) || offset + 4 > packet.Length)
             {
-                return ([], null);
+                return ([], null, -1);
             }
 
             offset += 4;
@@ -475,7 +567,7 @@ public static class EncryptedDns
             offset += rdLength;
         }
 
-        return (results, cnameTarget);
+        return (results, cnameTarget, rcode);
     }
 
     private static bool TryReadName(ReadOnlySpan<byte> packet, ref int offset, out string name)

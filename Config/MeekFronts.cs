@@ -101,31 +101,56 @@ public static partial class MeekFronts
 
     private static string Rewrite(string line, IReadOnlyList<string> fronts)
     {
-        if (!line.TrimStart().StartsWith("meek", StringComparison.OrdinalIgnoreCase))
+        var cleanLine = BridgeProvider.StripBridgeDirective(line);
+        if (!cleanLine.StartsWith("meek", StringComparison.OrdinalIgnoreCase))
         {
             return line;
         }
 
-        var url = UrlArgument().Match(line);
-        if (!url.Success)
+        string? endpointUrl = null;
+        var url = UrlArgument().Match(cleanLine);
+        if (url.Success)
         {
-            // A line already using "targets" carries its own fronts and is left alone rather than
-            // guessed at.
-            return line;
+            endpointUrl = url.Groups[1].Value;
+        }
+        else
+        {
+            var existingTargets = TargetsArgument().Match(cleanLine);
+            if (existingTargets.Success)
+            {
+                var firstTarget = existingTargets.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                var pipe = firstTarget?.IndexOf('|') ?? -1;
+                if (pipe > 0)
+                {
+                    endpointUrl = firstTarget![..pipe];
+                }
+            }
         }
 
-        var withoutFrontArgs = FrontArgument().Replace(line, string.Empty);
+        if (string.IsNullOrWhiteSpace(endpointUrl))
+        {
+            return cleanLine;
+        }
+
+        var withoutFrontArgs = FrontArgument().Replace(cleanLine, string.Empty);
         withoutFrontArgs = UrlArgument().Replace(withoutFrontArgs, string.Empty);
+        withoutFrontArgs = TargetsArgument().Replace(withoutFrontArgs, string.Empty);
 
-        var targets = $"targets={url.Groups[1].Value}|{string.Join('+', fronts)}";
+        var targets = $"targets={endpointUrl}|{string.Join('+', fronts)}";
         var parts = withoutFrontArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-        // The transport name and address come first, then the arguments, so the new one goes after
-        // the address rather than at the end where a fingerprint may already sit.
+        // Keep [transport, address:port, optional 40-hex fingerprint] in their required positional
+        // slots before key=value arguments.
+        var prefixCount = Math.Min(parts.Length, 2);
+        if (parts.Length >= 3 && parts[2].Length == 40 && parts[2].All(Uri.IsHexDigit))
+        {
+            prefixCount = 3;
+        }
+
         var rebuilt = new List<string>(parts.Length + 1);
-        rebuilt.AddRange(parts.Take(2));
+        rebuilt.AddRange(parts.Take(prefixCount));
         rebuilt.Add(targets);
-        rebuilt.AddRange(parts.Skip(2));
+        rebuilt.AddRange(parts.Skip(prefixCount));
 
         var result = string.Join(' ', rebuilt);
 
@@ -139,4 +164,7 @@ public static partial class MeekFronts
 
     [GeneratedRegex(@"\bfronts?=\S+", RegexOptions.IgnoreCase)]
     private static partial Regex FrontArgument();
+
+    [GeneratedRegex(@"\btargets=(\S+)", RegexOptions.IgnoreCase)]
+    private static partial Regex TargetsArgument();
 }

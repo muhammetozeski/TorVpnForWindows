@@ -173,7 +173,8 @@ public static class SingBoxConfigBuilder
     public static string Build(SettingsValues settings, SessionEndpoints endpoints, NetworkPolicy policy,
         IReadOnlyList<string> upstreamDnsServers, bool forceIpv4Only = false, string? defaultInterface = null,
         bool? hasUsableIpv6 = null, bool? hasGlobalIpv6 = null, string? tunIpv4Override = null,
-        string? tunIpv6Override = null, string? interfaceNameOverride = null)
+        string? tunIpv6Override = null, string? interfaceNameOverride = null,
+        IReadOnlySet<string>? excludedTunnelNames = null)
     {
         string activeInterfaceName = string.IsNullOrWhiteSpace(interfaceNameOverride) ? settings.TunInterfaceName : interfaceNameOverride;
         string rawIpv4 = string.IsNullOrWhiteSpace(tunIpv4Override) ? TunIpv4 : tunIpv4Override;
@@ -181,12 +182,16 @@ public static class SingBoxConfigBuilder
         string rawIpv6 = string.IsNullOrWhiteSpace(tunIpv6Override) ? TunIpv6 : tunIpv6Override;
         string activeIpv6 = NetworkProbe.TryParseIpv6Cidr(rawIpv6, out _, out _, out _, out _) ? rawIpv6.Trim() : DefaultTunIpv6;
         string activeOnionRange = endpoints.EffectiveOnionMapRange;
-        if (!NetworkProbe.TryParseIpv4Cidr(activeOnionRange, out _, out var onionLen, out _, out _) || onionLen > 16)
+        if (!NetworkProbe.TryParseIpv4Cidr(activeOnionRange, out _, out var onionLen, out var onionStart, out var onionEnd) ||
+            onionLen is < 8 or > 16 ||
+            (onionStart >> 24) is 0 or 127 or >= 224)
         {
             activeOnionRange = SessionEndpoints.DefaultOnionMapRange;
+            NetworkProbe.TryParseIpv4Cidr(activeOnionRange, out _, out _, out onionStart, out onionEnd);
         }
-        bool includeIpv6 = !forceIpv4Only && (hasUsableIpv6 ?? NetworkProbe.HasUsableIpv6(activeInterfaceName));
-        bool allowDirectIpv6 = includeIpv6 && (hasGlobalIpv6 ?? NetworkProbe.HasGlobalIpv6(activeInterfaceName));
+        bool includeIpv6 = !forceIpv4Only && (hasUsableIpv6 ?? NetworkProbe.HasUsableIpv6(activeInterfaceName, excludedTunnelNames));
+        bool allowDirectIpv6 = includeIpv6 && (hasGlobalIpv6 ?? NetworkProbe.HasGlobalIpv6(activeInterfaceName, excludedTunnelNames));
+        int effectiveMtu = includeIpv6 ? Math.Max(1280, settings.Mtu) : settings.Mtu;
         string[] addresses = includeIpv6 ? [activeIpv4, activeIpv6] : [activeIpv4];
         string[] singBoxSelf = NetworkPolicy.PathPatterns(policy.SingBoxPaths);
         string[] infrastructure = NetworkPolicy.PathPatterns(policy.TunnelInfrastructurePaths);
@@ -221,7 +226,11 @@ public static class SingBoxConfigBuilder
         }
         rules.Add(new() { Action = RouteAction.Route, IpCidr = [activeOnionRange], Outbound = OutboundTag.Tor });
         if (settings.AllowLan)
+        {
+            if (includeIpv6 && !allowDirectIpv6)
+                rules.Add(new() { Action = RouteAction.Reject, IpCidr = ["::/0"], IpIsPrivate = true, Method = "default", NoDrop = true });
             rules.Add(new() { Action = RouteAction.Route, IpIsPrivate = true, Outbound = OutboundTag.Direct });
+        }
         if (policy.DefaultUsesTor || tunneled.Length > 0)
             rules.Add(new()
             {
@@ -254,8 +263,15 @@ public static class SingBoxConfigBuilder
         if (settings.AllowLan && PrivateRanges is { Length: > 0 })
         {
             validPrivateRanges = PrivateRanges
-                .Where(static r => NetworkProbe.TryParseIpv4Cidr(r, out _, out _, out _, out _) ||
-                                   NetworkProbe.TryParseIpv6Cidr(r, out _, out _, out _, out _))
+                .Where(r =>
+                {
+                    if (NetworkProbe.TryParseIpv4Cidr(r, out _, out _, out var pStart, out var pEnd))
+                    {
+                        return pStart > onionEnd || pEnd < onionStart;
+                    }
+
+                    return NetworkProbe.TryParseIpv6Cidr(r, out _, out _, out _, out _);
+                })
                 .Select(static r => r.Trim())
                 .ToArray();
         }
@@ -293,14 +309,14 @@ public static class SingBoxConfigBuilder
                     {
                         Type = TransportType.Https,
                         Tag = ResolverTag.Direct,
-                        Server = EncryptedDns.SelectDirectResolver(upstreamDnsServers),
+                        Server = EncryptedDns.SelectDirectResolver(upstreamDnsServers, allowIpv6: allowDirectIpv6),
                         ServerPort = EncryptedDns.DefaultHttpsPort,
                         Path = EncryptedDns.DefaultDohPath
                     }
                 ],
                 Rules = [.. dnsRules]
             },
-            Inbounds = [new() { InterfaceName = activeInterfaceName, Address = addresses, Mtu = settings.Mtu,
+            Inbounds = [new() { InterfaceName = activeInterfaceName, Address = addresses, Mtu = effectiveMtu,
                 StrictRoute = settings.StrictRoute, RouteExcludeAddress = validPrivateRanges is { Length: > 0 } ? validPrivateRanges : null }],
             Outbounds =
             [

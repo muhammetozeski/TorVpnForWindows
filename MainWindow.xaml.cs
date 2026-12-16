@@ -27,6 +27,10 @@ public partial class MainWindow : Window
     private bool _loading;
 
     private bool _reallyClosing;
+    private bool _closingInProgress;
+    private bool _closed;
+    private bool _powerActionInFlight;
+    private bool _newIdentityInFlight;
     private readonly DispatcherTimer _stageClockTimer;
     private string? _lastLoggedUiState;
 
@@ -59,9 +63,9 @@ public partial class MainWindow : Window
 
         _tray = new TrayIcon();
         _tray.ShowRequested += ShowFromTray;
-        _tray.ConnectRequested += () => _ = ConnectAsync();
-        _tray.DisconnectRequested += () => _ = _vpn.DisconnectAsync();
-        _tray.ExitRequested += () => { _reallyClosing = true; Close(); };
+        _tray.ConnectRequested += () => { if (!_closed && !_closingInProgress) _ = ConnectAsync(); };
+        _tray.DisconnectRequested += () => { if (!_closed && !_closingInProgress) _ = _vpn.DisconnectAsync(); };
+        _tray.ExitRequested += RequestExitFromTray;
 
         _stageClockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _stageClockTimer.Tick += (_, _) => UpdateStagePill(_vpn.CurrentStatus);
@@ -92,19 +96,7 @@ public partial class MainWindow : Window
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        if (_settings.Values.StartMinimized)
-        {
-            if (_settings.Values.MinimizeToTray)
-            {
-                Hide();
-            }
-            else
-            {
-                WindowState = WindowState.Minimized;
-            }
-        }
-
-        if (_settings.Values.AutoConnect)
+        if (_settings.Values.AutoConnect && !_vpn.WantsConnection)
         {
             await ConnectAsync();
         }
@@ -299,9 +291,15 @@ public partial class MainWindow : Window
 
     // ---------------------------------------------------------------- rendering
 
-    private void OnStatusChanged(VpnStatus status) => Dispatcher.BeginInvoke(() => Render(status));
+    private void OnStatusChanged(VpnStatus status) => Dispatcher.BeginInvoke(() =>
+    {
+        if (!_closed) Render(status);
+    });
 
-    private void OnTrafficChanged(TrafficSnapshot traffic) => Dispatcher.BeginInvoke(() => RenderTraffic(traffic));
+    private void OnTrafficChanged(TrafficSnapshot traffic) => Dispatcher.BeginInvoke(() =>
+    {
+        if (!_closed) RenderTraffic(traffic);
+    });
 
     private void RenderTraffic(TrafficSnapshot traffic)
     {
@@ -379,7 +377,7 @@ public partial class MainWindow : Window
 
     private bool _mapReady;
 
-    private void Render(VpnStatus status)
+    private void SyncPowerToggleVisual(VpnStatus status)
     {
         var connected = status.State == VpnState.Connected;
         var working = status.State is VpnState.WaitingForNetwork or VpnState.Preparing
@@ -387,10 +385,21 @@ public partial class MainWindow : Window
 
         PowerToggle.IsChecked = connected || working;
         PowerToggle.Tag = connected ? null : working ? "Working" : null;
+        PowerToggle.IsEnabled = !_powerActionInFlight && status.State != VpnState.Disconnecting;
+    }
 
-        // Usable while a connection is being made, because a connect that is going nowhere is exactly
-        // when it is pressed. Only the few seconds of an actual disconnect have nothing to cancel.
-        PowerToggle.IsEnabled = status.State != VpnState.Disconnecting;
+    private void Render(VpnStatus status)
+    {
+        if (_closed)
+        {
+            return;
+        }
+
+        var connected = status.State == VpnState.Connected;
+        var working = status.State is VpnState.WaitingForNetwork or VpnState.Preparing
+            or VpnState.Bootstrapping or VpnState.EstablishingTunnel or VpnState.Interrupted;
+
+        SyncPowerToggleVisual(status);
 
         StateText.Text = status.State switch
         {
@@ -484,7 +493,7 @@ public partial class MainWindow : Window
             ExitConfirmText.Text = string.Empty;
         }
 
-        NewIdentityButton.IsEnabled = connected;
+        NewIdentityButton.IsEnabled = connected && !_newIdentityInFlight;
         NewIdentityButton.Content = Strings.ButtonNewIdentity;
 
         // The title bar and task bar follow the same three icons as the notification area, so the
@@ -673,6 +682,11 @@ public partial class MainWindow : Window
 
     private void OnLogEntry(LogEntry entry) => Dispatcher.BeginInvoke(() =>
     {
+        if (_closed)
+        {
+            return;
+        }
+
         _logEntries.Add(entry);
 
         while (_logEntries.Count > Math.Max(100, Logger.MaxInMemory))
@@ -690,14 +704,36 @@ public partial class MainWindow : Window
 
     private async void OnPowerToggleClick(object sender, RoutedEventArgs e)
     {
-        Log($"UI action: PowerToggle clicked (wantsConnection={_vpn.WantsConnection}, currentState={_vpn.State})", isRun: IsLogEnabled);
-        if (_vpn.WantsConnection)
+        // WPF flips ToggleButton.IsChecked before firing Click; immediately restore the real
+        // VpnStatus visual so disconnected -> connecting never flashes green before Preparing arrives.
+        SyncPowerToggleVisual(_vpn.CurrentStatus);
+
+        if (_closed || _powerActionInFlight || _vpn.State == VpnState.Disconnecting)
         {
-            await _vpn.DisconnectAsync();
+            return;
         }
-        else
+
+        _powerActionInFlight = true;
+        SyncPowerToggleVisual(_vpn.CurrentStatus);
+        try
         {
-            await ConnectAsync();
+            Log($"UI action: PowerToggle clicked (wantsConnection={_vpn.WantsConnection}, currentState={_vpn.State})", isRun: IsLogEnabled);
+            if (_vpn.WantsConnection)
+            {
+                await _vpn.DisconnectAsync();
+            }
+            else
+            {
+                await ConnectAsync();
+            }
+        }
+        finally
+        {
+            _powerActionInFlight = false;
+            if (!_closed)
+            {
+                Render(_vpn.CurrentStatus);
+            }
         }
     }
 
@@ -705,12 +741,37 @@ public partial class MainWindow : Window
     {
         try
         {
+            await FlushPendingEditsAsync();
             await _vpn.ConnectAsync();
         }
         catch (Exception ex)
         {
             Log("Connect threw", ex, isRun: IsLogEnabled);
-            MessageBox.Show(this, ex.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            if (IsVisible && IsLoaded)
+            {
+                MessageBox.Show(this, ex.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            else
+            {
+                MessageBox.Show(ex.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+    }
+
+    private async Task FlushPendingEditsAsync()
+    {
+        if (_loading || _closed)
+        {
+            return;
+        }
+
+        await SaveProfileNameAsync();
+        if (!_settings.IsDefaultProfile)
+        {
+            await CommitAdvancedNetworkBoxesAsync();
+            CommitCustomBridges();
+            BridgeFallbacksCardControl.FlushPendingEdits();
+            AdvancedSettingsCardControl.FlushPendingEdits();
         }
     }
 
@@ -736,7 +797,13 @@ public partial class MainWindow : Window
 
     private async void OnNewIdentityClick(object sender, RoutedEventArgs e)
     {
+        if (_newIdentityInFlight)
+        {
+            return;
+        }
+
         Log("UI action: NewIdentityButton clicked", isRun: IsLogEnabled);
+        _newIdentityInFlight = true;
         NewIdentityButton.IsEnabled = false;
 
         try
@@ -749,7 +816,11 @@ public partial class MainWindow : Window
         }
         finally
         {
-            NewIdentityButton.IsEnabled = _vpn.State == VpnState.Connected;
+            _newIdentityInFlight = false;
+            if (!_closed)
+            {
+                NewIdentityButton.IsEnabled = _vpn.State == VpnState.Connected;
+            }
         }
     }
 
@@ -781,12 +852,13 @@ public partial class MainWindow : Window
         }
 
         var mode = item.Value;
+        CustomBridgePanel.Visibility = mode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
+        MeekFrontPanel.Visibility = mode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
+        BridgeFallbacksCardControl.Visibility = mode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
+        BridgeFallbacksCardControl.Bind(_settings.Values with { BridgeMode = mode });
+
         if (mode != _settings.Values.BridgeMode)
         {
-            CustomBridgePanel.Visibility = mode == BridgeMode.Custom ? Visibility.Visible : Visibility.Collapsed;
-            MeekFrontPanel.Visibility = mode == BridgeMode.Meek ? Visibility.Visible : Visibility.Collapsed;
-            BridgeFallbacksCardControl.Visibility = mode != BridgeMode.None ? Visibility.Visible : Visibility.Collapsed;
-
             // If a connection is live and the user opens "Custom" before pasting any bridge lines,
             // reveal the input box first without tearing down the live tunnel into an empty-bridge error;
             // OnCustomBridgesLostFocus commits BridgeMode.Custom together with the pasted lines.
@@ -818,7 +890,9 @@ public partial class MainWindow : Window
         _ = RunUserActionAsync(() => _settings.Set(SettingDefinitions.MeekFront, front));
     }
 
-    private void OnCustomBridgesLostFocus(object sender, RoutedEventArgs e)
+    private void OnCustomBridgesLostFocus(object sender, RoutedEventArgs e) => CommitCustomBridges();
+
+    private void CommitCustomBridges()
     {
         if (_loading || _settings.IsDefaultProfile)
         {
@@ -827,8 +901,8 @@ public partial class MainWindow : Window
 
         var lines = CustomBridgeBox.Text
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Trim())
-            .Where(line => line.Length > 0)
+            .Select(static line => line.Trim())
+            .Where(static line => line.Length > 0 && !line.StartsWith('#') && BridgeProvider.StripBridgeDirective(line).Length > 0)
             .ToList();
 
         var customComboSelected = BridgeCombo.SelectedItem is ComboItem<BridgeMode> { Value: BridgeMode.Custom };
@@ -840,14 +914,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        _ = RunUserActionAsync(() =>
-        {
-            _settings.Set(SettingDefinitions.CustomBridges, [.. lines]);
-            if (needsModeCommit)
-            {
-                _settings.Set(SettingDefinitions.BridgeMode, BridgeMode.Custom);
-            }
-        });
+        _ = RunUserActionAsync(() => _settings.SetCustomBridgesAndMode([.. lines], activateCustomMode: needsModeCommit));
     }
 
     private void OnSettingToggled(object sender, RoutedEventArgs e)
@@ -868,14 +935,29 @@ public partial class MainWindow : Window
             return;
         }
 
-        var name = TunNameBox.Text.Trim();
-        if (ReferenceEquals(sender, TunNameBox) && !string.Equals(name, _settings.Values.TunInterfaceName, StringComparison.Ordinal))
-            await RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunInterfaceName, name));
+        await CommitAdvancedNetworkBoxesAsync(sender);
+    }
 
-        if (int.TryParse(MtuBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu))
+    private async Task CommitAdvancedNetworkBoxesAsync(object? specificSender = null)
+    {
+        if (_loading || _settings.IsDefaultProfile)
         {
-            if (ReferenceEquals(sender, MtuBox) && mtu != _settings.Values.Mtu)
-                await RunUserActionAsync(() => _settings.Set(SettingDefinitions.Mtu, mtu));
+            return;
+        }
+
+        var name = TunNameBox.Text.Trim();
+        if ((specificSender is null || ReferenceEquals(specificSender, TunNameBox)) &&
+            name.Length > 0 &&
+            !string.Equals(name, _settings.Values.TunInterfaceName, StringComparison.Ordinal))
+        {
+            await RunUserActionAsync(() => _settings.Set(SettingDefinitions.TunInterfaceName, name));
+        }
+
+        if ((specificSender is null || ReferenceEquals(specificSender, MtuBox)) &&
+            int.TryParse(MtuBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu) &&
+            mtu != _settings.Values.Mtu)
+        {
+            await RunUserActionAsync(() => _settings.Set(SettingDefinitions.Mtu, mtu));
         }
 
         TunNameBox.Text = _settings.Values.TunInterfaceName;
@@ -915,15 +997,39 @@ public partial class MainWindow : Window
 
     private void ShowFromTray()
     {
+        if (_closed) return;
         Show();
         WindowState = WindowState.Normal;
         Activate();
+    }
+
+    private void RequestExitFromTray()
+    {
+        if (_closed) return;
+        _reallyClosing = true;
+        if (!_closingInProgress)
+        {
+            Close();
+        }
     }
 
     // ---------------------------------------------------------------- lifetime
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        if (_closed)
+        {
+            return;
+        }
+
+        if (_closingInProgress)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        _ = FlushPendingEditsAsync();
+
         if (!_reallyClosing && _settings.Values.MinimizeToTray)
         {
             e.Cancel = true;
@@ -931,32 +1037,41 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!_reallyClosing && _vpn.WantsConnection)
+        _closingInProgress = true;
+        try
         {
-            var answer = MessageBox.Show(
-                this,
-                Strings.ConfirmQuitWhileConnected,
-                Strings.ConfirmQuitTitle,
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
-
-            if (answer != MessageBoxResult.Yes)
+            if (!_reallyClosing && _vpn.WantsConnection)
             {
-                e.Cancel = true;
-                return;
+                var answer = MessageBox.Show(
+                    this,
+                    Strings.ConfirmQuitWhileConnected,
+                    Strings.ConfirmQuitTitle,
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+
+                if (answer != MessageBoxResult.Yes && !_reallyClosing)
+                {
+                    e.Cancel = true;
+                    return;
+                }
             }
+
+            _closed = true;
+            _stageClockTimer.Stop();
+            Logger.Entry -= OnLogEntry;
+            LocManager.LanguageChanged -= ApplyStrings;
+            _vpn.StatusChanged -= OnStatusChanged;
+            _vpn.TrafficChanged -= OnTrafficChanged;
+            _settings.Changed -= OnSettingsChanged;
+            _tray.Dispose();
+
+            base.OnClosing(e);
+            Application.Current.Shutdown();
         }
-
-        _stageClockTimer.Stop();
-        Logger.Entry -= OnLogEntry;
-        LocManager.LanguageChanged -= ApplyStrings;
-        _vpn.StatusChanged -= OnStatusChanged;
-        _vpn.TrafficChanged -= OnTrafficChanged;
-        _settings.Changed -= OnSettingsChanged;
-        _tray.Dispose();
-
-        base.OnClosing(e);
-        Application.Current.Shutdown();
+        finally
+        {
+            _closingInProgress = false;
+        }
     }
 
     /// <summary>
@@ -1015,13 +1130,16 @@ public partial class MainWindow : Window
             return;
         }
 
-        Log($"UI action: Profile switched {_settings.ActiveProfileName} -> {item.Value}", isRun: IsLogEnabled);
-        await RunUserActionAsync(() => _settings.SelectProfile(item.Value));
+        var targetProfile = item.Value;
+        await FlushPendingEditsAsync();
+        Log($"UI action: Profile switched {_settings.ActiveProfileName} -> {targetProfile}", isRun: IsLogEnabled);
+        await RunUserActionAsync(() => _settings.SelectProfile(targetProfile));
     }
 
     /// <summary>Creates an editable copy of Default and selects its name for editing.</summary>
     async void OnNewProfileClick(object sender, RoutedEventArgs e)
     {
+        await FlushPendingEditsAsync();
         await RunUserActionAsync(() => _settings.CreateProfile());
         ProfileNameBox.Focus();
         ProfileNameBox.SelectAll();
@@ -1091,11 +1209,31 @@ public partial class MainWindow : Window
 
     /// <summary>Refreshes editors after the common owner commits a profile or preference.</summary>
     /// <param name="effect">The effects declared alongside that preference.</param>
-    void OnSettingsChanged(SettingsEffect effect) => Dispatcher.BeginInvoke(() =>
+    void OnSettingsChanged(SettingsEffect effect)
     {
-        if (effect.HasFlag(SettingsEffect.Language)) LocManager.Apply(_settings.Values.Language);
-        ReloadProfileSettings();
-    });
+        void ApplyOnUi()
+        {
+            if (_closed) return;
+            if (effect.HasFlag(SettingsEffect.Language))
+            {
+                LocManager.Apply(_settings.Values.Language);
+                LoadSettingsIntoControls();
+            }
+            else
+            {
+                ReloadProfileSettings();
+            }
+        }
+
+        if (Dispatcher.CheckAccess())
+        {
+            ApplyOnUi();
+        }
+        else
+        {
+            _ = Dispatcher.BeginInvoke(ApplyOnUi);
+        }
+    }
 
     /// <summary>Runs an edit through the shared final boundary and restores editors after an error.</summary>
     /// <param name="action">The requested profile or setting transaction.</param>

@@ -103,6 +103,7 @@ public sealed partial class JobObject : IDisposable
             }
 
             var previous = _handle;
+            _handle = nint.Zero;
             var terminated = TerminateJobObject(previous, 1);
             var win32Error = terminated ? 0 : Marshal.GetLastWin32Error();
             CloseHandle(previous);

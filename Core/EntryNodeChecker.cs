@@ -82,7 +82,7 @@ public static class EntryNodeChecker
             var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
             // <id> BUILT <path> [KEY=VALUE ...]
-            if (fields.Length < 3 || fields[1] != "BUILT" || fields[2].Contains('='))
+            if (fields.Length < 3 || fields[1] != "BUILT" || (!fields[2].StartsWith('$') && fields[2].Contains('=')))
             {
                 continue;
             }
@@ -115,9 +115,14 @@ public static class EntryNodeChecker
     {
         string? unkeyedPlaceholder = null;
 
-        foreach (var line in bridgeLines)
+        foreach (var rawLine in bridgeLines)
         {
-            var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var cleanLine = TorVpnForWindows.Config.BridgeProvider.StripBridgeDirective(rawLine);
+            var fields = cleanLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length == 0)
+            {
+                continue;
+            }
 
             // [transport] address:port [fingerprint] [arguments]
             var hasTransport = fields.Length > 1 && !fields[0].Contains(':');

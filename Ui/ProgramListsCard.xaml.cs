@@ -102,10 +102,11 @@ public partial class ProgramListsCard : UserControl
             return;
         }
 
-        var edited = Edit(_texts.WhiteWindowTitle, _texts.WhiteWindowHint, _lists.Whitelist);
-        if (edited is not null)
+        var baseline = _lists;
+        var edited = Edit(_texts.WhiteWindowTitle, _texts.WhiteWindowHint, baseline.Whitelist);
+        if (edited is not null && ReferenceEquals(_lists, baseline))
         {
-            _lists = _lists with { Whitelist = [.. edited] };
+            _lists = baseline with { Whitelist = [.. edited] };
             Render();
             ListsChanged?.Invoke(_lists);
         }
@@ -118,10 +119,11 @@ public partial class ProgramListsCard : UserControl
             return;
         }
 
-        var edited = Edit(_texts.BlackWindowTitle, _texts.BlackWindowHint, _lists.Blacklist);
-        if (edited is not null)
+        var baseline = _lists;
+        var edited = Edit(_texts.BlackWindowTitle, _texts.BlackWindowHint, baseline.Blacklist);
+        if (edited is not null && ReferenceEquals(_lists, baseline))
         {
-            _lists = _lists with { Blacklist = [.. edited] };
+            _lists = baseline with { Blacklist = [.. edited] };
             Render();
             ListsChanged?.Invoke(_lists);
         }

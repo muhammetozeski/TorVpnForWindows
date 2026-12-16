@@ -115,7 +115,18 @@ public sealed class WindowsConnectivityGuard : IDisposable
         try
         {
             var json = File.ReadAllText(stateFilePath);
-            var state = JsonSerializer.Deserialize<GuardState>(json, SerializerOptions);
+            GuardState? state = null;
+            try
+            {
+                state = JsonSerializer.Deserialize<GuardState>(json, SerializerOptions);
+            }
+            catch (JsonException jsonEx)
+            {
+                Log($"Corrupt Windows connectivity guard snapshot at '{stateFilePath}' ({jsonEx.GetType().Name}); removing broken snapshot", isRun: IsLogEnabled);
+                DeleteStateFile(stateFilePath);
+                return;
+            }
+
             if (state is not null)
             {
                 RestoreStateCore(rootKey, state);
@@ -199,40 +210,48 @@ public sealed class WindowsConnectivityGuard : IDisposable
     {
         lock (_gate)
         {
-            var state = _activeState;
-            _activeState = null;
+            ReleaseCore();
+        }
+    }
 
-            if (state is null)
-            {
-                return;
-            }
+    private void ReleaseCore()
+    {
+        var state = _activeState;
+        _activeState = null;
 
-            try
-            {
-                RestoreStateCore(_rootKey, state);
-                DeleteStateFile(_stateFilePath);
-                Log("Windows connectivity guard released; normal connectivity probing restored", isRun: IsLogEnabled);
-            }
-            catch (Exception ex)
-            {
-                Log("Releasing the Windows connectivity guard failed", ex, isRun: IsLogEnabled);
-            }
+        if (state is null)
+        {
+            return;
+        }
+
+        try
+        {
+            RestoreStateCore(_rootKey, state);
+            DeleteStateFile(_stateFilePath);
+            Log("Windows connectivity guard released; normal connectivity probing restored", isRun: IsLogEnabled);
+        }
+        catch (Exception ex)
+        {
+            Log("Releasing the Windows connectivity guard failed", ex, isRun: IsLogEnabled);
         }
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        Release();
-        _disposed = true;
+            ReleaseCore();
+            _disposed = true;
 
-        if (_ownsRootKey)
-        {
-            _rootKey.Dispose();
+            if (_ownsRootKey)
+            {
+                _rootKey.Dispose();
+            }
         }
     }
 
@@ -349,8 +368,13 @@ public sealed class WindowsConnectivityGuard : IDisposable
 
     private static void RestoreStateCore(RegistryKey rootKey, GuardState state)
     {
-        foreach (var entry in state.Values)
+        foreach (var entry in state.Values ?? [])
         {
+            if (entry is null || string.IsNullOrWhiteSpace(entry.SubKeyPath) || string.IsNullOrWhiteSpace(entry.ValueName))
+            {
+                continue;
+            }
+
             try
             {
                 using var subKey = rootKey.OpenSubKey(entry.SubKeyPath, writable: true);
@@ -375,9 +399,10 @@ public sealed class WindowsConnectivityGuard : IDisposable
         }
 
         // Delete any subkeys created solely by this guard, deepest first, only when still empty.
-        foreach (var created in state.CreatedKeys
-                     .OrderByDescending(path => path.Count(ch => ch == '\\'))
-                     .ThenByDescending(path => path.Length))
+        foreach (var created in (state.CreatedKeys ?? [])
+                     .Where(static path => !string.IsNullOrWhiteSpace(path))
+                     .OrderByDescending(static path => path.Count(static ch => ch == '\\'))
+                     .ThenByDescending(static path => path.Length))
         {
             try
             {
@@ -436,8 +461,18 @@ public sealed class WindowsConnectivityGuard : IDisposable
         }
 
         var temp = stateFilePath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(state, SerializerOptions));
-        File.Move(temp, stateFilePath, overwrite: true);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(state, SerializerOptions);
+        ExecuteResiliently(() =>
+        {
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(temp, stateFilePath, overwrite: true);
+            return true;
+        }, static error => error is IOException or UnauthorizedAccessException);
     }
 
     private static void DeleteStateFile(string stateFilePath)

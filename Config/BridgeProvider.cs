@@ -129,16 +129,45 @@ public static class BridgeProvider
             BridgeFallbackEndAction.StayObfs4 => BridgeMode.Obfs4,
             BridgeFallbackEndAction.StayMeek => BridgeMode.Meek,
             BridgeFallbackEndAction.StaySnowflake => BridgeMode.Snowflake,
-            BridgeFallbackEndAction.StayCustom => hasCustomLines ? BridgeMode.Custom : stages[^1].Mode,
+            BridgeFallbackEndAction.StayCustom => hasCustomLines
+                ? BridgeMode.Custom
+                : stages.FirstOrDefault(s => s.Mode != BridgeMode.Custom)?.Mode ?? BridgeMode.Obfs4,
             _ => null
         };
 
         return new BridgePlan(stages, rule.EndAction, terminal);
     }
 
+    /// <summary>
+    /// Trims whitespace and strips an optional leading <c>Bridge </c> directive pasted from
+    /// <c>torrc</c>, Tor Browser, or <c>bridges.torproject.org</c> so generated configurations
+    /// never emit <c>Bridge Bridge ...</c> and parsers always inspect the transport token first.
+    /// </summary>
+    public static string StripBridgeDirective(string? rawLine)
+    {
+        if (string.IsNullOrWhiteSpace(rawLine))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = rawLine.Trim();
+        if (trimmed.Length > 7 &&
+            trimmed.StartsWith("bridge", StringComparison.OrdinalIgnoreCase) &&
+            char.IsWhiteSpace(trimmed[6]))
+        {
+            return trimmed[6..].TrimStart();
+        }
+
+        return trimmed;
+    }
+
     public static bool HasCustomLines(SettingsValues settings) =>
         !settings.CustomBridges.IsDefault &&
-        settings.CustomBridges.Any(line => !string.IsNullOrWhiteSpace(line) && !line.TrimStart().StartsWith('#'));
+        settings.CustomBridges.Any(static line =>
+        {
+            var clean = StripBridgeDirective(line);
+            return clean.Length > 0 && !clean.StartsWith('#');
+        });
 
     public static IReadOnlyList<BridgeMode> CandidateModes(SettingsValues settings) =>
         BuildPlan(settings).Stages.Select(stage => stage.Mode).ToArray();
@@ -174,8 +203,7 @@ public static class BridgeProvider
                 ? System.Collections.Immutable.ImmutableArray<string>.Empty
                 : settings.CustomBridges;
             var lines = customSource
-                .Where(static line => !string.IsNullOrWhiteSpace(line))
-                .Select(static line => line.Trim())
+                .Select(StripBridgeDirective)
                 .Where(static line => line.Length > 0 && !line.StartsWith('#'))
                 .ToList();
 
@@ -253,7 +281,7 @@ public static class BridgeProvider
         }
 
         var cache = ReadCache();
-        if (cache is not null)
+        if (cache is not null && cache.Transports.Count > 0)
         {
             var age = DateTimeOffset.UtcNow - cache.FetchedAt;
             if (age >= TimeSpan.Zero && age < CacheLifetime)
@@ -302,9 +330,9 @@ public static class BridgeProvider
                 }
 
                 var lines = property.Value.EnumerateArray()
-                    .Select(item => item.GetString())
-                    .Where(line => !string.IsNullOrWhiteSpace(line))
-                    .Select(line => line!.Trim())
+                    .Where(static item => item.ValueKind == JsonValueKind.String)
+                    .Select(static item => StripBridgeDirective(item.GetString()))
+                    .Where(static line => line.Length > 0 && !line.StartsWith('#'))
                     .ToList();
 
                 if (lines.Count > 0)
@@ -315,7 +343,7 @@ public static class BridgeProvider
 
             return cache.Transports.Count > 0 ? cache : null;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -367,8 +395,36 @@ public static class BridgeProvider
                 return null;
             }
 
-            var json = File.ReadAllText(CacheFile);
-            return JsonSerializer.Deserialize<BridgeCache>(json, SerializerOptions);
+            var json = ExecuteResiliently(
+                () => File.ReadAllText(CacheFile),
+                static error => error is IOException && (error.HResult & 0xFFFF) is 32 or 33);
+            var raw = JsonSerializer.Deserialize<BridgeCache>(json, SerializerOptions);
+            if (raw?.Transports is not { Count: > 0 })
+            {
+                return null;
+            }
+
+            var cleanTransports = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in raw.Transports)
+            {
+                if (string.IsNullOrWhiteSpace(key) || value is null)
+                {
+                    continue;
+                }
+
+                var cleanLines = value
+                    .Select(StripBridgeDirective)
+                    .Where(static line => line.Length > 0 && !line.StartsWith('#'))
+                    .ToList();
+                if (cleanLines.Count > 0)
+                {
+                    cleanTransports[key.Trim()] = cleanLines;
+                }
+            }
+
+            return cleanTransports.Count == 0
+                ? null
+                : new BridgeCache { FetchedAt = raw.FetchedAt, Transports = cleanTransports };
         }
         catch (Exception ex)
         {
@@ -381,10 +437,14 @@ public static class BridgeProvider
     {
         try
         {
-            Directory.CreateDirectory(AppPaths.UserCache);
-            var temp = CacheFile + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(cache, SerializerOptions));
-            File.Move(temp, CacheFile, overwrite: true);
+            ExecuteResiliently(() =>
+            {
+                Directory.CreateDirectory(AppPaths.UserCache);
+                var temp = CacheFile + ".tmp";
+                File.WriteAllText(temp, JsonSerializer.Serialize(cache, SerializerOptions));
+                File.Move(temp, CacheFile, overwrite: true);
+                return true;
+            }, static error => error is IOException or UnauthorizedAccessException);
         }
         catch (Exception ex)
         {

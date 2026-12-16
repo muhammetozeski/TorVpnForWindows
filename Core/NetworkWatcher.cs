@@ -74,14 +74,14 @@ public sealed class NetworkWatcher : IDisposable
     {
         try
         {
-            var now = Snapshot();
-
             lock (_gate)
             {
                 if (_disposed)
                 {
                     return;
                 }
+
+                var now = Snapshot();
 
                 // A drop that comes back with the same address inside the settle time still broke
                 // every connection Tor had open on it, so the dip itself counts.
@@ -107,8 +107,6 @@ public sealed class NetworkWatcher : IDisposable
 
         try
         {
-            var now = Snapshot();
-
             lock (_gate)
             {
                 if (_disposed)
@@ -116,6 +114,7 @@ public sealed class NetworkWatcher : IDisposable
                     return;
                 }
 
+                var now = Snapshot();
                 lost = _lostSomething || _baseline.Any(atom => !now.Contains(atom));
                 var arrived = _baseline.Count == 0 && now.Count > 0;
 
@@ -207,10 +206,12 @@ public sealed class NetworkWatcher : IDisposable
 
                 // An adapter with no gateway is not carrying internet traffic: a virtual switch, a
                 // cable to another machine, a Wi-Fi that has associated but not yet got an address.
-                // Point-to-point cellular/PPP links are the exception, as Windows often reports an
-                // on-link 0.0.0.0 gateway for them.
-                var isPppUp = nic.NetworkInterfaceType == NetworkInterfaceType.Ppp && (addresses4.Length > 0 || hasGlobal6);
-                if (!(gateways4.Length > 0 && addresses4.Length > 0) && !(gateways6.Length > 0 && hasGlobal6) && !isPppUp)
+                // Point-to-point cellular/PPP links (PPP, WWANPP, WWANPP2) are the exception, as
+                // Windows often reports an on-link 0.0.0.0 gateway for them.
+                var isPppUp = NetworkProbe.IsPointToPointLink(nic.NetworkInterfaceType) && (addresses4.Length > 0 || hasGlobal6);
+                var ipv4Carrying = gateways4.Length > 0 && addresses4.Length > 0;
+                var ipv6Carrying = gateways6.Length > 0 && hasGlobal6;
+                if (!ipv4Carrying && !ipv6Carrying && !isPppUp)
                 {
                     continue;
                 }
@@ -225,9 +226,22 @@ public sealed class NetworkWatcher : IDisposable
                     atoms.Add($"{nic.Name}|ppp6|up");
                 }
 
-                foreach (var gateway in gateways4.Concat(gateways6))
+                if (ipv4Carrying || isPppUp)
                 {
-                    atoms.Add($"{nic.Name}|gateway|{gateway}");
+                    foreach (var gateway in gateways4)
+                    {
+                        atoms.Add($"{nic.Name}|gateway|{gateway}");
+                    }
+                }
+
+                // Only track IPv6 gateways when global IPv6 is actually usable; otherwise unused
+                // Router Advertisement churn on IPv4-only Wi-Fi falsely triggers a session restart.
+                if (ipv6Carrying || (isPppUp && hasGlobal6))
+                {
+                    foreach (var gateway in gateways6)
+                    {
+                        atoms.Add($"{nic.Name}|gateway|{gateway}");
+                    }
                 }
             }
             catch (NetworkInformationException)

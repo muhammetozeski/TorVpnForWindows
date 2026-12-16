@@ -278,3 +278,46 @@ names are disabled. `VpnService` isolates `_torJob` and `_singBoxJob` (with hand
 `JobObject.TerminateAll`), tracks all active/teardown tunnel names in `NetworkWatcher`, preserves
 explicit disconnect disarming across unrelated setting edits, and isolates per-rule registry and WFP
 `AppId` failures (`CreateFileW` metadata canonicalization in `ExecutablePaths`).
+
+## Bridge failure double-counting, post-arm helper registration, and internal timeout cancellation races
+
+**Symptom:** four second-order startup defects surfaced during the full line-by-line reliability audit:
+1. A single offline WebTunnel bridge emitted both a `lyrebird` dial error (`error dialing host:443`) and
+   a Tor OR proxy error (`unable to connect OR connection ... with 192.0.2.3:1 ID=<FP>`), causing
+   `TorRunner` to record two distinct failure strings and abort `< 10%` bootstrap prematurely when a
+   two-bridge list still had one healthy sibling; conversely, multi-front Meek/Snowflake lines counted
+   a single rotated front dial error as a failed bridge line, and custom lines pasted with a leading
+   `Bridge ` directive produced invalid `Bridge Bridge ...` `torrc` syntax.
+2. Staged space-free transport aliases (`AppCache\pt\*`) and runtime fallback from a failing `PATH`
+   `tor.exe`, `lyrebird.exe`, or `sing-box.exe` to the bundled binary registered paths in `Binaries`
+   after `KillSwitchGuard` and `InternetFirewall` had already armed; because `RuntimePaths.Add` had
+   already recorded the path, `DiscoverProcessImages` treated it as known and never called
+   `PermitProgram` on the active WFP filters.
+3. A local `tor.exe` failure before `ControlPort` authentication still burned the active bridge stage's
+   elapsed budget; `TorControlClient` (`ReadCookieAsync` without `FileShare.Delete`, plus
+   `GetInfoAsync`/`NewIdentityAsync`) and `BridgeProvider.FetchThroughTorAsync` also allowed internal
+   `CommandTimeout` / `HttpClient.Timeout` `TaskCanceledException`s to bypass retry/error handlers
+   designed for non-cancellation exceptions, and `EncryptedDns` broke early on `SERVFAIL`/`REFUSED`
+   wireformat responses.
+4. `AppSettings.Write` lacked `FileOptions.WriteThrough` / `Flush(flushToDisk: true)`, and
+   `App.InitializeApplication` exited with `Shutdown(1)` if `UserData\settings.json` had been corrupted
+   by an abrupt power loss.
+
+**Fix:** `TorRunner` builds a `ConfiguredBridgeDescriptor` table across `BridgeLines` (`0..N-1`),
+matches bracketed IPv6 endpoints, `url=` host:port targets, and 40-hex `ID=`/`RSA_ID=` fingerprints to
+distinct bridge indices (`_failedBridgeIndices`), ignores single-front dial rotation errors on
+multi-front lines, and strips leading `Bridge ` directives centrally via
+`BridgeProvider.StripBridgeDirective`. `Binaries.InfrastructurePathRegistered` and
+`SingBoxRunner.WithBundledSingBoxFallback` synchronously permit newly staged or fallback binaries in
+both `KillSwitchGuard` and `InternetFirewall` (alongside synchronous `DiscoverProcessImages` before
+`SingBoxConfigBuilder.Build`). `VpnService` tracks active network `stageElapsed` separately from
+backoff/teardown/offline waits and keeps the primary bridge stage when `_torControlConnectedDuringAttempt`
+is false for local process errors; `TorControlClient` opens cookies with
+`FileShare.ReadWrite | FileShare.Delete` (re-reading once on `515`), converts internal `CommandTimeout`
+into `TimeoutException` unless the caller's token is cancelled, and `EncryptedDns` inspects DNS rcodes
+(`ParseWireAnswerRecordsWithRcode`) while keeping IPv4 `direct-dns` on IPv4-only hosts and enforcing
+RFC 8200 `Mtu >= 1280` whenever IPv6 is enabled on TUN. `AppSettings.Write` flushes with
+`WriteThrough` + `Flush(true)` and `App.InitializeApplication` falls back to
+`AppSettings.CreateRecoveryFallback` (`AppCache\session\recovery-settings.json`) without modifying an
+unreadable `UserData\settings.json`. Verified across 187 checks in `Verification\Program.cs` and live
+WebTunnel deployment (`v2.1.2`).

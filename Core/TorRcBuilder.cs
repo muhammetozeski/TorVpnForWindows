@@ -33,7 +33,8 @@ public static class TorRcBuilder
         SettingsValues settings,
         SessionEndpoints endpoints,
         IReadOnlyList<string> bridges,
-        string lyrebirdPath)
+        string lyrebirdPath,
+        string? preResolvedTransportPath = null)
     {
         var sb = new StringBuilder();
 
@@ -81,7 +82,9 @@ public static class TorRcBuilder
 
         if (bridges.Count > 0)
         {
-            var exec = ExecutablePathForTor(lyrebirdPath);
+            var exec = string.IsNullOrWhiteSpace(preResolvedTransportPath)
+                ? ExecutablePathForTor(lyrebirdPath)
+                : preResolvedTransportPath;
 
             sb.AppendLine("# Bridges hide the fact that Tor is in use from an observer on the local network.");
             sb.AppendLine("UseBridges 1");
@@ -90,7 +93,11 @@ public static class TorRcBuilder
 
             foreach (var bridge in bridges)
             {
-                sb.AppendLine($"Bridge {bridge}");
+                var cleanBridge = BridgeProvider.StripBridgeDirective(bridge);
+                if (cleanBridge.Length > 0 && !cleanBridge.StartsWith('#'))
+                {
+                    sb.AppendLine($"Bridge {cleanBridge}");
+                }
             }
 
             sb.AppendLine();

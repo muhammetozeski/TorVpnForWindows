@@ -464,11 +464,14 @@ public record SettingsValues
     {
         var defaults = SettingDefinitions.Defaults;
         string? country = ExitCountry?.Trim().ToLowerInvariant();
+        var validCountry = country is { Length: 2 } && char.IsAsciiLetter(country[0]) && char.IsAsciiLetter(country[1])
+            ? country
+            : null;
         string? front = MeekFront?.Trim();
         return this with
         {
             Language = string.IsNullOrWhiteSpace(Language) ? defaults.Language : Language.Trim(),
-            ExitCountry = country?.Length == 2 ? country : null,
+            ExitCountry = validCountry,
             MeekFront = string.Equals(front, MeekFronts.Mixed, StringComparison.OrdinalIgnoreCase)
                 ? MeekFronts.Mixed
                 : MeekFronts.IsKnown(front) ? front : null,
@@ -714,6 +717,21 @@ public sealed class AppSettings
     AppSettings(SettingsDocument document, string filePath, bool isFirstRun = false)
     { Document = document; FilePath = filePath; IsFirstRun = isFirstRun; }
 
+    /// <summary>
+    /// Creates an isolated session-backed fallback instance when the primary <c>settings.json</c>
+    /// cannot be parsed, preserving the unreadable <c>UserData\settings.json</c> untouched on disk
+    /// while still allowing the application and tunnel to start.
+    /// </summary>
+    public static AppSettings CreateRecoveryFallback(string? sessionFallbackPath = null)
+    {
+        var path = string.IsNullOrWhiteSpace(sessionFallbackPath)
+            ? Path.Combine(AppPaths.SessionDir, "recovery-settings.json")
+            : sessionFallbackPath;
+        var fallback = new AppSettings(new([new("Profile 1", SettingDefinitions.Defaults)], "Profile 1"), path, isFirstRun: false);
+        ShowInUIRegistry.Apply(fallback.Values.Advanced);
+        return fallback;
+    }
+
     /// <summary>Loads the only settings document, preserving an unreadable original instead of creating recovery copies.</summary>
     /// <param name="filePath">Optional isolated storage; normally the portable settings file.</param>
     /// <returns>The single profile owner.</returns>
@@ -750,7 +768,7 @@ public sealed class AppSettings
             ?? throw new InvalidDataException("The settings document contains null.");
         needsMigration = stored.SelectedProfileName is null || (!stored.Profiles.IsDefault && stored.Profiles.Any(profile => profile?.Id is not null));
         var profiles = new List<SettingsProfile>();
-        string? selected = stored.SelectedProfileName;
+        string? selected = stored.SelectedProfileName?.Trim();
         if (stored.Profiles.IsDefaultOrEmpty)
             profiles.Add(new("Profile 1", (JsonSerializer.Deserialize<SettingsValues>(source, SerializerOptions)
                 ?? throw new InvalidDataException("Legacy settings contain null.")).Normalized()));
@@ -760,15 +778,22 @@ public sealed class AppSettings
                 var profile = stored.Profiles[index];
                 if (profile is null) { needsMigration = true; continue; }
                 if (profile.Id == "default") { if (stored.ActiveProfileId == profile.Id) selected = DefaultProfileName; continue; }
-                string name = UniqueName(profile.Name, profiles.Concat(stored.Profiles.Skip(index + 1)
-                    .Where(p => p is not null && !string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase))
-                    .Select(p => new SettingsProfile(p!.Name ?? "Profile", SettingDefinitions.Defaults))));
+                var candidateTrimmed = profile.Name?.Trim();
+                string name = UniqueName(candidateTrimmed, profiles.Concat(stored.Profiles.Skip(index + 1)
+                    .Where(p => p is not null && !string.Equals(p.Name?.Trim(), candidateTrimmed, StringComparison.OrdinalIgnoreCase))
+                    .Select(p => new SettingsProfile(p!.Name?.Trim() ?? "Profile", SettingDefinitions.Defaults))));
+                if (!string.Equals(name, profile.Name, StringComparison.Ordinal))
+                {
+                    needsMigration = true;
+                }
                 profiles.Add(new(name, (profile.Settings ?? SettingDefinitions.Defaults).Normalized()));
                 if (selected is null && profile.Id == stored.ActiveProfileId) selected = name;
             }
         if (profiles.Count == 0) profiles.Add(new("Profile 1", SettingDefinitions.Defaults));
         if (stored.ActiveProfileId == "default" && selected is null) selected = DefaultProfileName;
-        selected = selected == DefaultProfileName ? selected : profiles.FirstOrDefault(p => p.Name.Equals(selected, StringComparison.OrdinalIgnoreCase))?.Name ?? profiles[0].Name;
+        selected = string.Equals(selected, DefaultProfileName, StringComparison.OrdinalIgnoreCase)
+            ? DefaultProfileName
+            : profiles.FirstOrDefault(p => p.Name.Equals(selected, StringComparison.OrdinalIgnoreCase))?.Name ?? profiles[0].Name;
         return new([.. profiles], selected);
     }
 
@@ -780,10 +805,19 @@ public sealed class AppSettings
     /// <returns>Whether a matching profile exists.</returns>
     public bool SelectProfile(string name)
     {
-        var profile = Profiles.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        if (profile is null) return false;
-        if (profile.Name == ActiveProfileName) return true;
-        Commit(Document with { SelectedProfileName = profile.Name }, SettingDefinitions.Effects(Values, profile.Settings));
+        var trimmed = name?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0) return false;
+        SettingsEffect effect;
+        lock (Gate)
+        {
+            var profile = Profiles.FirstOrDefault(p => p.Name.Equals(trimmed, StringComparison.OrdinalIgnoreCase));
+            if (profile is null) return false;
+            if (profile.Name == ActiveProfileName) return true;
+            effect = SettingDefinitions.Effects(Values, profile.Settings);
+            CommitLocked(Document with { SelectedProfileName = profile.Name });
+        }
+
+        NotifyChanged(effect);
         return true;
     }
 
@@ -791,10 +825,18 @@ public sealed class AppSettings
     /// <returns>The newly selected profile.</returns>
     public SettingsProfile CreateProfile()
     {
-        int number = 1;
-        while (Profiles.Any(p => p.Name.Equals($"Profile {number}", StringComparison.OrdinalIgnoreCase))) number++;
-        var profile = new SettingsProfile($"Profile {number}", SettingDefinitions.Defaults);
-        Commit(Document with { Profiles = Document.Profiles.Add(profile), SelectedProfileName = profile.Name }, SettingDefinitions.Effects(Values, profile.Settings));
+        SettingsProfile profile;
+        SettingsEffect effect;
+        lock (Gate)
+        {
+            int number = 1;
+            while (Profiles.Any(p => p.Name.Equals($"Profile {number}", StringComparison.OrdinalIgnoreCase))) number++;
+            profile = new SettingsProfile($"Profile {number}", SettingDefinitions.Defaults);
+            effect = SettingDefinitions.Effects(Values, profile.Settings);
+            CommitLocked(Document with { Profiles = Document.Profiles.Add(profile), SelectedProfileName = profile.Name });
+        }
+
+        NotifyChanged(effect);
         return profile;
     }
 
@@ -803,11 +845,16 @@ public sealed class AppSettings
     /// <returns>Whether the name is accepted.</returns>
     public bool RenameActiveProfile(string name)
     {
-        EnsureEditable();
-        if (string.IsNullOrWhiteSpace(name)) return false;
-        var current = CurrentProfile;
-        name = UniqueName(name, Document.Profiles.Where(p => p.Name != current.Name));
-        Commit(Document with { Profiles = [.. Document.Profiles.Select(p => p.Name == current.Name ? p with { Name = name } : p)], SelectedProfileName = name }, SettingsEffect.None);
+        lock (Gate)
+        {
+            EnsureEditable();
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            var current = CurrentProfile;
+            var unique = UniqueName(name, Document.Profiles.Where(p => p.Name != current.Name));
+            CommitLocked(Document with { Profiles = [.. Document.Profiles.Select(p => p.Name == current.Name ? p with { Name = unique } : p)], SelectedProfileName = unique });
+        }
+
+        NotifyChanged(SettingsEffect.None);
         return true;
     }
 
@@ -815,86 +862,147 @@ public sealed class AppSettings
     /// <typeparam name="T">The value type checked by the compiler.</typeparam>
     /// <param name="setting">The setting's common definition.</param>
     /// <param name="value">The new value.</param>
-    public void Set<T>(SettingDefinition<T> setting, T value) { lock (Gate) Update(setting.Write(Values, value), setting.Effect); }
+    public void Set<T>(SettingDefinition<T> setting, T value)
+    {
+        SettingsEffect? notify = null;
+        lock (Gate)
+        {
+            if (UpdateLocked(setting.Write(Values, value)))
+            {
+                notify = setting.Effect;
+            }
+        }
+
+        if (notify is { } effect) NotifyChanged(effect);
+    }
+
+    /// <summary>Atomically updates custom bridge lines and optionally activates <see cref="BridgeMode.Custom"/> in one transaction.</summary>
+    public void SetCustomBridgesAndMode(ImmutableArray<string> lines, bool activateCustomMode)
+    {
+        SettingsEffect? notify = null;
+        lock (Gate)
+        {
+            EnsureEditable();
+            var before = Values;
+            var next = SettingDefinitions.CustomBridges.Write(before, lines);
+            if (activateCustomMode && next.CustomBridges.Length > 0)
+            {
+                next = SettingDefinitions.BridgeMode.Write(next, BridgeMode.Custom);
+            }
+
+            var effect = SettingDefinitions.Effects(before, next);
+            if (UpdateLocked(next))
+            {
+                notify = effect;
+            }
+        }
+
+        if (notify is { } committedEffect) NotifyChanged(committedEffect);
+    }
 
     /// <summary>Resets one definition while preserving protected personal-data groups.</summary>
     /// <param name="setting">The compile-time checked reset operation.</param>
     /// <returns>Whether this field permits resetting.</returns>
     public bool ResetSetting(SettingDefinition setting)
     {
-        EnsureEditable();
-        if (!setting.CanReset) return false;
-        var nextValues = setting.Reset(Values);
-        var effect = setting.Effect | AdvancedSettings.EffectsBetween(Values.Advanced, nextValues.Advanced);
-        Update(nextValues, effect);
+        SettingsEffect? notify = null;
+        lock (Gate)
+        {
+            EnsureEditable();
+            if (!setting.CanReset) return false;
+            var nextValues = setting.Reset(Values);
+            var effect = setting.Effect | AdvancedSettings.EffectsBetween(Values.Advanced, nextValues.Advanced);
+            if (UpdateLocked(nextValues))
+            {
+                notify = effect;
+            }
+        }
+
+        if (notify is { } committedEffect) NotifyChanged(committedEffect);
         return true;
     }
 
     /// <summary>Sets or clears one <see cref="ShowInUIAttribute"/> override on the active profile.</summary>
     public void SetAdvanced(ShowInUIEntry entry, object value)
     {
+        SettingsEffect? notify = null;
         lock (Gate)
         {
             var nextAdvanced = Values.Advanced.WithValue(entry, value);
             var effect = AdvancedSettings.EffectsBetween(Values.Advanced, nextAdvanced);
-            Update(Values with { Advanced = nextAdvanced }, effect);
+            if (UpdateLocked(Values with { Advanced = nextAdvanced }))
+            {
+                notify = effect;
+            }
         }
+
+        if (notify is { } committedEffect) NotifyChanged(committedEffect);
     }
 
     /// <summary>Restores one <see cref="ShowInUIAttribute"/> setting to its compiled default and removes it from JSON.</summary>
     public void ResetAdvanced(ShowInUIEntry entry)
     {
+        SettingsEffect? notify = null;
         lock (Gate)
         {
             var nextAdvanced = Values.Advanced.WithoutKey(entry.Key);
             var effect = AdvancedSettings.EffectsBetween(Values.Advanced, nextAdvanced);
-            Update(Values with { Advanced = nextAdvanced }, effect);
+            if (UpdateLocked(Values with { Advanced = nextAdvanced }))
+            {
+                notify = effect;
+            }
         }
+
+        if (notify is { } committedEffect) NotifyChanged(committedEffect);
     }
 
     /// <summary>Restores all <see cref="ShowInUIAttribute"/> overrides on the active profile to compiled defaults.</summary>
     public void ResetAllAdvanced()
     {
+        SettingsEffect? notify = null;
         lock (Gate)
         {
             EnsureEditable();
             if (Values.Advanced.IsEmpty) return;
             var effect = AdvancedSettings.EffectsBetween(Values.Advanced, AdvancedSettings.Empty);
-            Update(Values with { Advanced = AdvancedSettings.Empty }, effect);
+            if (UpdateLocked(Values with { Advanced = AdvancedSettings.Empty }))
+            {
+                notify = effect;
+            }
         }
+
+        if (notify is { } committedEffect) NotifyChanged(committedEffect);
     }
 
-    /// <summary>Replaces only the selected profile's immutable settings.</summary>
-    /// <param name="values">The normalized replacement.</param>
-    /// <param name="effect">Effects belonging to the requested edit.</param>
-    void Update(SettingsValues values, SettingsEffect effect)
+    /// <summary>Replaces only the selected profile's immutable settings while holding <see cref="Gate"/>.</summary>
+    bool UpdateLocked(SettingsValues values)
     {
         EnsureEditable();
         var current = CurrentProfile;
-        if (values == current.Settings) return;
-        Commit(Document with { Profiles = [.. Document.Profiles.Select(p => p.Name == current.Name ? p with { Settings = values } : p)] }, effect);
+        if (values == current.Settings) return false;
+        CommitLocked(Document with { Profiles = [.. Document.Profiles.Select(p => p.Name == current.Name ? p with { Settings = values } : p)] });
+        return true;
     }
 
     /// <summary>Rejects edits in the owner so every present and future caller obeys the same rule.</summary>
     void EnsureEditable()
     { if (IsDefaultProfile) throw new InvalidOperationException("The shipped Default profile is read-only."); }
 
-    /// <summary>Writes before changing selection or publishing new application preferences.</summary>
-    /// <param name="next">The staged complete document.</param>
-    /// <param name="effect">Required consumers' refreshes after persistence.</param>
-    void Commit(SettingsDocument next, SettingsEffect effect)
+    /// <summary>Writes before changing selection or publishing new application preferences (caller holds <see cref="Gate"/>).</summary>
+    void CommitLocked(SettingsDocument next)
     {
-        lock (Gate)
-        {
-            Write(next);
-            Document = next;
-            ShowInUIRegistry.Apply(Values.Advanced);
-        }
+        Write(next);
+        Document = next;
+        ShowInUIRegistry.Apply(Values.Advanced);
+    }
+
+    void NotifyChanged(SettingsEffect effect)
+    {
         foreach (Action<SettingsEffect> handler in Changed?.GetInvocationList() ?? [])
             RunSafely(() => handler(effect), operationName: "Settings committed notification");
     }
 
-    /// <summary>Atomically replaces the only settings document and removes the temporary file without retaining a backup.</summary>
+    /// <summary>Atomically replaces the only settings document using WriteThrough disk flush and removes the temporary file without retaining a backup.</summary>
     /// <param name="document">The transaction's complete staged state.</param>
     void Write(SettingsDocument document)
     {
@@ -902,9 +1010,15 @@ public sealed class AppSettings
         string temporary = FilePath + ".tmp";
         try
         {
+            var payload = JsonSerializer.SerializeToUtf8Bytes(document, SerializerOptions);
             ExecuteResiliently(() =>
             {
-                File.WriteAllText(temporary, JsonSerializer.Serialize(document, SerializerOptions));
+                using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    stream.Write(payload);
+                    stream.Flush(flushToDisk: true);
+                }
+
                 if (File.Exists(FilePath)) File.Replace(temporary, FilePath, null); else File.Move(temporary, FilePath);
                 return true;
             }, IsSharingViolation);

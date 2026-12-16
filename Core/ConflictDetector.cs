@@ -103,7 +103,7 @@ public static class ConflictDetector
     }
 
     /// <summary>Tunnel adapters other than this application's, for the diagnostic message.</summary>
-    public static IReadOnlyList<string> FindOtherTunnelAdapters(string ownAdapterName)
+    public static IReadOnlyList<string> FindOtherTunnelAdapters(string ownAdapterName, IReadOnlySet<string>? additionalOwnNames = null)
     {
         var adapters = new List<string>();
 
@@ -116,7 +116,8 @@ public static class ConflictDetector
                     continue;
                 }
 
-                if (nic.Name.Equals(ownAdapterName, StringComparison.OrdinalIgnoreCase))
+                if (nic.Name.Equals(ownAdapterName, StringComparison.OrdinalIgnoreCase) ||
+                    (additionalOwnNames is not null && additionalOwnNames.Contains(nic.Name)))
                 {
                     continue;
                 }
@@ -146,7 +147,7 @@ public static class ConflictDetector
     /// Builds the message shown when the tunnel is up but the first request through it failed.
     /// Kept to one sentence plus the list, because it goes on the status screen under the state.
     /// </summary>
-    public static string? DescribeLikelyCause(string ownAdapterName)
+    public static string? DescribeLikelyCause(string ownAdapterName, IReadOnlySet<string>? additionalOwnNames = null)
     {
         var clients = FindRunningVpnClients();
 
@@ -157,7 +158,7 @@ public static class ConflictDetector
                    "Turn that off, or disconnect it, and connect again.";
         }
 
-        var adapters = FindOtherTunnelAdapters(ownAdapterName);
+        var adapters = FindOtherTunnelAdapters(ownAdapterName, additionalOwnNames);
 
         if (adapters.Count > 0)
         {

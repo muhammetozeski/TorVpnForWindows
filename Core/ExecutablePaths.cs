@@ -67,13 +67,14 @@ public static partial class ExecutablePaths
                     return finalFromMetadata;
                 }
             }
-
-            using var handle = File.OpenHandle(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-
-            var final = FinalPathOf(handle);
-            if (final is not null)
+            else
             {
-                return final;
+                using var handle = File.OpenHandle(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var final = FinalPathOf(handle);
+                if (final is not null)
+                {
+                    return final;
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -133,6 +134,12 @@ public static partial class ExecutablePaths
             full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return [];
+        }
+
+        // Avoid walking ancestor directories on offline UNC shares, which stalls callers on SMB timeouts.
+        if (full.StartsWith(@"\\", StringComparison.Ordinal) && !full.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
             return [];
         }
@@ -387,12 +394,14 @@ public static partial class ExecutablePaths
     {
         if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
         {
-            return @"\\" + path[8..];
+            var unc = @"\\" + path[8..];
+            return unc.Length >= 260 ? path : unc;
         }
 
         if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
-            return path[4..];
+            var dos = path[4..];
+            return dos.Length >= 260 ? path : dos;
         }
 
         return path;

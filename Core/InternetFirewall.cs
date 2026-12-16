@@ -30,6 +30,7 @@ public sealed class InternetFirewall : IDisposable
 
     private readonly Lock _gate = new();
     private readonly HashSet<string> _permittedInSession = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _discoveredInfrastructure = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Executables discovered at run time that belong to the tunnel, such as the real tor.exe behind
@@ -72,17 +73,30 @@ public sealed class InternetFirewall : IDisposable
         lock (_gate)
         {
             if (_disposed || string.IsNullOrWhiteSpace(executablePath)) return;
+            var spellings = ProgramListRules.SpellingsOf([executablePath]);
+            foreach (var spelling in spellings)
+            {
+                _discoveredInfrastructure.Add(spelling);
+            }
+
             if (_session is not null && _lists?.Mode == ProgramListMode.Whitelist)
             {
-                if (!_permittedInSession.Add(executablePath)) return;
-                try
+                foreach (var spelling in spellings)
                 {
-                    AddPermit(_session, executablePath, "tunnel process");
-                }
-                catch (Exception ex)
-                {
-                    _permittedInSession.Remove(executablePath);
-                    Log($"Internet firewall: permitting {executablePath} failed", ex, isRun: IsLogEnabled);
+                    if (!File.Exists(spelling) || !_permittedInSession.Add(spelling))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        AddPermit(_session, spelling, "tunnel process");
+                    }
+                    catch (Exception ex)
+                    {
+                        _permittedInSession.Remove(spelling);
+                        Log($"Internet firewall: permitting {spelling} failed", ex, isRun: IsLogEnabled);
+                    }
                 }
             }
         }
@@ -100,8 +114,12 @@ public sealed class InternetFirewall : IDisposable
 
         var policy = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries);
         var entries = policy.InternetPaths;
+        var allInfrastructure = policy.InfrastructurePaths
+            .Concat(_discoveredInfrastructure)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
         var configuration = $"{lists.Mode}#" +
-            string.Join("|", entries.Concat(policy.InfrastructurePaths)
+            string.Join("|", entries.Concat(allInfrastructure)
                 .Select(e => $"{e.ToUpperInvariant()}:{File.Exists(e)}")
                 .Order(StringComparer.Ordinal)) + "#" +
             string.Join("|", EncryptedDns.ResolverAddresses.Select(r => r.ToUpperInvariant()).Order(StringComparer.Ordinal));
@@ -225,7 +243,9 @@ public sealed class InternetFirewall : IDisposable
             }
         }
 
-        var always = binaries.InfrastructurePaths.Concat(new[] { Environment.ProcessPath }.OfType<string>());
+        var always = binaries.InfrastructurePaths
+            .Concat(_discoveredInfrastructure)
+            .Concat(new[] { Environment.ProcessPath }.OfType<string>());
 
         foreach (var path in ProgramListRules.SpellingsOf(always))
         {
@@ -283,5 +303,9 @@ public sealed class InternetFirewall : IDisposable
                 Log("Internet lists removed", isRun: IsLogEnabled);
             }
         }
+
+        GC.SuppressFinalize(this);
     }
+
+    ~InternetFirewall() => Dispose();
 }

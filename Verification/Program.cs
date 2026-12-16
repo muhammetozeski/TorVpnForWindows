@@ -87,6 +87,30 @@ internal static class Program
         try { AppSettings.Load(file); } catch (JsonException) { rejected = true; }
         Check(rejected && File.ReadAllText(file) == "invalid" && Directory.GetFiles(folder, "settings.json*").SequenceEqual([file]),
             "Invalid settings are reported without creating copies or changing the original");
+        string recoveryFile = Path.Combine(folder, "session", "recovery-settings.json");
+        var recoveryFallback = AppSettings.CreateRecoveryFallback(recoveryFile);
+        recoveryFallback.Set(SettingDefinitions.Mtu, 1360);
+        Check(File.ReadAllText(file) == "invalid" && File.Exists(recoveryFile) && recoveryFallback.Values.Mtu == 1360,
+            "Isolated startup recovery fallback allows session edits without overwriting corrupt UserData settings.json");
+
+        Check(migrated.SelectProfile("  Work  ") && migrated.ActiveProfileName == "Work",
+            "SelectProfile trims surrounding whitespace");
+        migrated.Set(SettingDefinitions.ExitCountry, "12");
+        Check(migrated.Values.ExitCountry is null, "Non-alphabetic two-character ExitCountry codes are rejected");
+        migrated.Set(SettingDefinitions.ExitCountry, "NL");
+        Check(migrated.Values.ExitCountry == "nl", "Valid ISO ExitCountry codes normalize to lowercase");
+        migrated.Set(SettingDefinitions.ExitCountry, null);
+
+        int atomicEvents = 0;
+        SettingsEffect atomicEffect = SettingsEffect.None;
+        void CountAtomic(SettingsEffect e) { atomicEvents++; atomicEffect |= e; }
+        migrated.Set(SettingDefinitions.BridgeMode, BridgeMode.Obfs4);
+        migrated.Changed += CountAtomic;
+        migrated.SetCustomBridgesAndMode(["Bridge webtunnel 192.0.2.3:1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example/p"], activateCustomMode: true);
+        migrated.Changed -= CountAtomic;
+        Check(atomicEvents == 1 && atomicEffect == SettingsEffect.Connection && migrated.Values.BridgeMode == BridgeMode.Custom,
+            "SetCustomBridgesAndMode commits bridge lines and Custom mode in a single atomic transaction");
+        migrated.Set(SettingDefinitions.BridgeMode, BridgeMode.None);
         SettingsEffect effect = SettingsEffect.None;
         migrated.Changed += value => effect = value;
         migrated.Set(SettingDefinitions.Language, "en");
@@ -245,6 +269,14 @@ internal static class Program
                   VpnService.RetryBackoffSeconds.SequenceEqual([2d, 5d, 10d, 20d, 30d]),
                 "ResetAllAdvanced restores every live static field and omits the Advanced block from settings.json");
         }
+
+        var attemptTimeoutEntry = ShowInUIRegistry.Find("Resilience.DefaultAttemptTimeout")!;
+        var clampedMinTimeout = (TimeSpan)attemptTimeoutEntry.NormalizeObject(TimeSpan.FromSeconds(-5));
+        using var hugeJson = JsonDocument.Parse("1e100");
+        var parsedHuge = attemptTimeoutEntry.TryDeserializeJson(hugeJson.RootElement, out var clampedMaxTimeout);
+        Check(clampedMinTimeout >= TimeSpan.FromSeconds(1) &&
+              parsedHuge && (TimeSpan)clampedMaxTimeout <= TimeSpan.FromDays(365),
+            "[ShowInUI] out-of-range TimeSpan normalization honours Attribute.Min/Max without overflow or TimeSpan.Zero");
     }
 
     /// <summary>Checks exact image permissions, Conflux suppression, and encrypted DNS/routing contracts for all list modes.</summary>
@@ -423,8 +455,32 @@ internal static class Program
               relOnionPrefix <= 16 &&
               (relOnionStart > onionRangeEnd || relOnionEnd < onionRangeStart),
             $"Conflicting 198.18.0.0/15 adapter relocates OnionMapRange to non-RFC1918 /<=16 block ({relocatedOnion})");
-        Check(NetworkProbe.SelectConflictFreeOnionMapRange("10.0.0.0/15", occupiedOverride: []) == "198.18.0.0/15",
-            "RFC 1918 OnionMapRange override is rejected so AllowLan never bypasses .onion traffic");
+        Check(NetworkProbe.SelectConflictFreeOnionMapRange("10.0.0.0/15", occupiedOverride: []) == "198.18.0.0/15" &&
+              NetworkProbe.SelectConflictFreeOnionMapRange("224.0.0.0/15", occupiedOverride: []) == "198.18.0.0/15",
+            "RFC 1918 and multicast OnionMapRange overrides are rejected so AllowLan and multicast drop rules never affect .onion traffic");
+
+        var lowMtuSettings = new SettingsValues { Mtu = 900 };
+        using (var v6MtuDoc = JsonDocument.Parse(SingBoxConfigBuilder.Build(lowMtuSettings, endpoints, new NetworkPolicy(lowMtuSettings, binaries), ["9.9.9.9"], hasUsableIpv6: true, hasGlobalIpv6: true)))
+        using (var v4MtuDoc = JsonDocument.Parse(SingBoxConfigBuilder.Build(lowMtuSettings, endpoints, new NetworkPolicy(lowMtuSettings, binaries), ["9.9.9.9"], hasUsableIpv6: false, hasGlobalIpv6: false)))
+        {
+            Check(v6MtuDoc.RootElement.GetProperty("inbounds")[0].GetProperty("mtu").GetInt32() == 1280 &&
+                  v4MtuDoc.RootElement.GetProperty("inbounds")[0].GetProperty("mtu").GetInt32() == 900,
+                "SingBoxConfigBuilder enforces RFC 8200 minimum MTU 1280 when IPv6 is enabled on TUN while preserving custom IPv4-only MTU");
+        }
+
+        var pathSingBinaries = new Binaries(
+            new("C:\\Tools\\tor.exe", BinarySource.Bundled, null),
+            new("C:\\Tools\\lyrebird.exe", BinarySource.Bundled, null),
+            new("C:\\BadPath\\sing-box.exe", BinarySource.SystemPath, "1.0"));
+        pathSingBinaries.RegisterInfrastructurePath("C:\\BadPath\\sing-box.exe");
+        var registeredCallbacks = new List<string>();
+        pathSingBinaries.InfrastructurePathRegistered = p => registeredCallbacks.Add(p);
+        var fallbackSingBinaries = pathSingBinaries.WithBundledSingBoxFallback("C:\\Bundled\\sing-box.exe");
+        Check(fallbackSingBinaries.SingBox.Source == BinarySource.Bundled &&
+              !fallbackSingBinaries.InfrastructurePaths.Any(p => p.Contains("BadPath", StringComparison.OrdinalIgnoreCase)) &&
+              fallbackSingBinaries.InfrastructurePaths.Any(p => p.EndsWith("Bundled\\sing-box.exe", StringComparison.OrdinalIgnoreCase)) &&
+              registeredCallbacks.Any(p => p.EndsWith("Bundled\\sing-box.exe", StringComparison.OrdinalIgnoreCase)),
+            "WithBundledSingBoxFallback purges faulty PATH sing-box from infrastructure and synchronously notifies WFP permit listeners");
         var customOnionEndpoints = new SessionEndpoints(9250, 9253, 9251, relocatedOnion);
         var relocatedTorRc = TorRcBuilder.Build(new SettingsValues(), customOnionEndpoints, [], "C:\\Tools\\lyrebird.exe");
         Check(relocatedTorRc.Contains($"VirtualAddrNetworkIPv4 {relocatedOnion}", StringComparison.Ordinal),
@@ -639,8 +695,85 @@ internal static class Program
 
         Check(EncryptedDns.NormalizeResolverAddress("https://[2620:fe::fe]/dns-query") == "2620:fe::fe" &&
               EncryptedDns.NormalizeResolverAddress("not-an-ip.example") is null &&
-              EncryptedDns.FormatUriHost("2620:fe::fe") == "[2620:fe::fe]",
-            "EncryptedDns normalizes IPv6 DoH addresses and rejects non-numeric resolver overrides");
+              EncryptedDns.NormalizeResolverAddress("fe80::1%12") is null &&
+              EncryptedDns.NormalizeResolverAddress("224.0.0.1") is null &&
+              EncryptedDns.FormatUriHost("2620:fe::fe") == "[2620:fe::fe]" &&
+              EncryptedDns.SelectDirectResolver(["2620:fe::fe", "9.9.9.11"], allowIpv6: false) == "9.9.9.11",
+            "EncryptedDns normalizes IPv6 DoH addresses, rejects zone-ID/link-local/multicast/domain overrides, and keeps IPv4 direct-dns on IPv4-only hosts");
+
+        var servfailPacket = (byte[])response.Clone();
+        servfailPacket[3] = 0x82; // RCODE = 2 (SERVFAIL)
+        Check(EncryptedDns.ParseWireAnswerRecordsWithRcode(response).Rcode == 0 &&
+              EncryptedDns.ParseWireAnswerRecordsWithRcode(servfailPacket).Rcode == 2,
+            "DNS wireformat parser distinguishes authoritative NOERROR (0) from SERVFAIL (2) so resolver fallback continues");
+
+        // Leading 'Bridge ' directive stripping + Torrc safety:
+        var prefixedCustom = new SettingsValues
+        {
+            BridgeMode = BridgeMode.Custom,
+            CustomBridges = ["Bridge webtunnel 192.0.2.3:1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example/path ver=0.0.2"]
+        };
+        var resolvedPrefixed = BridgeProvider.ResolveAsync(prefixedCustom, CancellationToken.None).GetAwaiter().GetResult();
+        var prefixedTorRc = TorRcBuilder.Build(prefixedCustom, new SessionEndpoints(9250, 9253, 9251), prefixedCustom.CustomBridges, "C:\\Tools\\lyrebird.exe");
+        Check(resolvedPrefixed.Lines[0].StartsWith("webtunnel ", StringComparison.Ordinal) &&
+              prefixedTorRc.Contains("Bridge webtunnel 192.0.2.3:1", StringComparison.Ordinal) &&
+              !prefixedTorRc.Contains("Bridge Bridge ", StringComparison.Ordinal) &&
+              VpnService.StallAllowance(["Bridge snowflake 192.0.2.3:80"]) == TimeSpan.FromSeconds(90),
+            "Leading 'Bridge ' directives pasted from torrc/Tor Browser are stripped cleanly everywhere");
+
+        // Crack #1: 1 dead WebTunnel bridge emitting BOTH lyrebird dial error AND Tor OR proxy failure
+        // (even when sharing placeholder 192.0.2.3:1) must count as 1 failed bridge, never 2, and
+        // bracketed IPv6 dial errors + Meek multi-front rotation must be handled accurately:
+        Check(TorRunner.TryExtractFailedBridgeKey(
+                  "Dec 16 12:00:00.000 [err] Managed proxy \"lyrebird.exe\": Error dialing: error dialing [2001:db8::99]:8443: connectex: timeout")
+              == "[2001:db8::99]:8443",
+            "Lyrebird dial-error parser extracts bracketed IPv6 bridge endpoints");
+
+        var twoWebTunnels = new[]
+        {
+            "webtunnel 192.0.2.3:1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://dead.bridge.example/secret ver=0.0.2",
+            "webtunnel 192.0.2.3:1 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB url=https://alive.bridge.example/secret ver=0.0.2"
+        };
+        var singleDeadLogs = new[]
+        {
+            "Dec 16 12:00:01.000 [err] Managed proxy \"lyrebird.exe\": Error dialing: error dialing dead.bridge.example:443: dial tcp 198.51.100.9:443: connectex: timeout",
+            "Dec 16 12:00:01.100 [warn] Proxy Client: unable to connect OR connection (handshaking (proxy)) with 192.0.2.3:1 ID=<none> RSA_ID=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        };
+        var failedWebTunnelSet = TorRunner.MatchFailedBridgeIndices(twoWebTunnels, singleDeadLogs);
+        Check(failedWebTunnelSet.SetEquals([0]),
+            "One dead WebTunnel bridge logging both lyrebird dial error and Tor OR failure counts as 1 failed bridge (index 0), never aborting healthy sibling");
+
+        var meekMixedLines = MeekFronts.ApplyTo(
+            ["meek_lite 192.0.2.20:80 97700DFE9F483596DDA6264C4D7DF7641E1E39CE url=https://1603026938.rsc.cdn77.org front=www.phpmyadmin.net"],
+            MeekFronts.Mixed);
+        Check(meekMixedLines[0].StartsWith("meek_lite 192.0.2.20:80 97700DFE9F483596DDA6264C4D7DF7641E1E39CE targets=", StringComparison.Ordinal),
+            "MeekFronts.ApplyTo preserves position-2 bridge fingerprint ahead of targets= argument");
+        var singleFrontDialFail = TorRunner.MatchFailedBridgeIndices(
+            meekMixedLines,
+            ["Dec 16 12:00:02.000 [err] Managed proxy \"lyrebird.exe\": Error dialing: error dialing www.phpmyadmin.net:443: timeout"]);
+        var fullMeekOrFail = TorRunner.MatchFailedBridgeIndices(
+            meekMixedLines,
+            ["Dec 16 12:00:15.000 [warn] Proxy Client: unable to connect OR connection (handshaking (proxy)) with 192.0.2.20:80 ID=97700DFE9F483596DDA6264C4D7DF7641E1E39CE"]);
+        Check(singleFrontDialFail.Count == 0 && fullMeekOrFail.SetEquals([0]),
+            "Multi-front Meek bridge ignores single-front lyrebird dial rotation errors and only marks line failed on full OR connection failure");
+
+        // Single-label intranet hostname leak prevention + IPv6/bare STUN host extraction:
+        var iceAndSingleLabel = new[]
+        {
+            "webtunnel 192.0.2.3:1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://corpintranet/secret",
+            "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.datapacket.com ice=stun:[2001:db8::1]:3478,stun.telnyx.com:3478"
+        };
+        var extractedNames = BridgeNameResolver.HostnamesIn(iceAndSingleLabel);
+        var (filteredSingleLabel, _) = BridgeNameResolver.FilterAndWriteResolvedBridges(
+            iceAndSingleLabel,
+            partialResolved,
+            _ => true);
+        Check(extractedNames.Contains("corpintranet", StringComparer.OrdinalIgnoreCase) &&
+              extractedNames.Contains("stun.telnyx.com", StringComparer.OrdinalIgnoreCase) &&
+              !extractedNames.Contains("2001:db8::1", StringComparer.OrdinalIgnoreCase) &&
+              filteredSingleLabel.Count == 1 &&
+              filteredSingleLabel[0].StartsWith("snowflake ", StringComparison.Ordinal),
+            "BridgeNameResolver blocks unresolved single-label hostnames from leaking to corporate DNS/LLMNR and parses bare/IPv6 STUN endpoints");
     }
 
     static string? FindRepoSingBox()

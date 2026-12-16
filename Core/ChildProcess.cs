@@ -32,12 +32,14 @@ internal static class ChildProcess
         process.Exited += exited;
         var started = false;
         var assignedToJob = false;
+        int? trackedPid = null;
         try
         {
             if (!process.Start()) throw new IOException($"Could not start {startInfo.FileName}.");
             started = true;
             if (!job.Assign(process)) throw new IOException($"Could not secure helper PID {process.Id} in the application's job.");
             assignedToJob = true;
+            trackedPid = process.Id;
             ChildProcessRegistry.Track(process);
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
@@ -56,6 +58,11 @@ internal static class ChildProcess
                         try { job.TerminateAll(); } catch { }
                     }
                 }
+            }
+
+            if (trackedPid is int pid)
+            {
+                ChildProcessRegistry.Forget(pid);
             }
 
             process.Dispose();
@@ -113,11 +120,17 @@ internal static class ChildProcess
                 job.TerminateAll();
                 using var jobCts = new CancellationTokenSource(JobTerminateTimeout);
                 try { await process.WaitForExitAsync(jobCts.Token).ConfigureAwait(false); }
-                catch (InvalidOperationException) { }
+                catch (Exception waitEx) when (waitEx is InvalidOperationException or OperationCanceledException) { }
             }
-            catch (Exception recoveryError) { throw new AggregateException("Helper shutdown recovery failed.", primaryError, recoveryError); }
-            if (trackedPid is int pid) ChildProcessRegistry.Forget(pid);
+            catch (Exception recoveryError)
+            {
+                Log("Helper job termination encountered an error during cleanup", recoveryError, isRun: IsLogEnabled);
+            }
         }
-        finally { process.Dispose(); }
+        finally
+        {
+            if (trackedPid is int pid) ChildProcessRegistry.Forget(pid);
+            process.Dispose();
+        }
     }
 }

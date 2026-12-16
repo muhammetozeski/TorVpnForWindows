@@ -55,37 +55,86 @@ public sealed partial class TorControlClient : IAsyncDisposable
     {
         var cookie = await ReadCookieAsync(cookieFilePath, cancellationToken).ConfigureAwait(false);
 
-        _closed = false;
-        _client = new TcpClient();
-        await _client.ConnectAsync(IPAddress.Loopback, controlPort, cancellationToken).ConfigureAwait(false);
-
-        _stream = _client.GetStream();
-        _writer = new StreamWriter(_stream, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true) { AutoFlush = true, NewLine = "\r\n" };
-
-        // The reader lives as long as this client, not as long as the connect call. It used to be
-        // tied to the session's token, so ending a session stopped the reader first; its StreamReader
-        // then closed the socket, and the SIGNAL HALT sent next failed with ObjectDisposedException
-        // every single time. Tor was left to be killed after a three second wait on every stop and
-        // every retry.
-        _readerCts = new CancellationTokenSource();
-        _readerTask = Task.Run(() => ReadLoopAsync(_readerCts.Token), CancellationToken.None);
-
-        var hex = Convert.ToHexString(cookie);
-        var auth = await SendAsync($"AUTHENTICATE {hex}", cancellationToken).ConfigureAwait(false);
-        if (!auth.IsOk)
+        for (var authAttempt = 0; authAttempt < 2; authAttempt++)
         {
-            throw new InvalidOperationException($"Tor rejected the control cookie: {auth.Code} {auth.Text}");
-        }
+            try
+            {
+                _closed = false;
+                _client = new TcpClient();
+                await _client.ConnectAsync(IPAddress.Loopback, controlPort, cancellationToken).ConfigureAwait(false);
 
-        // Standard output already receives notice/warn/err once via torrc; subscribing only to
-        // STATUS_CLIENT here avoids interleaving duplicate log lines and breaking repeat collapsing.
-        var events = await SendAsync("SETEVENTS STATUS_CLIENT", cancellationToken).ConfigureAwait(false);
-        if (!events.IsOk)
+                _stream = _client.GetStream();
+                _writer = new StreamWriter(_stream, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true) { AutoFlush = true, NewLine = "\r\n" };
+
+                // The reader lives as long as this client, not as long as the connect call.
+                _readerCts = new CancellationTokenSource();
+                _readerTask = Task.Run(() => ReadLoopAsync(_readerCts.Token), CancellationToken.None);
+
+                var hex = Convert.ToHexString(cookie);
+                var auth = await SendAsync($"AUTHENTICATE {hex}", cancellationToken).ConfigureAwait(false);
+                if (!auth.IsOk)
+                {
+                    if (authAttempt == 0)
+                    {
+                        await CloseSocketForRetryAsync().ConfigureAwait(false);
+                        await Task.Delay(CookiePollInterval, cancellationToken).ConfigureAwait(false);
+                        cookie = await ReadCookieAsync(cookieFilePath, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    throw new InvalidOperationException($"Tor rejected the control cookie: {auth.Code} {auth.Text}");
+                }
+
+                // Standard output already receives notice/warn/err once via torrc; subscribing only to
+                // STATUS_CLIENT here avoids interleaving duplicate log lines and breaking repeat collapsing.
+                var events = await SendAsync("SETEVENTS STATUS_CLIENT", cancellationToken).ConfigureAwait(false);
+                if (!events.IsOk)
+                {
+                    Log($"SETEVENTS was refused: {events.Code} {events.Text}", isRun: IsLogEnabled);
+                }
+
+                Log($"Control port authenticated on 127.0.0.1:{controlPort}", isRun: IsLogEnabled);
+                return;
+            }
+            catch
+            {
+                await DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+    }
+
+    private async Task CloseSocketForRetryAsync()
+    {
+        try
         {
-            Log($"SETEVENTS was refused: {events.Code} {events.Text}", isRun: IsLogEnabled);
-        }
+            if (_readerCts is not null)
+            {
+                await _readerCts.CancelAsync().ConfigureAwait(false);
+            }
 
-        Log($"Control port authenticated on 127.0.0.1:{controlPort}", isRun: IsLogEnabled);
+            if (_readerTask is not null)
+            {
+                try { await _readerTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false); } catch { }
+            }
+        }
+        finally
+        {
+            _writer?.Dispose();
+            _writer = null;
+            _stream?.Dispose();
+            _stream = null;
+            _client?.Dispose();
+            _client = null;
+            _readerCts?.Dispose();
+            _readerCts = null;
+            _readerTask = null;
+            lock (_pendingGate)
+            {
+                _pending.Clear();
+                _closed = false;
+            }
+        }
     }
 
     private static async Task<byte[]> ReadCookieAsync(string path, CancellationToken cancellationToken)
@@ -100,16 +149,22 @@ public sealed partial class TorControlClient : IAsyncDisposable
             {
                 if (File.Exists(path))
                 {
-                    var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-                    if (bytes.Length == 32)
+                    await using var stream = new FileStream(
+                        path,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete);
+                    if (stream.Length == 32)
                     {
+                        var bytes = new byte[32];
+                        await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
                         return bytes;
                     }
                 }
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException)
             {
-                // Tor still has the file open for writing; try again shortly.
+                // Tor or a real-time scanner still has the file locked or half-written; try again shortly.
             }
 
             await Task.Delay(CookiePollInterval, cancellationToken).ConfigureAwait(false);
@@ -156,24 +211,40 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 _pending.Enqueue(tcs);
             }
 
+            var effectiveTimeout = TimeSpan.FromMilliseconds(Math.Clamp(CommandTimeout.TotalMilliseconds, 250, 300000));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(effectiveTimeout);
+
             try
             {
-                await writer.WriteLineAsync(command).ConfigureAwait(false);
+                await writer.WriteLineAsync(command.AsMemory(), timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                FailAllPending(new IOException("The control command was canceled while writing."));
+                throw;
             }
             catch (Exception writeEx)
             {
-                tcs.TrySetException(new IOException("Writing to the Tor control connection failed.", writeEx));
-                throw;
+                var ioError = new IOException("Writing to the Tor control connection failed.", writeEx);
+                FailAllPending(ioError);
+                throw ioError;
             }
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(CommandTimeout);
-
-            // An abandoned entry deliberately stays in the queue. A late reply then dequeues it,
-            // TrySetResult returns false and the reply is dropped, which keeps replies and
-            // commands aligned instead of shifting every later reply by one.
-            using var registration = timeout.Token.Register(static state =>
-                ((TaskCompletionSource<TorReply>)state!).TrySetCanceled(), tcs);
+            // An abandoned entry deliberately stays in the queue so a late reply dequeues it and keeps
+            // replies aligned. Distinguish CommandTimeout (TimeoutException) from caller cancellation!
+            using var registration = timeout.Token.Register(() =>
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    tcs.TrySetCanceled(cancellationToken);
+                }
+                else
+                {
+                    tcs.TrySetException(new TimeoutException(
+                        $"Tor control command '{command.Split(' ')[0]}' timed out after {effectiveTimeout.TotalSeconds:0.#}s."));
+                }
+            });
 
             return await tcs.Task.ConfigureAwait(false);
         }
@@ -219,7 +290,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
 
             return null;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             Log($"GETINFO {key} failed", ex, isRun: IsLogEnabled);
             return null;
@@ -274,7 +345,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
 
             return lines;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             Log($"GETINFO {key} failed", ex, isRun: IsLogEnabled);
             return [];
@@ -307,7 +378,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
             var reply = await SendAsync("SIGNAL NEWNYM", cancellationToken).ConfigureAwait(false);
             return reply.IsOk;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             Log("SIGNAL NEWNYM failed", ex, isRun: IsLogEnabled);
             return false;
@@ -324,9 +395,10 @@ public sealed partial class TorControlClient : IAsyncDisposable
         using var reader = new StreamReader(_stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
         var responseBuffer = new List<string>();
         var eventBuffer = new List<string>();
-        var buffer = responseBuffer;
+        var activeIsEvent = false;
+        var responseInData = false;
+        var eventInData = false;
         var code = 0;
-        var inData = false;
 
         try
         {
@@ -342,16 +414,17 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 // a single dot, whatever it starts with. Circuit lines start with the circuit's
                 // number, and "123 BUILT ..." used to be read as a final status line, which ended the
                 // reply in the middle of its data and shifted every reply after it.
-                if (inData)
+                if (activeIsEvent ? eventInData : responseInData)
                 {
                     if (line == ".")
                     {
-                        inData = false;
+                        if (activeIsEvent) eventInData = false; else responseInData = false;
                         continue;
                     }
 
                     // A data line that really starts with a dot is sent with a second one.
-                    buffer.Add(line.StartsWith("..", StringComparison.Ordinal) ? line[1..] : line);
+                    var targetDataBuffer = activeIsEvent ? eventBuffer : responseBuffer;
+                    targetDataBuffer.Add(line.StartsWith("..", StringComparison.Ordinal) ? line[1..] : line);
                     continue;
                 }
 
@@ -359,19 +432,20 @@ public sealed partial class TorControlClient : IAsyncDisposable
                     !int.TryParse(line.AsSpan(0, 3), NumberStyles.None, CultureInfo.InvariantCulture, out var lineCode) ||
                     line[3] is not (' ' or '-' or '+'))
                 {
-                    buffer.Add(line);
+                    (activeIsEvent ? eventBuffer : responseBuffer).Add(line);
                     continue;
                 }
 
                 code = lineCode;
-                buffer = code == 650 ? eventBuffer : responseBuffer;
+                activeIsEvent = code == 650;
+                var buffer = activeIsEvent ? eventBuffer : responseBuffer;
                 var separator = line[3];
                 var payload = line.Length > 4 ? line[4..] : string.Empty;
 
                 if (separator == '+')
                 {
                     buffer.Add(payload);
-                    inData = true;
+                    if (activeIsEvent) eventInData = true; else responseInData = true;
                     continue;
                 }
 
@@ -385,6 +459,7 @@ public sealed partial class TorControlClient : IAsyncDisposable
                 buffer.Add(payload);
                 var reply = new TorReply(code, buffer.ToArray());
                 buffer.Clear();
+                activeIsEvent = false;
 
                 if (code == 650)
                 {

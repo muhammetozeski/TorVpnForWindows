@@ -31,6 +31,7 @@ public partial class BridgeFallbacksCard : UserControl
     private Point _dragOriginInPanel;
     private bool _isDragging;
     private List<BridgeFallbackStep>? _beforeDrag;
+    private readonly List<(TextBox Box, Action Commit)> _stepTimeoutEditors = [];
 
     public BridgeFallbacksCard() => InitializeComponent();
 
@@ -38,6 +39,7 @@ public partial class BridgeFallbacksCard : UserControl
 
     public void Bind(SettingsValues values)
     {
+        CancelActiveDrag();
         _primaryMode = values.BridgeMode == BridgeMode.None ? BridgeMode.Obfs4 : values.BridgeMode;
         _hasCustomBridges = BridgeProvider.HasCustomLines(values);
         _allFallbacks = (values.BridgeFallbacks ?? BridgeFallbacks.Default).Normalized();
@@ -48,6 +50,50 @@ public partial class BridgeFallbacksCard : UserControl
         _endAction = rule.EndAction;
 
         Render();
+    }
+
+    public void FlushPendingEdits()
+    {
+        if (_updatingControls || !IsEnabled)
+        {
+            return;
+        }
+
+        if (PrimaryTimeoutBox.IsKeyboardFocusWithin)
+        {
+            CommitPrimaryTimeout();
+        }
+
+        FlushFocusedStepTimeouts();
+    }
+
+    private void FlushFocusedStepTimeouts()
+    {
+        if (_updatingControls || !IsEnabled)
+        {
+            return;
+        }
+
+        foreach (var (box, commit) in _stepTimeoutEditors.ToArray())
+        {
+            if (box.IsKeyboardFocusWithin)
+            {
+                commit();
+            }
+        }
+    }
+
+    private void CancelActiveDrag()
+    {
+        var row = _draggedRow;
+        _draggedRow = null;
+        _draggedIndex = -1;
+        _isDragging = false;
+        _beforeDrag = null;
+        if (row is { IsMouseCaptured: true })
+        {
+            row.ReleaseMouseCapture();
+        }
     }
 
     public void ApplyStrings()
@@ -83,6 +129,7 @@ public partial class BridgeFallbacksCard : UserControl
             EndActionCombo.SelectedItem = endChoices.FirstOrDefault(c => c.Value == _endAction) ?? endChoices[0];
 
             RowsPanel.Children.Clear();
+            _stepTimeoutEditors.Clear();
             var activeRank = 0;
 
             for (var i = 0; i < _steps.Count; i++)
@@ -225,6 +272,7 @@ public partial class BridgeFallbacksCard : UserControl
                 e.Handled = true;
             }
         };
+        _stepTimeoutEditors.Add((timeoutBox, CommitStepTimeout));
         Grid.SetColumn(timeoutBox, 3);
 
         var unit = new TextBlock
@@ -514,6 +562,7 @@ public partial class BridgeFallbacksCard : UserControl
             row.ReleaseMouseCapture();
         }
 
+        FlushFocusedStepTimeouts();
         Render();
 
         if (commit && wasDragging && before is not null && !before.SequenceEqual(_steps))

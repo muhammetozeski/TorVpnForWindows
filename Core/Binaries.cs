@@ -38,6 +38,9 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     static readonly HashSet<string> FaultyPathBinaries = new(StringComparer.OrdinalIgnoreCase);
     static bool Extracted;
 
+    /// <summary>Notifies WFP guards immediately whenever an additional runtime or fallback binary path is registered.</summary>
+    public Action<string>? InfrastructurePathRegistered { get; set; }
+
     /// <summary>Excludes a PATH executable that crashed at runtime so retries fall back to the bundled binary.</summary>
     public static void MarkFaulty(ResolvedBinary binary)
     {
@@ -120,8 +123,17 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             string digest = Convert.ToHexString(SHA256.HashData(payload));
             payload.Position = 0;
             string stamp = Path.Combine(AppPaths.AppCache, "tools.sha256");
-            if (RequiredFilesPresent() && File.Exists(stamp) && File.ReadAllText(stamp) == digest)
-            { Extracted = true; return; }
+            if (RequiredFilesPresent() && File.Exists(stamp))
+            {
+                var existingStamp = ExecuteResiliently(
+                    () => File.ReadAllText(stamp).Trim(),
+                    static error => error is IOException or UnauthorizedAccessException);
+                if (existingStamp == digest)
+                {
+                    Extracted = true;
+                    return;
+                }
+            }
             string root = Path.GetFullPath(AppPaths.Runtime) + Path.DirectorySeparatorChar;
             using var archive = new ZipArchive(payload, ZipArchiveMode.Read);
             foreach (var entry in archive.Entries)
@@ -153,8 +165,14 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 }, error => error is IOException or UnauthorizedAccessException);
             }
             if (!RequiredFilesPresent()) throw new InvalidDataException("Embedded tools are incomplete.");
-            Directory.CreateDirectory(AppPaths.AppCache);
-            File.WriteAllText(stamp, digest);
+            ExecuteResiliently(() =>
+            {
+                Directory.CreateDirectory(AppPaths.AppCache);
+                var tempStamp = stamp + ".tmp";
+                File.WriteAllText(tempStamp, digest);
+                File.Move(tempStamp, stamp, overwrite: true);
+                return true;
+            }, static error => error is IOException or UnauthorizedAccessException);
             Extracted = true;
             Log($"Embedded tools prepared at {AppPaths.Runtime}", isRun: IsLogEnabled);
         }
@@ -205,19 +223,65 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     public void RegisterInfrastructurePath(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return;
+        var canonical = ExecutablePaths.Canonicalize(path);
         lock (RuntimeGate)
         {
             RuntimePaths.Add(path);
-            if (ExecutablePaths.Canonicalize(path) is string canonical)
+            if (canonical is not null)
             {
                 RuntimePaths.Add(canonical);
             }
         }
+
+        var callback = InfrastructurePathRegistered;
+        if (callback is not null)
+        {
+            callback(path);
+            if (canonical is not null && !string.Equals(canonical, path, StringComparison.OrdinalIgnoreCase))
+            {
+                callback(canonical);
+            }
+        }
     }
-    /// <summary>Checks the required tools/data before trusting an extraction stamp.</summary>
+
+    /// <summary>
+    /// Builds a clean <see cref="Binaries"/> instance after falling back from a faulty <c>PATH</c>
+    /// <c>sing-box.exe</c> to the bundled copy without retaining the faulty <c>PATH</c> binary in
+    /// <see cref="InfrastructurePaths"/>.
+    /// </summary>
+    public Binaries WithBundledSingBoxFallback(string bundledSingBoxPath)
+    {
+        var faultySpellings = ProgramListRules.SpellingsOf([SingBox.Path]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var updated = new Binaries(Tor, Lyrebird, new ResolvedBinary(bundledSingBoxPath, BinarySource.Bundled, null))
+        {
+            InfrastructurePathRegistered = InfrastructurePathRegistered
+        };
+        updated.RegisterInfrastructurePath(Tor.Path);
+        updated.RegisterInfrastructurePath(Lyrebird.Path);
+        updated.RegisterInfrastructurePath(bundledSingBoxPath);
+
+        string[] carryOver;
+        lock (RuntimeGate)
+        {
+            carryOver = RuntimePaths.Where(p => !faultySpellings.Contains(p)).ToArray();
+        }
+
+        foreach (var path in carryOver)
+        {
+            updated.RegisterInfrastructurePath(path);
+        }
+
+        return updated;
+    }
+
+    /// <summary>Checks the required tools/data exist and are non-empty before trusting an extraction stamp.</summary>
     static bool RequiredFilesPresent() => new[] { AppPaths.BundledTorExe, AppPaths.BundledLyrebirdExe,
         AppPaths.BundledSingBoxExe, System.IO.Path.Combine(System.IO.Path.GetDirectoryName(AppPaths.BundledSingBoxExe)!, "wintun.dll"),
-        AppPaths.GeoIpFile, AppPaths.GeoIpV6File }.All(File.Exists);
+        AppPaths.GeoIpFile, AppPaths.GeoIpV6File }.All(static path =>
+        {
+            try { return File.Exists(path) && new FileInfo(path).Length > 0; }
+            catch { return false; }
+        });
 
     public IEnumerable<string> Describe()
     {

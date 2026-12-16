@@ -85,11 +85,21 @@ public static class ChildProcessRegistry
         if (File.Exists(AppPaths.ChildProcessFile))
         {
             List<Entry>? entries = null;
+            var readSucceeded = false;
 
             try
             {
-                var json = File.ReadAllText(AppPaths.ChildProcessFile);
+                var json = ExecuteResiliently(
+                    () => File.ReadAllText(AppPaths.ChildProcessFile),
+                    static error => error is IOException && (error.HResult & 0xFFFF) is 32 or 33);
                 entries = JsonSerializer.Deserialize<List<Entry>>(json, SerializerOptions) ?? [];
+                readSucceeded = true;
+            }
+            catch (JsonException jsonEx)
+            {
+                Log("Child process records were malformed; clearing corrupt record file", jsonEx, isRun: IsLogEnabled);
+                readSucceeded = true;
+                entries = [];
             }
             catch (Exception ex)
             {
@@ -98,8 +108,10 @@ public static class ChildProcessRegistry
 
             if (entries is not null)
             {
+                var remainingAlive = new List<Entry>();
                 foreach (var entry in entries)
                 {
+                    if (entry is null) continue;
                     try
                     {
                         using var process = Process.GetProcessById(entry.Id);
@@ -116,20 +128,32 @@ public static class ChildProcessRegistry
 
                         Log($"Stopping {entry.Name} (PID {entry.Id}) left behind by a previous run", isRun: IsLogEnabled);
                         process.Kill(entireProcessTree: true);
-                        process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000));
+                        if (!process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000)))
+                        {
+                            remainingAlive.Add(entry);
+                        }
                     }
-                    catch (ArgumentException)
+                    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
                     {
                         // The process is already gone, which is the normal case.
                     }
                     catch (Exception ex)
                     {
                         Log($"Could not stop the leftover process {entry.Id}", ex, isRun: IsLogEnabled);
+                        remainingAlive.Add(entry);
+                    }
+                }
+
+                if (readSucceeded)
+                {
+                    lock (Gate)
+                    {
+                        Current.Clear();
+                        Current.AddRange(remainingAlive);
+                        Persist();
                     }
                 }
             }
-
-            Clear();
         }
 
         // Also sweep any orphaned process executing from THIS installation's own AppData\Tools
@@ -147,9 +171,13 @@ public static class ChildProcessRegistry
             ("lyrebird", AppPaths.BundledLyrebirdExe)
         ];
 
+        var stagedPtRoot = Path.GetFullPath(Path.Combine(AppPaths.AppCache, "pt")) + Path.DirectorySeparatorChar;
+
         foreach (var (processName, bundledPath) in targets)
         {
-            if (!File.Exists(bundledPath))
+            var bundledExists = File.Exists(bundledPath);
+            var checkStagedPt = processName.Equals("lyrebird", StringComparison.OrdinalIgnoreCase) && Directory.Exists(stagedPtRoot);
+            if (!bundledExists && !checkStagedPt)
             {
                 continue;
             }
@@ -181,7 +209,15 @@ public static class ChildProcessRegistry
                         }
                     }
 
-                    if (string.IsNullOrEmpty(imagePath) || !ExecutablePaths.SameFile(imagePath, bundledPath))
+                    if (string.IsNullOrEmpty(imagePath))
+                    {
+                        continue;
+                    }
+
+                    var matchesBundled = bundledExists && ExecutablePaths.SameFile(imagePath, bundledPath);
+                    var matchesStagedPt = checkStagedPt &&
+                        Path.GetFullPath(imagePath).StartsWith(stagedPtRoot, StringComparison.OrdinalIgnoreCase);
+                    if (!matchesBundled && !matchesStagedPt)
                     {
                         continue;
                     }
@@ -206,10 +242,14 @@ public static class ChildProcessRegistry
     {
         try
         {
-            Directory.CreateDirectory(AppPaths.SessionDir);
-            var temp = AppPaths.ChildProcessFile + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(Current, SerializerOptions));
-            File.Move(temp, AppPaths.ChildProcessFile, overwrite: true);
+            ExecuteResiliently(() =>
+            {
+                Directory.CreateDirectory(AppPaths.SessionDir);
+                var temp = AppPaths.ChildProcessFile + ".tmp";
+                File.WriteAllText(temp, JsonSerializer.Serialize(Current, SerializerOptions));
+                File.Move(temp, AppPaths.ChildProcessFile, overwrite: true);
+                return true;
+            }, static error => error is IOException or UnauthorizedAccessException);
         }
         catch (Exception ex)
         {

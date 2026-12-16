@@ -27,11 +27,29 @@ public static class PortableDataMigration
             CopyFile(Path.Combine(AppPaths.LegacyRoot, "session", "children.json"), AppPaths.ChildProcessFile);
 
             Directory.CreateDirectory(AppPaths.UserData);
-            ExecuteResiliently(() =>
+            var tempSettings = AppPaths.SettingsFile + ".migration.tmp";
+            try
             {
-                File.Move(legacySettings, AppPaths.SettingsFile, overwrite: false);
-                return true;
-            }, static error => error is IOException or UnauthorizedAccessException);
+                ExecuteResiliently(() =>
+                {
+                    if (!File.Exists(AppPaths.SettingsFile))
+                    {
+                        File.Copy(legacySettings, tempSettings, overwrite: true);
+                        File.Move(tempSettings, AppPaths.SettingsFile, overwrite: false);
+                    }
+
+                    if (File.Exists(legacySettings))
+                    {
+                        File.Delete(legacySettings);
+                    }
+
+                    return true;
+                }, static error => error is IOException or UnauthorizedAccessException);
+            }
+            finally
+            {
+                try { if (File.Exists(tempSettings)) File.Delete(tempSettings); } catch { }
+            }
             Log("Portable settings migration finished without retaining another settings document", isRun: IsLogEnabled);
         }
         catch (Exception ex)

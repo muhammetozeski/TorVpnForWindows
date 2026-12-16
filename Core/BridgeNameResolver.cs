@@ -24,6 +24,12 @@ namespace TorVpnForWindows.Core;
 /// </summary>
 public sealed class HostsFileLockedException(string message) : IOException(message);
 
+/// <summary>
+/// Thrown when encrypted DNS could not resolve any usable bridge hostname in the current stage,
+/// distinguishing bridge-host unreachability from local <c>tor.exe</c> process startup errors.
+/// </summary>
+public sealed class BridgeDnsResolutionException(string message) : IOException(message);
+
 public static partial class BridgeNameResolver
 {
     const bool IsLogEnabled = true;
@@ -84,11 +90,9 @@ public static partial class BridgeNameResolver
             {
                 foreach (var server in match.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
                 {
-                    // stun:host:port
-                    var parts = server.Split(':');
-                    if (parts.Length >= 2)
+                    if (TryExtractIceHost(server, out var iceHost))
                     {
-                        Add(names, parts[1]);
+                        Add(names, iceHost);
                     }
                 }
             }
@@ -118,21 +122,31 @@ public static partial class BridgeNameResolver
             return (bridgeLines, 0);
         }
 
-        var resolvedMap = new Dictionary<string, System.Net.IPAddress>(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in names)
+        var resolvedConcurrent = new System.Collections.Concurrent.ConcurrentDictionary<string, System.Net.IPAddress>(StringComparer.OrdinalIgnoreCase);
+        using var concurrency = new SemaphoreSlim(4, 4);
+        var lookupTasks = names.Select(async name =>
         {
-            var addresses = await EncryptedDns.ResolveAsync(name, cancellationToken).ConfigureAwait(false);
-            if (addresses.Count > 0)
+            await concurrency.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                resolvedMap[name] = addresses[0];
+                var addresses = await EncryptedDns.ResolveAsync(name, cancellationToken).ConfigureAwait(false);
+                if (addresses.Count > 0)
+                {
+                    resolvedConcurrent[name] = addresses[0];
+                }
+                else
+                {
+                    Log($"Encrypted DNS could not resolve bridge host '{name}'; filtering affected bridge entries without plaintext fallback", isRun: IsLogEnabled);
+                }
             }
-            else
+            finally
             {
-                Log($"Encrypted DNS could not resolve bridge host '{name}'; filtering affected bridge entries without plaintext fallback", isRun: IsLogEnabled);
+                concurrency.Release();
             }
-        }
+        });
 
-        return FilterAndWriteResolvedBridges(bridgeLines, resolvedMap);
+        await Task.WhenAll(lookupTasks).ConfigureAwait(false);
+        return FilterAndWriteResolvedBridges(bridgeLines, resolvedConcurrent);
     }
 
     /// <summary>
@@ -182,7 +196,7 @@ public static partial class BridgeNameResolver
 
         if (usableLines.Count == 0)
         {
-            throw new IOException("Encrypted DNS could not resolve any usable bridge host in this stage. No plaintext lookup is permitted.");
+            throw new BridgeDnsResolutionException("Encrypted DNS could not resolve any usable bridge host in this stage. No plaintext lookup is permitted.");
         }
 
         var requiredNames = HostnamesIn(usableLines);
@@ -221,7 +235,7 @@ public static partial class BridgeNameResolver
         bool IsUsableHost(string? candidate)
         {
             var trimmed = candidate?.Trim();
-            if (string.IsNullOrEmpty(trimmed))
+            if (string.IsNullOrEmpty(trimmed) || trimmed.Contains('/'))
             {
                 return false;
             }
@@ -231,11 +245,8 @@ public static partial class BridgeNameResolver
                 return true;
             }
 
-            if (!trimmed.Contains('.') || trimmed.Contains('/'))
-            {
-                return true;
-            }
-
+            // Never treat single-label hostnames as safe to pass unmapped: Windows would query
+            // corporate DNS / LLMNR / NetBIOS in plaintext. Every non-IP hostname must be resolved.
             return resolvedMap.ContainsKey(trimmed);
         }
 
@@ -319,8 +330,7 @@ public static partial class BridgeNameResolver
             var keptServers = new List<string>();
             foreach (var server in match.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
-                var parts = server.Split(':');
-                if (parts.Length >= 2 && !IsUsableHost(parts[1]))
+                if (TryExtractIceHost(server, out var iceHost) && !IsUsableHost(iceHost))
                 {
                     continue;
                 }
@@ -361,7 +371,7 @@ public static partial class BridgeNameResolver
                 ClearReadOnlyIfSet(HostsFile);
                 File.WriteAllLines(HostsFile, kept, new UTF8Encoding(false));
                 return true;
-            }, static error => error is IOException && (error.HResult & 0xFFFF) is 32 or 33);
+            }, static error => error is IOException or UnauthorizedAccessException);
 
             if (removedAny)
             {
@@ -405,7 +415,7 @@ public static partial class BridgeNameResolver
                 ClearReadOnlyIfSet(HostsFile);
                 File.WriteAllLines(HostsFile, lines, new UTF8Encoding(false));
                 return true;
-            }, static error => error is IOException && (error.HResult & 0xFFFF) is 32 or 33);
+            }, static error => error is IOException or UnauthorizedAccessException);
         }
         catch (Exception ex)
         {
@@ -439,14 +449,26 @@ public static partial class BridgeNameResolver
     {
         var kept = new List<string>(lines.Count);
         var inside = false;
+        var hasClosingMarker = false;
         removed = false;
 
-        foreach (var line in lines)
+        for (var i = 0; i < lines.Count; i++)
         {
-            if (line.TrimStart().StartsWith(BlockStart, StringComparison.OrdinalIgnoreCase))
+            var line = lines[i];
+            if (!inside && line.TrimStart().StartsWith(BlockStart, StringComparison.OrdinalIgnoreCase))
             {
                 inside = true;
                 removed = true;
+                hasClosingMarker = false;
+                for (var j = i + 1; j < lines.Count; j++)
+                {
+                    if (lines[j].TrimStart().StartsWith(BlockEnd, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasClosingMarker = true;
+                        break;
+                    }
+                }
+
                 continue;
             }
 
@@ -455,6 +477,20 @@ public static partial class BridgeNameResolver
                 if (line.TrimStart().StartsWith(BlockEnd, StringComparison.OrdinalIgnoreCase))
                 {
                     inside = false;
+                    continue;
+                }
+
+                if (!hasClosingMarker)
+                {
+                    // If a manual edit deleted BlockEnd, stop stripping as soon as a blank line,
+                    // another comment, or a non-"<ip> <host>" line appears so user entries survive.
+                    var trimmed = line.Trim();
+                    var parts = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length != 2 || !System.Net.IPAddress.TryParse(parts[0], out _))
+                    {
+                        inside = false;
+                        kept.Add(line);
+                    }
                 }
 
                 continue;
@@ -472,17 +508,62 @@ public static partial class BridgeNameResolver
         return kept;
     }
 
-    private static void Add(HashSet<string> names, string? candidate)
+    private static bool TryExtractIceHost(string rawServer, out string host)
     {
-        var name = candidate?.Trim();
-
-        if (string.IsNullOrEmpty(name) || System.Net.IPAddress.TryParse(name, out _))
+        host = string.Empty;
+        var candidate = rawServer.Trim();
+        if (candidate.Length == 0)
         {
-            return;
+            return false;
         }
 
-        // A placeholder address like 192.0.2.20 carries no name, and neither does a bare port.
-        if (!name.Contains('.') || name.Contains('/'))
+        foreach (var prefix in new[] { "stun:", "stuns:", "turn:", "turns:" })
+        {
+            if (candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                candidate = candidate[prefix.Length..];
+                break;
+            }
+        }
+
+        var query = candidate.IndexOf('?');
+        if (query >= 0)
+        {
+            candidate = candidate[..query];
+        }
+
+        if (candidate.StartsWith('['))
+        {
+            var close = candidate.IndexOf(']');
+            if (close > 1)
+            {
+                host = candidate[1..close];
+                return true;
+            }
+
+            return false;
+        }
+
+        var firstColon = candidate.IndexOf(':');
+        var lastColon = candidate.LastIndexOf(':');
+        if (firstColon > 0 && firstColon == lastColon)
+        {
+            host = candidate[..firstColon];
+            return host.Length > 0;
+        }
+
+        host = candidate;
+        return host.Length > 0;
+    }
+
+    private static void Add(HashSet<string> names, string? candidate)
+    {
+        var name = candidate?.Trim().Trim('[', ']');
+
+        if (string.IsNullOrEmpty(name) ||
+            name.Contains('/') ||
+            System.Net.IPAddress.TryParse(name, out _) ||
+            name.All(char.IsAsciiDigit))
         {
             return;
         }

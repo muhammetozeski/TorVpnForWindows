@@ -173,7 +173,7 @@ public sealed partial class ShowInUIEntry
         if (ValueType == typeof(TimeSpan))
         {
             if (!TryParseDoubleFlexible(trimmed, out var scalar)) return false;
-            normalized = _fromTimeUnit!(ClampScalar(scalar, minFallback: 0));
+            normalized = SafeFromTimeUnit(ClampScalar(scalar, minFallback: 0));
             return true;
         }
 
@@ -329,7 +329,7 @@ public sealed partial class ShowInUIEntry
                 if (element.ValueKind == JsonValueKind.Number && element.TryGetDouble(out var scalar) &&
                     !double.IsNaN(scalar) && !double.IsInfinity(scalar))
                 {
-                    normalized = _fromTimeUnit!(ClampScalar(scalar, minFallback: 0));
+                    normalized = SafeFromTimeUnit(ClampScalar(scalar, minFallback: 0));
                     return true;
                 }
 
@@ -491,12 +491,12 @@ public sealed partial class ShowInUIEntry
         return Equals(a, b);
     }
 
-    internal object NormalizeObject(object value)
+    public object NormalizeObject(object value)
     {
         if (ValueType == typeof(TimeSpan) && value is TimeSpan ts)
         {
             var scalar = ClampScalar(_toTimeUnit!(ts), minFallback: 0);
-            return _fromTimeUnit!(Math.Round(scalar, 6));
+            return SafeFromTimeUnit(Math.Round(scalar, 6));
         }
 
         if (ValueType == typeof(int) && value is int i)
@@ -539,11 +539,26 @@ public sealed partial class ShowInUIEntry
         return value;
     }
 
+    private TimeSpan SafeFromTimeUnit(double scalar)
+    {
+        try
+        {
+            var clamped = Math.Clamp(scalar, 0, 365 * 24 * 3600);
+            var candidate = _fromTimeUnit!(clamped);
+            return candidate < TimeSpan.Zero ? TimeSpan.Zero :
+                   candidate > TimeSpan.FromDays(365) ? TimeSpan.FromDays(365) : candidate;
+        }
+        catch (OverflowException)
+        {
+            return (TimeSpan)CodeDefault;
+        }
+    }
+
     private double ClampScalar(double value, double? minFallback = null)
     {
         if (double.IsNaN(value) || double.IsInfinity(value))
         {
-            return minFallback ?? 0;
+            value = !double.IsNaN(Attribute.Min) ? Attribute.Min : (minFallback ?? 0);
         }
 
         if (!double.IsNaN(Attribute.Min) && value < Attribute.Min)

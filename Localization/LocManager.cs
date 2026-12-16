@@ -80,7 +80,48 @@ internal static class LocManager
 
     private static FieldInfo[] StringFields() => Fields;
 
-    private static string PathFor(string language) => Path.Combine(Folder, $"lang.{language}.xml");
+    private static bool IsSafeLanguageCode(string? code) =>
+        !string.IsNullOrWhiteSpace(code) &&
+        !code.Contains("..", StringComparison.Ordinal) &&
+        code.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+        !code.Contains(Path.DirectorySeparatorChar) &&
+        !code.Contains(Path.AltDirectorySeparatorChar);
+
+    private static string PathFor(string language)
+    {
+        var safe = IsSafeLanguageCode(language) ? language.Trim() : "tr";
+        return Path.Combine(Folder, $"lang.{safe}.xml");
+    }
+
+    /// <summary>
+    /// Applies embedded English strings in memory without writing to disk when Windows uses a
+    /// non-Turkish display language, so early pre-mutex startup dialogs are properly localized.
+    /// </summary>
+    public static void ApplyInMemoryForSystem()
+    {
+        try
+        {
+            var system = CultureInfo.InstalledUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
+            if (system == "tr")
+            {
+                return;
+            }
+
+            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EnglishResource);
+            if (stream is null)
+            {
+                return;
+            }
+
+            var doc = XDocument.Load(stream);
+            ApplyDocumentToStrings(doc, "lang.en.xml (embedded)");
+            Current = "en";
+        }
+        catch
+        {
+            // Keep compiled baseline strings if embedded resource read fails.
+        }
+    }
 
     /// <summary>
     /// Prepares the language files and applies the configured language. Pass "system" to follow the
@@ -144,19 +185,27 @@ internal static class LocManager
             }
 
             var updated = XDocument.Load(path);
-            var existing = saved.Root?.Elements("s")
-                .Where(static e => !string.IsNullOrEmpty(e.Attribute("name")?.Value))
-                .ToDictionary(static element => element.Attribute("name")!.Value, StringComparer.Ordinal);
+            var existing = new Dictionary<string, XElement>(StringComparer.Ordinal);
+            foreach (var prevElem in saved.Root?.Elements("s") ?? [])
+            {
+                var prevName = prevElem.Attribute("name")?.Value;
+                if (!string.IsNullOrEmpty(prevName))
+                {
+                    existing[prevName] = prevElem;
+                }
+            }
+
             foreach (var element in updated.Root?.Elements("s") ?? [])
             {
                 var key = element.Attribute("name")?.Value ?? string.Empty;
-                if (existing?.TryGetValue(key, out var previous) == true &&
+                if (existing.TryGetValue(key, out var previous) &&
                     HasCompatibleFormatPlaceholders(element.Value, previous.Value))
                 {
                     element.Value = previous.Value;
                 }
             }
-            updated.Save(path);
+
+            SaveDocumentAtomically(updated, path);
             Log($"Updated {Path.GetFileName(path)} from {stamped ?? "unknown"}; preserved existing translations and added new keys", isRun: IsLogEnabled);
         }
         catch (Exception ex)
@@ -212,11 +261,18 @@ internal static class LocManager
 
             Current = language;
 
-            var culture = new CultureInfo(language);
-            CultureInfo.CurrentCulture = culture;
-            CultureInfo.CurrentUICulture = culture;
-            CultureInfo.DefaultThreadCurrentCulture = culture;
-            CultureInfo.DefaultThreadCurrentUICulture = culture;
+            try
+            {
+                var culture = CultureInfo.GetCultureInfo(language);
+                CultureInfo.CurrentCulture = culture;
+                CultureInfo.CurrentUICulture = culture;
+                CultureInfo.DefaultThreadCurrentCulture = culture;
+                CultureInfo.DefaultThreadCurrentUICulture = culture;
+            }
+            catch (CultureNotFoundException)
+            {
+                // Custom language pack code (e.g. lang.custom.xml) keeps the current numeric/date culture.
+            }
         }
         catch (Exception ex)
         {
@@ -238,7 +294,7 @@ internal static class LocManager
     {
         var configured = (configuredLanguage ?? string.Empty).Trim().ToLowerInvariant();
 
-        if (configured.Length > 0 && configured != SystemLanguage)
+        if (configured.Length > 0 && configured != SystemLanguage && IsSafeLanguageCode(configured))
         {
             return configured;
         }
@@ -278,7 +334,7 @@ internal static class LocManager
                     new XAttribute("name", f.Name),
                     Escape(Baseline[f])))));
 
-            File.WriteAllText(path, doc.ToString(), new UTF8Encoding(false));
+            SaveDocumentAtomically(doc, path);
             Log($"Wrote the language baseline {Path.GetFileName(path)}", isRun: IsLogEnabled);
         }
         catch (Exception ex)
@@ -287,38 +343,51 @@ internal static class LocManager
         }
     }
 
+    private static void SaveDocumentAtomically(XDocument doc, string path)
+    {
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, doc.ToString(), new UTF8Encoding(false));
+        File.Move(temp, path, overwrite: true);
+    }
+
     /// <summary>Reflection-loads values from an XML file over the matching fields.</summary>
     private static void ReadInto(string path)
     {
         try
         {
             var doc = XDocument.Load(path);
-            var map = StringFields().ToDictionary(f => f.Name, StringComparer.Ordinal);
-            var count = 0;
-
-            foreach (var element in doc.Root?.Elements("s") ?? [])
-            {
-                var name = element.Attribute("name")?.Value;
-                if (name is not null && map.TryGetValue(name, out var field))
-                {
-                    var candidate = Unescape(element.Value);
-                    if (!HasCompatibleFormatPlaceholders(Baseline[field], candidate))
-                    {
-                        Log($"Ignoring incompatible format placeholders in {Path.GetFileName(path)} key '{name}'", isRun: IsLogEnabled);
-                        continue;
-                    }
-
-                    field.SetValue(null, candidate);
-                    count++;
-                }
-            }
-
+            var count = ApplyDocumentToStrings(doc, Path.GetFileName(path));
             Log($"Loaded {count} localized string(s) from {Path.GetFileName(path)}", isRun: IsLogEnabled);
         }
         catch (Exception ex)
         {
             Log($"Reading {Path.GetFileName(path)} failed", ex, isRun: IsLogEnabled);
         }
+    }
+
+    private static int ApplyDocumentToStrings(XDocument doc, string sourceLabel)
+    {
+        var map = StringFields().ToDictionary(f => f.Name, StringComparer.Ordinal);
+        var count = 0;
+
+        foreach (var element in doc.Root?.Elements("s") ?? [])
+        {
+            var name = element.Attribute("name")?.Value;
+            if (name is not null && map.TryGetValue(name, out var field))
+            {
+                var candidate = Unescape(element.Value);
+                if (!HasCompatibleFormatPlaceholders(Baseline[field], candidate))
+                {
+                    Log($"Ignoring incompatible format placeholders in {sourceLabel} key '{name}'", isRun: IsLogEnabled);
+                    continue;
+                }
+
+                field.SetValue(null, candidate);
+                count++;
+            }
+        }
+
+        return count;
     }
 
     private static void ExtractEnglish(string version)
@@ -341,7 +410,7 @@ internal static class LocManager
             doc.Root?.Element("Version")?.Remove();
             doc.Root?.AddFirst(new XElement("Version", version));
 
-            doc.Save(path);
+            SaveDocumentAtomically(doc, path);
             Log("Wrote lang.en.xml", isRun: IsLogEnabled);
         }
         catch (Exception ex)
@@ -387,11 +456,22 @@ internal static class LocManager
                 }
 
                 var token = text[(i + 1)..close];
-                var commaOrColon = token.IndexOfAny([',', ':']);
-                var indexPart = commaOrColon >= 0 ? token[..commaOrColon] : token;
+                var colonIndex = token.IndexOf(':');
+                var indexAndAlignment = colonIndex >= 0 ? token[..colonIndex] : token;
+                var commaIndex = indexAndAlignment.IndexOf(',');
+                var indexPart = commaIndex >= 0 ? indexAndAlignment[..commaIndex] : indexAndAlignment;
                 if (!int.TryParse(indexPart, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
                 {
                     return -2;
+                }
+
+                if (commaIndex >= 0)
+                {
+                    var alignPart = indexAndAlignment[(commaIndex + 1)..].Trim();
+                    if (!int.TryParse(alignPart, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _))
+                    {
+                        return -2;
+                    }
                 }
 
                 if (parsed > maxIndex)

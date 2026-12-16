@@ -81,6 +81,10 @@ internal static class ControlCases
             Check("an internal directory circuit is not taken as the entry",
                 EntryNodeChecker.FirstHopOf([$"9 BUILT ${Relay}~dir BUILD_FLAGS=ONEHOP_TUNNEL,IS_INTERNAL PURPOSE=CONFLUX_UNLINKED"]) is null);
 
+            Check("a built circuit using '=' nickname separator and a 'Bridge ' prefixed line both resolve accurately",
+                EntryNodeChecker.FirstHopOf([$"12 BUILT ${Bridge}=LibertyBridge,${Middle}=mid,${Exit}=exit PURPOSE=GENERAL"]) == Bridge &&
+                EntryNodeChecker.FromBridgeLines(Bridge, [$"Bridge webtunnel 192.0.2.3:1 {Bridge} url=https://x/"]) == "webtunnel");
+
             await control.DisposeAsync();
             var disposedCleanly = false;
             try
