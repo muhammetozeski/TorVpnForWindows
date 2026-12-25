@@ -1,26 +1,20 @@
-using System.Diagnostics;
-using System.Net.NetworkInformation;
-
 namespace TorVpnForWindows.Core;
 
-public sealed record ConflictReport(string Product, string Explanation);
+/// <summary>Describes one detected third-party VPN client that may hold competing WFP kill-switch filters.</summary>
+/// <param name="Product">Recognized third-party VPN product display name.</param>
+/// <param name="Explanation">English technical summary including active-adapter state for logs and legacy callers.</param>
+/// <param name="IsAdapterActive">Whether an active network adapter matching <paramref name="Product"/> is currently Up.</param>
+public sealed record ConflictReport(string Product, string Explanation, bool IsAdapterActive = false);
 
 /// <summary>
-/// Looks for another VPN client whose kill switch is filtering traffic at the kernel level.
-///
-/// Products such as ProtonVPN, Mullvad and Windscribe install Windows Filtering Platform rules that
-/// block every connection not going through their own adapter, with an exemption for their own
-/// executable. Those rules sit below routing, so this tunnel can own the default route, hand packets
-/// to its adapter, and still have them dropped before they arrive. The symptom is a tunnel that
-/// reports connected while nothing can reach anything, which is impossible to work out from the
-/// application's own logs alone. Naming the other product turns that into a one-line answer.
+/// Detects running third-party VPN clients and foreign tunnel adapters when Tor SOCKS succeeds
+/// while packets through this application's Wintun adapter are dropped below routing.
 /// </summary>
 public static class ConflictDetector
 {
     const bool IsLogEnabled = true;
-    private sealed record KnownClient(string ProcessName, string Product);
 
-    private static readonly KnownClient[] KnownClients =
+    static readonly KnownClient[] KnownClients =
     [
         new("ProtonVPN.Client", "ProtonVPN"),
         new("ProtonVPNService", "ProtonVPN"),
@@ -38,134 +32,142 @@ public static class ConflictDetector
         new("wireguard", "WireGuard")
     ];
 
+    static readonly string[] TunnelDescriptionTokens = ["WireGuard", "TAP", "OpenVPN", "Wintun"];
+
     /// <summary>
-    /// Returns the other VPN clients currently running. Presence alone is not a fault, so this is
-    /// only used to explain a tunnel that came up but cannot pass traffic.
-    ///
-    /// A client whose own adapter is up is reported first: it is the one most likely to be
-    /// filtering right now. The others still matter, because a kill switch is usually designed to
-    /// keep blocking after its tunnel goes down, which is exactly when it is least expected.
+    /// Lists known third-party VPN clients currently running on the machine, ordering clients with an
+    /// active adapter first because they are most likely filtering traffic right now.
     /// </summary>
+    /// <returns>Detected VPN clients.</returns>
     public static IReadOnlyList<ConflictReport> FindRunningVpnClients()
     {
-        var found = new List<ConflictReport>();
-        var activeAdapters = ActiveAdapterNames();
+        List<ConflictReport> found = [];
+        IReadOnlyList<string> activeAdapters = ActiveAdapterNames();
 
-        foreach (var client in KnownClients)
+        foreach (KnownClient client in KnownClients)
         {
             try
             {
-                var processes = Process.GetProcessesByName(client.ProcessName);
-
-                foreach (var process in processes)
+                Process[] processes = Process.GetProcessesByName(client.ProcessName);
+                foreach (Process process in processes)
                 {
                     process.Dispose();
                 }
 
-                if (processes.Length == 0 || found.Any(r => r.Product == client.Product))
+                if (processes.Length == 0 || found.Any(report => report.Product == client.Product))
                 {
                     continue;
                 }
 
-                var adapterUp = activeAdapters.Any(name =>
-                    name.Contains(client.Product.Replace(" ", string.Empty), StringComparison.OrdinalIgnoreCase));
+                string compactProduct = client.Product.Replace(" ", string.Empty);
+                bool adapterUp = activeAdapters.Any(name =>
+                    name.Contains(compactProduct, StringComparison.OrdinalIgnoreCase));
 
                 found.Add(new ConflictReport(
                     client.Product,
-                    adapterUp ? $"{client.Product} (connected)" : client.Product));
+                    adapterUp ? $"{client.Product} (connected)" : client.Product,
+                    adapterUp));
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log($"Could not check for {client.Product}", ex, isRun: IsLogEnabled);
+                Log($"Could not check for {client.Product}", exception, isRun: IsLogEnabled);
             }
         }
 
-        // Connected first: that is the one to try turning off.
-        return found
-            .OrderByDescending(r => r.Explanation.EndsWith("(connected)", StringComparison.Ordinal))
-            .ToList();
+        return found.OrderByDescending(static report => report.IsAdapterActive).ToList();
     }
 
-    private static IReadOnlyList<string> ActiveAdapterNames()
+    /// <summary>Lists active tunnel adapters other than those owned by this application.</summary>
+    /// <param name="ownAdapterName">Primary Wintun adapter name owned by this application.</param>
+    /// <param name="additionalOwnNames">Optional additional fallback tunnel names owned by this session.</param>
+    /// <returns>Formatted <c>Name (Description)</c> entries for foreign active tunnel adapters.</returns>
+    public static IReadOnlyList<string> FindOtherTunnelAdapters(
+        string ownAdapterName,
+        IReadOnlySet<string>? additionalOwnNames = null)
     {
-        try
-        {
-            return NetworkInterface.GetAllNetworkInterfaces()
-                .Where(nic => nic.OperationalStatus == OperationalStatus.Up)
-                .Select(nic => nic.Name + " " + nic.Description)
-                .ToList();
-        }
-        catch (Exception ex)
-        {
-            Log("Could not list active adapters", ex, isRun: IsLogEnabled);
-            return [];
-        }
-    }
-
-    /// <summary>Tunnel adapters other than this application's, for the diagnostic message.</summary>
-    public static IReadOnlyList<string> FindOtherTunnelAdapters(string ownAdapterName, IReadOnlySet<string>? additionalOwnNames = null)
-    {
-        var adapters = new List<string>();
+        List<string> adapters = [];
 
         try
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
             {
-                if (nic.OperationalStatus != OperationalStatus.Up)
+                if (adapter.OperationalStatus != OperationalStatus.Up)
                 {
                     continue;
                 }
 
-                if (nic.Name.Equals(ownAdapterName, StringComparison.OrdinalIgnoreCase) ||
-                    (additionalOwnNames is not null && additionalOwnNames.Any(n => n.Equals(nic.Name, StringComparison.OrdinalIgnoreCase))))
+                if (adapter.Name.Equals(ownAdapterName, StringComparison.OrdinalIgnoreCase) ||
+                    (additionalOwnNames is not null &&
+                     additionalOwnNames.Any(owned => owned.Equals(adapter.Name, StringComparison.OrdinalIgnoreCase))))
                 {
                     continue;
                 }
 
-                var looksLikeTunnel =
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
-                    nic.Description.Contains("WireGuard", StringComparison.OrdinalIgnoreCase) ||
-                    nic.Description.Contains("TAP", StringComparison.OrdinalIgnoreCase) ||
-                    nic.Description.Contains("OpenVPN", StringComparison.OrdinalIgnoreCase) ||
-                    nic.Description.Contains("Wintun", StringComparison.OrdinalIgnoreCase);
+                bool looksLikeTunnel =
+                    adapter.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                    TunnelDescriptionTokens.Any(token =>
+                        adapter.Description.Contains(token, StringComparison.OrdinalIgnoreCase));
 
                 if (looksLikeTunnel)
                 {
-                    adapters.Add($"{nic.Name} ({nic.Description})");
+                    adapters.Add($"{adapter.Name} ({adapter.Description})");
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not enumerate tunnel adapters", ex, isRun: IsLogEnabled);
+            Log("Could not enumerate tunnel adapters", exception, isRun: IsLogEnabled);
         }
 
         return adapters;
     }
 
     /// <summary>
-    /// Builds the message shown when the tunnel is up but the first request through it failed.
-    /// Kept to one sentence plus the list, because it goes on the status screen under the state.
+    /// Inspects running third-party VPN clients and foreign tunnel adapters and returns a structured,
+    /// localizable <see cref="VpnNotice"/> when a probable blocker is found.
     /// </summary>
-    public static string? DescribeLikelyCause(string ownAdapterName, IReadOnlySet<string>? additionalOwnNames = null)
+    /// <param name="ownAdapterName">Primary Wintun adapter name owned by this application.</param>
+    /// <param name="additionalOwnNames">Optional additional fallback tunnel names owned by this session.</param>
+    /// <returns>Structured conflict notice, or <c>null</c> when no known conflict is detected.</returns>
+    public static VpnNotice? Diagnose(string ownAdapterName, IReadOnlySet<string>? additionalOwnNames = null)
     {
-        var clients = FindRunningVpnClients();
-
+        IReadOnlyList<ConflictReport> clients = FindRunningVpnClients();
         if (clients.Count > 0)
         {
-            var names = string.Join(", ", clients.Select(c => c.Explanation));
-            return $"Traffic is being blocked before it leaves the machine, most likely by a kill switch in {names}. " +
-                   "Turn that off, or disconnect it, and connect again.";
+            return new VpnNotice(VpnNoticeKind.TunnelBlockedByClients, Clients: clients);
         }
 
-        var adapters = FindOtherTunnelAdapters(ownAdapterName, additionalOwnNames);
-
+        IReadOnlyList<string> adapters = FindOtherTunnelAdapters(ownAdapterName, additionalOwnNames);
         if (adapters.Count > 0)
         {
-            return $"Traffic is being blocked before it leaves the machine. Another tunnel is active " +
-                   $"({string.Join(", ", adapters)}); if its client has a kill switch, turn that off and connect again.";
+            return new VpnNotice(VpnNoticeKind.TunnelBlockedByAdapters, Adapters: adapters);
         }
 
         return null;
     }
+
+    /// <summary>Returns an English technical diagnostic explanation when a competing VPN client or adapter is detected.</summary>
+    /// <param name="ownAdapterName">Primary Wintun adapter name owned by this application.</param>
+    /// <param name="additionalOwnNames">Optional additional fallback tunnel names owned by this session.</param>
+    /// <returns>English diagnostic sentence, or <c>null</c> when no conflict is detected.</returns>
+    public static string? DescribeLikelyCause(string ownAdapterName, IReadOnlySet<string>? additionalOwnNames = null) =>
+        Diagnose(ownAdapterName, additionalOwnNames)?.FormatTechnical();
+
+    static IReadOnlyList<string> ActiveAdapterNames()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces()
+                .Where(static adapter => adapter.OperationalStatus == OperationalStatus.Up)
+                .Select(static adapter => adapter.Name + " " + adapter.Description)
+                .ToList();
+        }
+        catch (Exception exception)
+        {
+            Log("Could not list active adapters", exception, isRun: IsLogEnabled);
+            return [];
+        }
+    }
+
+    sealed record KnownClient(string ProcessName, string Product);
 }

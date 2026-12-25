@@ -22,8 +22,9 @@ configure. This covers the whole machine, including programs that have no proxy 
 - Hands every TCP connection to Tor's SOCKS port. When the hostname can be read from the first
   packet it is passed to Tor as a name, so Tor resolves it at the exit relay and the name never
   leaves the machine in the clear.
-- Sends DNS queries to Tor's own DNS port. Queries an application aims at a hardcoded server such
-  as `8.8.8.8` are intercepted as well.
+- Sends regular DNS queries over encrypted Quad9 DNS-over-HTTPS through Tor's SOCKS port, and
+  routes `.onion` and `.exit` queries to Tor's loopback DNS port. Queries an application aims at a
+  hardcoded server such as `8.8.8.8` are intercepted as well.
 - Refuses UDP. Tor carries TCP only, so UDP is answered with an ICMP unreachable rather than
   allowed out around the tunnel. Applications fall back to TCP immediately.
 - Resolves `.onion` addresses. Tor maps them into a routable range that the tunnel carries back to
@@ -62,7 +63,7 @@ configure. This covers the whole machine, including programs that have no proxy 
       ▼
   sing-box  ── routing, DNS interception, UDP refusal, tunnel lists by path
       │                                    │
-      │ TCP + hostname                     │ DNS
+      │ TCP + hostname + Quad9 DoH         │ .onion / .exit DNS
       ▼                                    ▼
   tor.exe SOCKS port                 tor.exe DNS port
       │
@@ -70,8 +71,9 @@ configure. This covers the whole machine, including programs that have no proxy 
   Tor network ──▶ exit relay ──▶ destination
 ```
 
-`tor.exe` itself is matched by process name and sent straight out of the physical adapter. Without
-that, it would route its own traffic into the tunnel it is providing.
+`tor.exe` and its pluggable transports are matched by exact executable path (`process_path_regex`
+and Windows Filtering Platform application identity) and sent straight out of the physical adapter.
+Without that, Tor would route its own traffic into the tunnel it is providing.
 
 ### The kill switch
 
@@ -154,7 +156,7 @@ Download either executable from the [latest release](../../releases/latest) and 
 | `TorVpnForWindows.exe` | No | larger |
 | `TorVpnForWindows-FrameworkDependent-RequiresNET10.exe` | Yes | smaller |
 
-The executables are digitally signed. To let Windows verify the signature, run `Guven-Kur.cmd`
+The executables are digitally signed. To let Windows verify the signature, run `Install-Certificate.cmd`
 from `SignatureTrust.zip` once. The programs run without it; only the signature stays unverified.
 
 ## Known conflicts

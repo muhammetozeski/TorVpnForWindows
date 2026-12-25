@@ -1,40 +1,44 @@
-using System.Diagnostics;
-using System.Runtime.CompilerServices;
-
 namespace TorVpnForWindows.Core;
 
-/// <summary>Describes the outcome without treating a failed operation as successful.</summary>
+/// <summary>Represents the terminal outcome of an operation executed inside <see cref="ExceptionBoundary"/>.</summary>
 internal enum OperationStatus
 {
+    /// <summary>The operation exhausted its recovery paths and terminated with an unhandled error.</summary>
     Failed,
+
+    /// <summary>The operation completed normally.</summary>
     Succeeded,
+
+    /// <summary>The operation stopped cooperatively because the caller's cancellation token fired.</summary>
     Canceled
 }
 
-/// <summary>Contains the value or the failure reported by the final exception boundary.</summary>
-/// <typeparam name="T">The successful result type.</typeparam>
+/// <summary>Carries the return value or terminal exception produced by <see cref="ExceptionBoundary"/>.</summary>
+/// <typeparam name="T">Type of the value returned when <see cref="Status"/> is <see cref="OperationStatus.Succeeded"/>.</typeparam>
+/// <param name="Status">Final execution status.</param>
+/// <param name="Value">Produced value on success, or <c>default</c> on failure/cancellation.</param>
+/// <param name="Error">Captured terminal exception on failure or cancellation, otherwise <c>null</c>.</param>
 internal readonly record struct OperationResult<T>(OperationStatus Status, T? Value, Exception? Error)
 {
-    const bool IsLogEnabled = true;
-    /// <summary>Gets whether the operation completed successfully.</summary>
+    /// <summary>Whether <see cref="Status"/> equals <see cref="OperationStatus.Succeeded"/>.</summary>
     public bool Succeeded => Status == OperationStatus.Succeeded;
 }
 
 /// <summary>
-/// Owns final exception containment after the operation has exhausted its recovery paths.
-/// Internal services must propagate failures to this boundary instead of nesting boundaries.
+/// Wraps top-level user actions and background tasks so unrecovered exceptions are logged with full
+/// stack traces and converted into structured <see cref="OperationResult{T}"/> values.
 /// </summary>
 internal static class ExceptionBoundary
 {
     const bool IsLogEnabled = true;
-    static readonly object EmergencyLogLock = new();
+    static readonly Lock EmergencyLogLock = new();
 
-    /// <summary>Runs an operation and logs and contains its final failure.</summary>
-    /// <typeparam name="T">The successful result type.</typeparam>
-    /// <param name="operation">The operation, including its recovery paths.</param>
-    /// <param name="cancellationToken">The caller's cooperative cancellation request.</param>
-    /// <param name="operationName">The name recorded with the outcome.</param>
-    /// <returns>A successful value, failure, or cancellation.</returns>
+    /// <summary>Executes a synchronous value-returning operation inside the final failure boundary.</summary>
+    /// <typeparam name="T">Return type of <paramref name="operation"/>.</typeparam>
+    /// <param name="operation">Top-level operation including any domain-specific recovery logic.</param>
+    /// <param name="cancellationToken">Optional cooperative cancellation token from the caller.</param>
+    /// <param name="operationName">Diagnostic operation name recorded in start/finish log lines.</param>
+    /// <returns>Structured result indicating success, cancellation, or contained failure.</returns>
     public static OperationResult<T> RunSafely<T>(
         Func<T> operation,
         CancellationToken cancellationToken = default,
@@ -71,11 +75,11 @@ internal static class ExceptionBoundary
         }
     }
 
-    /// <summary>Runs an action with the same final failure boundary as value-returning operations.</summary>
-    /// <param name="operation">The action, including its recovery paths.</param>
-    /// <param name="cancellationToken">The caller's cooperative cancellation request.</param>
-    /// <param name="operationName">The name recorded with the outcome.</param>
-    /// <returns>A true successful value, failure, or cancellation.</returns>
+    /// <summary>Executes a synchronous void action inside the final failure boundary.</summary>
+    /// <param name="operation">Top-level action including any domain-specific recovery logic.</param>
+    /// <param name="cancellationToken">Optional cooperative cancellation token from the caller.</param>
+    /// <param name="operationName">Diagnostic operation name recorded in start/finish log lines.</param>
+    /// <returns>Structured boolean result where <c>true</c> indicates completion without error.</returns>
     public static OperationResult<bool> RunSafely(
         Action operation,
         CancellationToken cancellationToken = default,
@@ -87,12 +91,12 @@ internal static class ExceptionBoundary
             return true;
         }, cancellationToken, operationName);
 
-    /// <summary>Awaits the entire operation and logs and contains its final failure.</summary>
-    /// <typeparam name="T">The successful result type.</typeparam>
-    /// <param name="operation">The asynchronous operation, including all recovery paths.</param>
-    /// <param name="cancellationToken">The caller's cooperative cancellation request.</param>
-    /// <param name="operationName">The name recorded with the outcome.</param>
-    /// <returns>A successful value, failure, or cancellation.</returns>
+    /// <summary>Awaits an asynchronous value-returning operation inside the final failure boundary.</summary>
+    /// <typeparam name="T">Resolved value type of <paramref name="operation"/>.</typeparam>
+    /// <param name="operation">Asynchronous operation receiving the active cancellation token.</param>
+    /// <param name="cancellationToken">Optional cooperative cancellation token from the caller.</param>
+    /// <param name="operationName">Diagnostic operation name recorded in start/finish log lines.</param>
+    /// <returns>Structured result indicating success, cancellation, or contained failure.</returns>
     public static async Task<OperationResult<T>> RunSafelyAsync<T>(
         Func<CancellationToken, Task<T>> operation,
         CancellationToken cancellationToken = default,
@@ -129,11 +133,11 @@ internal static class ExceptionBoundary
         }
     }
 
-    /// <summary>Awaits an asynchronous action through the common final failure boundary.</summary>
-    /// <param name="operation">The asynchronous action, including all recovery paths.</param>
-    /// <param name="cancellationToken">The caller's cooperative cancellation request.</param>
-    /// <param name="operationName">The name recorded with the outcome.</param>
-    /// <returns>A true successful value, failure, or cancellation.</returns>
+    /// <summary>Awaits an asynchronous task inside the final failure boundary.</summary>
+    /// <param name="operation">Asynchronous action receiving the active cancellation token.</param>
+    /// <param name="cancellationToken">Optional cooperative cancellation token from the caller.</param>
+    /// <param name="operationName">Diagnostic operation name recorded in start/finish log lines.</param>
+    /// <returns>Structured boolean result where <c>true</c> indicates completion without error.</returns>
     public static Task<OperationResult<bool>> RunSafelyAsync(
         Func<CancellationToken, Task> operation,
         CancellationToken cancellationToken = default,
@@ -145,42 +149,47 @@ internal static class ExceptionBoundary
             return true;
         }, cancellationToken, operationName);
 
-    /// <summary>Prevents logging failures from escaping the final application boundary.</summary>
-    /// <param name="message">The record to deliver to the logger or emergency local sink.</param>
-    /// <param name="isRun">The originating class logging switch.</param>
+    /// <summary>
+    /// Writes a diagnostic record to <see cref="Logger"/> while falling back to
+    /// <see cref="AppPaths.EmergencyLogFile"/> and standard error if logging itself throws.
+    /// </summary>
+    /// <param name="message">Diagnostic text to record.</param>
+    /// <param name="isRun">Class-level logging switch of the caller.</param>
     public static void LogSafely(string message, bool isRun = true)
     {
-        if (isRun)
+        if (!isRun)
         {
+            return;
+        }
+
+        try
+        {
+            Log(message, isRun: isRun);
+        }
+        catch (Exception loggingException)
+        {
+            string emergencyMessage =
+                $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}Logging failure: {loggingException}{Environment.NewLine}";
+
             try
             {
-                Log(message, isRun: isRun);
+                lock (EmergencyLogLock)
+                {
+                    Directory.CreateDirectory(AppPaths.LogDir);
+                    File.AppendAllText(AppPaths.EmergencyLogFile, emergencyMessage, Encoding.UTF8);
+                }
             }
-            catch (Exception loggingException)
+            catch (Exception emergencyException)
             {
-                string emergencyMessage = $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}Logging failure: {loggingException}{Environment.NewLine}";
-
                 try
                 {
-                    lock (EmergencyLogLock)
-                    {
-                        Directory.CreateDirectory(AppPaths.LogDir);
-                        File.AppendAllText(AppPaths.EmergencyLogFile, emergencyMessage, System.Text.Encoding.UTF8);
-                    }
+                    Console.Error.WriteLine($"{emergencyMessage}Emergency file failure: {emergencyException}");
                 }
-                catch (Exception emergencyException)
+                catch
                 {
-                    try
-                    {
-                        Console.Error.WriteLine($"{emergencyMessage}Emergency file failure: {emergencyException}");
-                    }
-                    catch
-                    {
-                        // All logging sinks failed; this boundary still contains the original failure.
-                    }
+                    // All sinks failed; preserve the caller's original control flow without throwing.
                 }
             }
         }
     }
 }
-

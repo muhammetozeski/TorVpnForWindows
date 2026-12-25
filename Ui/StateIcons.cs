@@ -2,81 +2,71 @@ using System.Drawing;
 using System.Reflection;
 using System.Windows.Media.Imaging;
 using TorVpnForWindows.Core;
+using FormsSystemInformation = System.Windows.Forms.SystemInformation;
 
 namespace TorVpnForWindows.Ui;
 
 /// <summary>
-/// The icon for each connection state, so a glance at the notification area says whether traffic is
-/// going through Tor without opening the window.
-///
-///   not connected : a spring onion, still all leaves and no bulb
-///   connecting    : a half grown onion with its stalk still on
-///   connected     : a full onion, no stalk
+/// Loads and caches the multi-size state icons displayed in the window title bar, taskbar, and
+/// notification area so connection status is visible at a glance.
 /// </summary>
 public static class StateIcons
 {
     const bool IsLogEnabled = true;
-    private static readonly Dictionary<VpnState, Icon> IconCache = [];
-    private static readonly Dictionary<VpnState, BitmapImage> ImageCache = [];
-    private static readonly Lock Gate = new();
+    static readonly Dictionary<VpnState, Icon> IconCache = [];
+    static readonly Dictionary<VpnState, BitmapImage> ImageCache = [];
+    static readonly Lock Gate = new();
 
-    /// <summary>Which artwork a state uses. Several states share one.</summary>
-    private static string ResourceFor(VpnState state) => state switch
-    {
-        VpnState.Connected => "TorVpnForWindows.icon-connected.ico",
-        VpnState.Preparing or VpnState.Bootstrapping or VpnState.EstablishingTunnel or VpnState.Disconnecting
-            or VpnState.Interrupted or VpnState.WaitingForNetwork
-            => "TorVpnForWindows.icon-connecting.ico",
-        _ => "TorVpnForWindows.icon-disconnected.ico"
-    };
-
-    /// <summary>Notification area icon. Falls back to the shield if the resource cannot be read.</summary>
+    /// <summary>Returns the notification-area <see cref="Icon"/> matching <paramref name="state"/>.</summary>
+    /// <param name="state">Current VPN lifecycle state.</param>
+    /// <returns>Cached tray icon, or <see cref="SystemIcons.Shield"/> if the embedded resource fails to load.</returns>
     public static Icon ForTray(VpnState state)
     {
         lock (Gate)
         {
-            if (IconCache.TryGetValue(state, out var cached))
+            if (IconCache.TryGetValue(state, out Icon? cached))
             {
                 return cached;
             }
 
-            var name = ResourceFor(state);
+            string resourceName = ResourceFor(state);
 
             try
             {
-                using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)
-                    ?? throw new InvalidOperationException($"The embedded icon {name} is missing.");
+                using Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
+                    ?? throw new InvalidOperationException($"The embedded icon {resourceName} is missing.");
 
-                // The notification area asks for a small size; letting the Icon constructor pick it
-                // from the multi-size file keeps it sharp instead of scaling the large one down.
-                var icon = new Icon(stream, System.Windows.Forms.SystemInformation.SmallIconSize);
+                // Let Icon pick the matching frame from the multi-size ICO instead of scaling a large image down.
+                var icon = new Icon(stream, FormsSystemInformation.SmallIconSize);
                 IconCache[state] = icon;
                 return icon;
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log($"Could not load the icon for {state}", ex, isRun: IsLogEnabled);
+                Log($"Could not load the icon for {state}", exception, isRun: IsLogEnabled);
                 return SystemIcons.Shield;
             }
         }
     }
 
-    /// <summary>Window icon, used for the title bar and the task bar.</summary>
+    /// <summary>Returns the frozen WPF window/taskbar <see cref="BitmapImage"/> matching <paramref name="state"/>.</summary>
+    /// <param name="state">Current VPN lifecycle state.</param>
+    /// <returns>Frozen <see cref="BitmapImage"/>, or <c>null</c> if the embedded resource fails to load.</returns>
     public static BitmapImage? ForWindow(VpnState state)
     {
         lock (Gate)
         {
-            if (ImageCache.TryGetValue(state, out var cached))
+            if (ImageCache.TryGetValue(state, out BitmapImage? cached))
             {
                 return cached;
             }
 
-            var name = ResourceFor(state);
+            string resourceName = ResourceFor(state);
 
             try
             {
-                using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)
-                    ?? throw new InvalidOperationException($"The embedded icon {name} is missing.");
+                using Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
+                    ?? throw new InvalidOperationException($"The embedded icon {resourceName} is missing.");
 
                 var image = new BitmapImage();
                 image.BeginInit();
@@ -88,11 +78,20 @@ public static class StateIcons
                 ImageCache[state] = image;
                 return image;
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log($"Could not load the window icon for {state}", ex, isRun: IsLogEnabled);
+                Log($"Could not load the window icon for {state}", exception, isRun: IsLogEnabled);
                 return null;
             }
         }
     }
+
+    static string ResourceFor(VpnState state) => state switch
+    {
+        VpnState.Connected => AppConstants.ConnectedIconResourceName,
+        VpnState.Preparing or VpnState.Bootstrapping or VpnState.EstablishingTunnel or VpnState.Disconnecting
+            or VpnState.Interrupted or VpnState.WaitingForNetwork
+            => AppConstants.ConnectingIconResourceName,
+        _ => AppConstants.DisconnectedIconResourceName
+    };
 }

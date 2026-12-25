@@ -1,14 +1,31 @@
 namespace TorVpnForWindows.Core;
 
-/// <summary>Imports legacy user data once without overwriting an existing portable installation.</summary>
+/// <summary>
+/// Migrates legacy <c>%LOCALAPPDATA%\TorVpnForWindows</c> user data into the portable <c>UserData</c>
+/// and <c>UserCache</c> directories once on upgrade without overwriting existing portable files.
+/// </summary>
 public static class PortableDataMigration
 {
     const bool IsLogEnabled = true;
-    /// <summary>Transfers languages, Tor state and caches, then moves the legacy settings file without retaining a copy.</summary>
+    const string SettingsFileName = "settings.json";
+    const string LanguagePattern = "lang.*.xml";
+    const string TorDataFolderName = "tor-data";
+    const string BridgesCacheFileName = "bridges-cache.json";
+    const string LegacySessionFolderName = "session";
+    const string ChildrenFileName = "children.json";
+    const string TorLockFileName = "lock";
+    const string TorCookieFileName = "control_auth_cookie";
+    const string TempExtension = ".tmp";
+    const string MigrationTempSuffix = ".migration.tmp";
+
+    /// <summary>
+    /// Copies legacy language files, persistent Tor state, bridge cache, and child-process records,
+    /// then atomically moves the legacy <c>settings.json</c> last so interrupted runs remain retryable.
+    /// </summary>
     public static void Run()
     {
-        var legacySettings = Path.Combine(AppPaths.LegacyRoot, "settings.json");
-        if (File.Exists(AppPaths.SettingsFile) || !File.Exists(legacySettings))
+        string legacySettingsPath = Path.Combine(AppPaths.LegacyRoot, SettingsFileName);
+        if (File.Exists(AppPaths.SettingsFile) || !File.Exists(legacySettingsPath))
         {
             return;
         }
@@ -16,97 +33,101 @@ public static class PortableDataMigration
         try
         {
             Log($"Migrating legacy user data from {AppPaths.LegacyRoot} to {AppPaths.UserData}", isRun: IsLogEnabled);
-            // Settings are copied last: an interrupted import remains eligible for a complete retry.
-            foreach (var file in Directory.EnumerateFiles(AppPaths.LegacyRoot, "lang.*.xml"))
-            {
-                CopyFile(file, Path.Combine(AppPaths.UserData, Path.GetFileName(file)));
-            }
-            CopyTree(Path.Combine(AppPaths.LegacyRoot, "tor-data"), AppPaths.TorData);
-            CopyFile(Path.Combine(AppPaths.LegacyRoot, "bridges-cache.json"), AppPaths.BridgesCacheFile);
-            CopyFile(Path.Combine(AppPaths.LegacyRoot, "session", "children.json"), AppPaths.ChildProcessFile);
 
-            Directory.CreateDirectory(AppPaths.UserData);
-            var tempSettings = AppPaths.SettingsFile + ".migration.tmp";
-            try
+            foreach (string languageFile in Directory.EnumerateFiles(AppPaths.LegacyRoot, LanguagePattern))
             {
-                ExecuteResiliently(() =>
-                {
-                    if (!File.Exists(AppPaths.SettingsFile))
-                    {
-                        File.Copy(legacySettings, tempSettings, overwrite: true);
-                        File.Move(tempSettings, AppPaths.SettingsFile, overwrite: false);
-                    }
-
-                    if (File.Exists(legacySettings))
-                    {
-                        File.Delete(legacySettings);
-                    }
-
-                    return true;
-                }, static error => error is IOException or UnauthorizedAccessException);
+                TransferFileIfDestinationMissing(
+                    languageFile,
+                    Path.Combine(AppPaths.UserData, Path.GetFileName(languageFile)),
+                    deleteSourceAfterMove: false);
             }
-            finally
-            {
-                try { if (File.Exists(tempSettings)) File.Delete(tempSettings); } catch { }
-            }
+
+            CopyPersistentTorTree(Path.Combine(AppPaths.LegacyRoot, TorDataFolderName), AppPaths.TorData);
+            TransferFileIfDestinationMissing(
+                Path.Combine(AppPaths.LegacyRoot, BridgesCacheFileName),
+                AppPaths.BridgesCacheFile,
+                deleteSourceAfterMove: false);
+            TransferFileIfDestinationMissing(
+                Path.Combine(AppPaths.LegacyRoot, LegacySessionFolderName, ChildrenFileName),
+                AppPaths.ChildProcessFile,
+                deleteSourceAfterMove: false);
+
+            TransferFileIfDestinationMissing(legacySettingsPath, AppPaths.SettingsFile, deleteSourceAfterMove: true, throwOnFailure: true);
             Log("Portable settings migration finished without retaining another settings document", isRun: IsLogEnabled);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Legacy portable data migration encountered an error; continuing startup safely", ex, isRun: IsLogEnabled);
+            Log("Legacy portable data migration encountered an error; continuing startup safely", exception, isRun: IsLogEnabled);
         }
     }
 
-    /// <summary>Copies a present legacy file only when the destination does not already exist.</summary>
-    static void CopyFile(string source, string destination)
+    /// <summary>Copies a legacy file via a sibling temporary file only when <paramref name="destination"/> does not yet exist.</summary>
+    static void TransferFileIfDestinationMissing(
+        string source,
+        string destination,
+        bool deleteSourceAfterMove,
+        bool throwOnFailure = false)
     {
-        if (!File.Exists(source) || File.Exists(destination))
+        if (!File.Exists(source) || (File.Exists(destination) && !deleteSourceAfterMove))
         {
             return;
         }
 
+        string tempDestination = destination + MigrationTempSuffix;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            var temp = destination + ".migration.tmp";
-            try
+            ExecuteResiliently(() =>
             {
-                ExecuteResiliently(() =>
+                if (!File.Exists(destination))
                 {
-                    File.Copy(source, temp, overwrite: true);
-                    File.Move(temp, destination);
-                    return true;
-                }, static error => error is IOException or UnauthorizedAccessException);
-            }
-            finally
-            {
-                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
-            }
+                    File.Copy(source, tempDestination, overwrite: true);
+                    File.Move(tempDestination, destination, overwrite: false);
+                }
+
+                if (deleteSourceAfterMove && File.Exists(source))
+                {
+                    File.Delete(source);
+                }
+
+                return true;
+            }, AtomicFile.IsSharingOrAccessCollision);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log($"Skipping legacy file '{source}' during migration ({ex.GetType().Name})", isRun: IsLogEnabled);
+            if (throwOnFailure)
+            {
+                throw;
+            }
+
+            Log($"Skipping legacy file '{source}' during migration ({exception.GetType().Name})", isRun: IsLogEnabled);
+        }
+        finally
+        {
+            AtomicFile.TryDeleteTempFile(tempDestination);
         }
     }
 
-    /// <summary>Copies persistent Tor state while skipping transient lock/cookie files and preserving already imported files.</summary>
-    static void CopyTree(string source, string destination)
+    /// <summary>Copies persistent Tor guard state while skipping transient lock, cookie, and temporary files.</summary>
+    static void CopyPersistentTorTree(string sourceDirectory, string destinationDirectory)
     {
-        if (!Directory.Exists(source))
+        if (!Directory.Exists(sourceDirectory))
         {
             return;
         }
-        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+
+        foreach (string file in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories))
         {
-            var name = Path.GetFileName(file);
-            if (name.Equals("lock", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("control_auth_cookie", StringComparison.OrdinalIgnoreCase) ||
-                name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+            string fileName = Path.GetFileName(file);
+            if (fileName.Equals(TorLockFileName, StringComparison.OrdinalIgnoreCase) ||
+                fileName.Equals(TorCookieFileName, StringComparison.OrdinalIgnoreCase) ||
+                fileName.EndsWith(TempExtension, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            CopyFile(file, Path.Combine(destination, Path.GetRelativePath(source, file)));
+            string destinationPath = Path.Combine(destinationDirectory, Path.GetRelativePath(sourceDirectory, file));
+            TransferFileIfDestinationMissing(file, destinationPath, deleteSourceAfterMove: false);
         }
     }
 }

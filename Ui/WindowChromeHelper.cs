@@ -1,102 +1,94 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using TorVpnForWindows.Core;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.Graphics.Dwm;
+using Windows.Win32.System.Com;
+using Windows.Win32.UI.Shell;
 
 namespace TorVpnForWindows.Ui;
 
 /// <summary>
-/// Paints the title bar to match the dark window content. Without this the window has a light title
-/// bar sitting on top of a dark body whenever Windows is in light mode.
+/// Applies dark Windows title-bar chrome via DWM and creates Windows <c>.lnk</c> profile shortcuts
+/// through generated <c>CsWin32</c> Shell COM interfaces.
 /// </summary>
-public static partial class WindowChromeHelper
+public static class WindowChromeHelper
 {
     const bool IsLogEnabled = true;
-    private const int DwmwaUseImmersiveDarkMode = 20;
-    private const int DwmwaUseImmersiveDarkModeBefore20H1 = 19;
+    const DWMWINDOWATTRIBUTE DarkModeBefore20H1 = (DWMWINDOWATTRIBUTE)19;
+    const string PendingShortcutSuffix = ".pending";
 
-    /// <summary>Creates a shortcut through Windows' typed shell interface without scripting or dynamic properties.</summary>
+    /// <summary>Creates or atomically replaces a Windows <c>.lnk</c> shell shortcut targeting <paramref name="executable"/>.</summary>
+    /// <param name="destination">Target <c>.lnk</c> file path.</param>
+    /// <param name="executable">Full path to the target executable.</param>
+    /// <param name="arguments">Command-line arguments passed when launching the shortcut.</param>
     public static void CreateShortcut(string destination, string executable, string arguments)
     {
-        var link = (IShellLinkW)(object)new ShellLinkObject();
+        var shellLink = (IShellLinkW)new ShellLink();
         try
         {
-            link.SetPath(executable);
-            link.SetArguments(arguments);
-            link.SetWorkingDirectory(Path.GetDirectoryName(executable)!);
-            link.SetIconLocation(executable, 0);
+            shellLink.SetPath(executable);
+            shellLink.SetArguments(arguments);
+            shellLink.SetWorkingDirectory(Path.GetDirectoryName(executable)!);
+            shellLink.SetIconLocation(executable, 0);
+
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            string temporary = destination + ".pending";
+            string temporaryPath = destination + PendingShortcutSuffix;
             try
             {
-                Resilience.ExecuteResiliently(() =>
+                ExecuteResiliently(() =>
                 {
-                    AtomicFile.ClearReadOnlyIfPresent(temporary);
-                    ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(temporary, true);
+                    AtomicFile.ClearReadOnlyIfPresent(temporaryPath);
+                    ((IPersistFile)shellLink).Save(temporaryPath, true);
                     AtomicFile.ClearReadOnlyIfPresent(destination);
-                    File.Move(temporary, destination, overwrite: true);
+                    File.Move(temporaryPath, destination, overwrite: true);
                     return true;
                 }, AtomicFile.IsSharingOrAccessCollision);
             }
             finally
             {
-                AtomicFile.TryDeleteTempFile(temporary);
+                AtomicFile.TryDeleteTempFile(temporaryPath);
             }
         }
-        finally { Marshal.FinalReleaseComObject(link); }
+        finally
+        {
+            Marshal.FinalReleaseComObject(shellLink);
+        }
     }
 
-    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
-    sealed class ShellLinkObject { }
-
-    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IShellLinkW
-    {
-        void GetPath([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder path, int length, nint findData, uint flags);
-        void GetIdList(out nint list);
-        void SetIdList(nint list);
-        void GetDescription([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder description, int length);
-        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string description);
-        void GetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder directory, int length);
-        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
-        void GetArguments([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder arguments, int length);
-        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
-        void GetHotKey(out short hotKey);
-        void SetHotKey(short hotKey);
-        void GetShowCommand(out int command);
-        void SetShowCommand(int command);
-        void GetIconLocation([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder icon, int length, out int index);
-        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string icon, int index);
-        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
-        void Resolve(nint window, uint flags);
-        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
-    }
-
-    public static void UseDarkTitleBar(Window window)
+    /// <summary>Requests Windows DWM dark title-bar chrome on <paramref name="window"/>.</summary>
+    /// <param name="window">Loaded WPF window whose native handle has been initialized.</param>
+    public static unsafe void UseDarkTitleBar(Window window)
     {
         try
         {
-            var handle = new WindowInteropHelper(window).Handle;
+            nint handle = new WindowInteropHelper(window).Handle;
             if (handle == nint.Zero)
             {
                 return;
             }
 
-            var enabled = 1;
+            int enabled = 1;
+            var windowHandle = new HWND(handle);
+            HRESULT result = PInvoke.DwmSetWindowAttribute(
+                windowHandle,
+                DWMWINDOWATTRIBUTE.DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &enabled,
+                sizeof(int));
 
-            // The attribute number changed during Windows 10; try the current one and fall back.
-            if (DwmSetWindowAttribute(handle, DwmwaUseImmersiveDarkMode, ref enabled, sizeof(int)) != 0)
+            if (result.Failed)
             {
-                DwmSetWindowAttribute(handle, DwmwaUseImmersiveDarkModeBefore20H1, ref enabled, sizeof(int));
+                _ = PInvoke.DwmSetWindowAttribute(
+                    windowHandle,
+                    DarkModeBefore20H1,
+                    &enabled,
+                    sizeof(int));
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            // Purely cosmetic; a light title bar is not worth failing startup over.
-            Log("Could not switch the title bar to dark", ex, isRun: IsLogEnabled);
+            Log("Could not switch the title bar to dark", exception, isRun: IsLogEnabled);
         }
     }
-
-    [LibraryImport("dwmapi.dll")]
-    private static partial int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
 }

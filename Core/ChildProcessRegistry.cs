@@ -1,146 +1,149 @@
-using System.Diagnostics;
-using System.Text.Json;
-
 namespace TorVpnForWindows.Core;
 
 /// <summary>
-/// Records the child processes a session started, so a run that ended without cleaning up can be
-/// tidied by the next one.
-///
-/// Matching on the executable path alone is not good enough now that the binaries can come from
-/// PATH: a system-wide tor.exe could just as easily belong to Tor Browser, and killing that would
-/// be a rude surprise. Each entry therefore carries the process identifier together with its exact
-/// start time, and both have to match before anything is terminated.
+/// Persists the PID, process name, and exact start timestamp of every spawned helper process so a
+/// subsequent launch can terminate leftovers without ever touching external Tor Browser or Scoop processes.
 /// </summary>
+[ShowInUISection(AdvancedSection.ProcessesAndLogging, Order = 31)]
 public static class ChildProcessRegistry
 {
     const bool IsLogEnabled = true;
+    const string LyrebirdProcessName = "lyrebird";
+    const string StagedLinkPrefix = "dir_";
+    const string StagedBinaryPrefix = "bin_";
+    const int MinKillWaitMilliseconds = 100;
+    const int MaxKillWaitMilliseconds = 60000;
 
+    /// <summary>Maximum time waited per leftover helper process after issuing a tree kill.</summary>
     [ShowInUI(Min = 0.5, Max = 30, Order = 1)]
     public static TimeSpan LeftoverKillTimeout = TimeSpan.FromSeconds(3);
-    private sealed record Entry(int Id, string Name, long StartTicks);
 
-    private static readonly Lock Gate = new();
-    private static readonly List<Entry> Current = [];
+    static readonly Lock Gate = new();
+    static readonly List<ProcessRecord> CurrentRecords = [];
+    static readonly JsonSerializerOptions SerializerOptions = new() { WriteIndented = true };
 
-    private static readonly JsonSerializerOptions SerializerOptions = new() { WriteIndented = true };
-
+    /// <summary>Records a newly launched child process in memory and atomically persists <c>children.json</c>.</summary>
+    /// <param name="process">Started child process to track.</param>
     public static void Track(Process process)
     {
         try
         {
-            var entry = new Entry(process.Id, process.ProcessName, process.StartTime.Ticks);
-
+            var record = new ProcessRecord(process.Id, process.ProcessName, process.StartTime.Ticks);
             lock (Gate)
             {
-                Current.RemoveAll(e => e.Id == entry.Id);
-                Current.Add(entry);
+                CurrentRecords.RemoveAll(existing => existing.Id == record.Id);
+                CurrentRecords.Add(record);
                 Persist();
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not record a child process", ex, isRun: IsLogEnabled);
+            Log("Could not record a child process", exception, isRun: IsLogEnabled);
         }
     }
 
+    /// <summary>Removes a stopped child process from the active registry and updates <c>children.json</c>.</summary>
+    /// <param name="processId">OS process identifier to forget.</param>
     public static void Forget(int processId)
     {
         try
         {
             lock (Gate)
             {
-                Current.RemoveAll(e => e.Id == processId);
+                CurrentRecords.RemoveAll(existing => existing.Id == processId);
                 Persist();
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not remove a child process record", ex, isRun: IsLogEnabled);
+            Log("Could not remove a child process record", exception, isRun: IsLogEnabled);
         }
     }
 
+    /// <summary>Clears all tracked child process records after clean session teardown.</summary>
     public static void Clear()
     {
         try
         {
             lock (Gate)
             {
-                Current.Clear();
+                CurrentRecords.Clear();
                 Persist();
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not clear the child process records", ex, isRun: IsLogEnabled);
+            Log("Could not clear the child process records", exception, isRun: IsLogEnabled);
         }
     }
 
     /// <summary>
-    /// Terminates any process still running from a previous session. Called before connecting, so
-    /// an abandoned tunnel cannot fight the new one over the default route.
+    /// Terminates any helper processes left running from an earlier uncleaned session, sweeps orphaned
+    /// binaries executing out of this installation's own <c>AppData\Tools</c> or staged PT roots, and
+    /// removes stale staged pluggable-transport directories.
     /// </summary>
     public static void KillLeftovers()
     {
+        int killTimeoutMs = (int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, MinKillWaitMilliseconds, MaxKillWaitMilliseconds);
+
         if (File.Exists(AppPaths.ChildProcessFile))
         {
-            List<Entry>? entries = null;
-            var readSucceeded = false;
+            List<ProcessRecord>? records = null;
+            bool readSucceeded = false;
 
             try
             {
-                var json = ExecuteResiliently(
-                    () => File.ReadAllText(AppPaths.ChildProcessFile),
-                    static error => error is IOException && (error.HResult & 0xFFFF) is 32 or 33);
-                entries = JsonSerializer.Deserialize<List<Entry>>(json, SerializerOptions) ?? [];
+                string json = ExecuteResiliently(
+                    static () => File.ReadAllText(AppPaths.ChildProcessFile),
+                    AtomicFile.IsSharingViolation);
+                records = JsonSerializer.Deserialize<List<ProcessRecord>>(json, SerializerOptions) ?? [];
                 readSucceeded = true;
             }
-            catch (JsonException jsonEx)
+            catch (JsonException jsonException)
             {
-                Log("Child process records were malformed; clearing corrupt record file", jsonEx, isRun: IsLogEnabled);
+                Log("Child process records were malformed; clearing corrupt record file", jsonException, isRun: IsLogEnabled);
                 readSucceeded = true;
-                entries = [];
+                records = [];
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log("Could not read the child process records", ex, isRun: IsLogEnabled);
+                Log("Could not read the child process records", exception, isRun: IsLogEnabled);
             }
 
-            if (entries is not null)
+            if (records is not null)
             {
-                var remainingAlive = new List<Entry>();
-                foreach (var entry in entries)
+                List<ProcessRecord> remainingAlive = [];
+                foreach (ProcessRecord? record in records)
                 {
-                    if (entry is null) continue;
+                    if (record is null)
+                    {
+                        continue;
+                    }
+
                     try
                     {
-                        using var process = Process.GetProcessById(entry.Id);
-
-                        if (!string.Equals(process.ProcessName, entry.Name, StringComparison.OrdinalIgnoreCase))
+                        using Process process = Process.GetProcessById(record.Id);
+                        if (!string.Equals(process.ProcessName, record.Name, StringComparison.OrdinalIgnoreCase) ||
+                            process.StartTime.Ticks != record.StartTicks)
                         {
-                            continue; // The identifier was reused by something else.
+                            continue;
                         }
 
-                        if (process.StartTime.Ticks != entry.StartTicks)
-                        {
-                            continue; // Same name, different process.
-                        }
-
-                        Log($"Stopping {entry.Name} (PID {entry.Id}) left behind by a previous run", isRun: IsLogEnabled);
+                        Log($"Stopping {record.Name} (PID {record.Id}) left behind by a previous run", isRun: IsLogEnabled);
                         process.Kill(entireProcessTree: true);
-                        if (!process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 100, 60000)))
+                        if (!process.WaitForExit(killTimeoutMs))
                         {
-                            remainingAlive.Add(entry);
+                            remainingAlive.Add(record);
                         }
                     }
-                    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                    catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
                     {
-                        // The process is already gone, which is the normal case.
+                        // Process already exited.
                     }
-                    catch (Exception ex)
+                    catch (Exception exception)
                     {
-                        Log($"Could not stop the leftover process {entry.Id}", ex, isRun: IsLogEnabled);
-                        remainingAlive.Add(entry);
+                        Log($"Could not stop the leftover process {record.Id}", exception, isRun: IsLogEnabled);
+                        remainingAlive.Add(record);
                     }
                 }
 
@@ -148,68 +151,84 @@ public static class ChildProcessRegistry
                 {
                     lock (Gate)
                     {
-                        Current.Clear();
-                        Current.AddRange(remainingAlive);
+                        CurrentRecords.Clear();
+                        CurrentRecords.AddRange(remainingAlive);
                         Persist();
                     }
                 }
             }
         }
 
-        // Also sweep any orphaned process executing from THIS installation's own AppData\Tools
-        // directory (never touching external Scoop or Tor Browser binaries), in case a hard power
-        // loss or crash stranded a bundled helper holding tor-data\lock or the Wintun adapter.
-        foreach (var path in AppPaths.StagedPtRoots)
+        KillOrphanedBundledHelpers(killTimeoutMs);
+
+        foreach (string stagingRoot in AppPaths.StagedPtRoots)
         {
-            SweepStagedTransportArtifacts(path);
+            SweepStagedTransportArtifacts(stagingRoot);
         }
     }
 
-    private static void KillOrphanedBundledHelpers()
+    /// <summary>
+    /// Terminates orphaned helper processes whose image path resolves inside this portable installation's
+    /// own <c>AppData\Tools</c> or space-free PT staging folders, never touching external installations.
+    /// </summary>
+    static void KillOrphanedBundledHelpers(int killTimeoutMs)
     {
         (string ProcessName, string BundledPath)[] targets =
         [
             ("sing-box", AppPaths.BundledSingBoxExe),
             ("tor", AppPaths.BundledTorExe),
-            ("lyrebird", AppPaths.BundledLyrebirdExe)
+            (LyrebirdProcessName, AppPaths.BundledLyrebirdExe)
         ];
 
-        var stagedPtPrefixes = AppPaths.StagedPtRoots
+        string[] stagedPrefixes = AppPaths.StagedPtRoots
             .Where(static root => !string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
             .SelectMany(static root =>
             {
-                var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
-                var shortForm = ExecutablePaths.ShortFormOf(root);
-                return !string.IsNullOrWhiteSpace(shortForm)
-                    ? new[] { full, Path.TrimEndingDirectorySeparator(Path.GetFullPath(shortForm)) + Path.DirectorySeparatorChar }
-                    : [full];
+                string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
+                string? shortRoot = ExecutablePaths.ShortFormOf(root);
+                return !string.IsNullOrWhiteSpace(shortRoot)
+                    ? new[] { fullRoot, Path.TrimEndingDirectorySeparator(Path.GetFullPath(shortRoot)) + Path.DirectorySeparatorChar }
+                    : [fullRoot];
             })
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-        foreach (var (processName, bundledPath) in targets)
+        int currentProcessId = Environment.ProcessId;
+        HashSet<int> trackedProcessIds;
+        lock (Gate)
         {
-            var bundledExists = File.Exists(bundledPath);
-            var checkStagedPt = processName.Equals("lyrebird", StringComparison.OrdinalIgnoreCase) && stagedPtPrefixes.Length > 0;
-            if (!bundledExists && !checkStagedPt)
+            trackedProcessIds = CurrentRecords.Select(static record => record.Id).ToHashSet();
+        }
+
+        foreach ((string processName, string bundledPath) in targets)
+        {
+            bool bundledExists = File.Exists(bundledPath);
+            bool checkStagedTransport = processName.Equals(LyrebirdProcessName, StringComparison.OrdinalIgnoreCase) &&
+                                        stagedPrefixes.Length > 0;
+            if (!bundledExists && !checkStagedTransport)
             {
                 continue;
             }
 
-            Process[] running;
+            Process[] runningProcesses;
             try
             {
-                running = Process.GetProcessesByName(processName);
+                runningProcesses = Process.GetProcessesByName(processName);
             }
             catch
             {
                 continue;
             }
 
-            foreach (var process in running)
+            foreach (Process process in runningProcesses)
             {
                 try
                 {
+                    if (process.Id == currentProcessId || trackedProcessIds.Contains(process.Id))
+                    {
+                        continue;
+                    }
+
                     string? imagePath = ExecutablePaths.ImagePathOfProcess(process.Id);
                     if (string.IsNullOrEmpty(imagePath))
                     {
@@ -219,7 +238,7 @@ public static class ChildProcessRegistry
                         }
                         catch
                         {
-                            // System or protected process we do not own.
+                            // Protected or cross-session process not owned by this installation.
                         }
                     }
 
@@ -228,22 +247,26 @@ public static class ChildProcessRegistry
                         continue;
                     }
 
-                    var fullImagePath = Path.GetFullPath(imagePath);
-                    var matchesBundled = bundledExists && ExecutablePaths.SameFile(imagePath, bundledPath);
-                    var matchesStagedPt = checkStagedPt &&
-                        stagedPtPrefixes.Any(prefix => fullImagePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-                    if (!matchesBundled && !matchesStagedPt)
+                    string fullImagePath = Path.GetFullPath(imagePath);
+                    bool matchesBundled = bundledExists && ExecutablePaths.SameFile(imagePath, bundledPath);
+                    bool matchesStaged = checkStagedTransport &&
+                        stagedPrefixes.Any(prefix => fullImagePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                    if (!matchesBundled && !matchesStaged)
                     {
                         continue;
                     }
 
                     Log($"Stopping orphaned bundled helper {processName} (PID {process.Id}) at {imagePath}", isRun: IsLogEnabled);
                     process.Kill(entireProcessTree: true);
-                    process.WaitForExit((int)Math.Clamp(LeftoverKillTimeout.TotalMilliseconds, 500, 30000));
+                    process.WaitForExit(killTimeoutMs);
                 }
-                catch (Exception ex)
+                catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
                 {
-                    Log($"Could not stop orphaned bundled helper {processName}", ex, isRun: IsLogEnabled);
+                    // Exited concurrently during inspection.
+                }
+                catch (Exception exception)
+                {
+                    Log($"Could not stop orphaned bundled helper {processName}", exception, isRun: IsLogEnabled);
                 }
                 finally
                 {
@@ -253,22 +276,21 @@ public static class ChildProcessRegistry
         }
     }
 
-    private static void SweepStagedTransportArtifacts(string? root)
+    /// <summary>Removes stale <c>dir_*</c> symlink and <c>bin_*</c> copy directories under a PT staging root.</summary>
+    static void SweepStagedTransportArtifacts(string? stagingRoot)
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(root) ||
-                string.Equals(Path.GetFullPath(root), Path.GetFullPath(AppPaths.PtStagingDir), StringComparison.OrdinalIgnoreCase) ||
-                !Directory.Exists(root))
+            if (string.IsNullOrWhiteSpace(stagingRoot) || !Directory.Exists(stagingRoot))
             {
                 return;
             }
 
-            foreach (var entry in Directory.GetDirectories(root))
+            foreach (string entry in Directory.GetDirectories(stagingRoot))
             {
-                var name = Path.GetFileName(entry);
-                if (!name.StartsWith("dir_", StringComparison.OrdinalIgnoreCase) &&
-                    !name.StartsWith("bin_", StringComparison.OrdinalIgnoreCase))
+                string directoryName = Path.GetFileName(entry);
+                if (!directoryName.StartsWith(StagedLinkPrefix, StringComparison.OrdinalIgnoreCase) &&
+                    !directoryName.StartsWith(StagedBinaryPrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -286,25 +308,28 @@ public static class ChildProcessRegistry
                 }
                 catch
                 {
-                    // Active or locked file; next startup sweep cleans it.
+                    // Locked by an active handle; the next pre-connect sweep cleans it.
                 }
             }
         }
         catch
         {
-            // Non-critical temporary staging sweep.
+            // Non-critical temporary staging cleanup.
         }
     }
 
-    private static void Persist()
+    /// <summary>Atomically writes <see cref="CurrentRecords"/> to <see cref="AppPaths.ChildProcessFile"/>.</summary>
+    static void Persist()
     {
         try
         {
-            AtomicFile.WriteAllText(AppPaths.ChildProcessFile, JsonSerializer.Serialize(Current, SerializerOptions));
+            AtomicFile.WriteAllText(AppPaths.ChildProcessFile, JsonSerializer.Serialize(CurrentRecords, SerializerOptions));
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not persist the child process records", ex, isRun: IsLogEnabled);
+            Log("Could not persist the child process records", exception, isRun: IsLogEnabled);
         }
     }
+
+    sealed record ProcessRecord(int Id, string Name, long StartTicks);
 }

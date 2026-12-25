@@ -1,18 +1,49 @@
-using System.Text;
+using Windows.Win32.Foundation;
 
 namespace TorVpnForWindows.Core;
 
 /// <summary>
-/// Single source of truth for resilient, atomic file replacement (<c>&lt;target&gt;.tmp</c> -&gt; <c>File.Move</c>)
-/// with optional write-through disk flushing and automatic temporary-file cleanup.
+/// Performs resilient atomic file replacement (<c>&lt;target&gt;.tmp</c> followed by <see cref="File.Move(string, string, bool)"/>)
+/// with optional write-through disk flushing, read-only attribute clearing, and guaranteed temporary file cleanup.
 /// </summary>
 public static class AtomicFile
 {
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    const bool IsLogEnabled = true;
+    const int DefaultStreamBufferBytes = 4096;
+    const string TempFileSuffix = ".tmp";
+    const int Win32ErrorCodeMask = 0xFFFF;
 
-    public static bool IsSharingOrAccessCollision(Exception ex) =>
-        ex is IOException or UnauthorizedAccessException;
+    static readonly UTF8Encoding Utf8WithoutBom = new(encoderShouldEmitUTF8Identifier: false);
 
+    /// <summary>
+    /// Checks whether <paramref name="exception"/> is a transient Win32 sharing or byte-range lock violation
+    /// (<see cref="WIN32_ERROR.ERROR_SHARING_VIOLATION"/> or <see cref="WIN32_ERROR.ERROR_LOCK_VIOLATION"/>).
+    /// </summary>
+    /// <param name="exception">Failed file operation exception.</param>
+    /// <returns><c>true</c> when retrying after a short backoff can succeed once the external handle closes.</returns>
+    public static bool IsSharingViolation(Exception exception)
+    {
+        if (exception is not IOException)
+        {
+            return false;
+        }
+
+        uint win32Code = (uint)(exception.HResult & Win32ErrorCodeMask);
+        return win32Code == (uint)WIN32_ERROR.ERROR_SHARING_VIOLATION ||
+               win32Code == (uint)WIN32_ERROR.ERROR_LOCK_VIOLATION;
+    }
+
+    /// <summary>
+    /// Checks whether <paramref name="exception"/> is a file-sharing or real-time antivirus access collision
+    /// eligible for bounded retry during atomic file replacement.
+    /// </summary>
+    /// <param name="exception">Failed file operation exception.</param>
+    /// <returns><c>true</c> for <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/>.</returns>
+    public static bool IsSharingOrAccessCollision(Exception exception) =>
+        exception is IOException or UnauthorizedAccessException;
+
+    /// <summary>Clears the <see cref="FileAttributes.ReadOnly"/> flag on <paramref name="path"/> when the file exists.</summary>
+    /// <param name="path">Target file path to make writable before replacement or removal.</param>
     public static void ClearReadOnlyIfPresent(string path)
     {
         try
@@ -22,7 +53,7 @@ public static class AtomicFile
                 return;
             }
 
-            var attributes = File.GetAttributes(path);
+            FileAttributes attributes = File.GetAttributes(path);
             if ((attributes & FileAttributes.ReadOnly) != 0)
             {
                 File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
@@ -30,43 +61,58 @@ public static class AtomicFile
         }
         catch
         {
-            // Subsequent write or move surfaces any real permission failure.
+            // Any genuine permission denial surfaces deterministically on the subsequent write or move.
         }
     }
 
+    /// <summary>Atomically writes <paramref name="content"/> to <paramref name="path"/> using UTF-8 without BOM by default.</summary>
+    /// <param name="path">Destination file path.</param>
+    /// <param name="content">Complete text payload to persist.</param>
+    /// <param name="encoding">Optional text encoding; defaults to UTF-8 without BOM.</param>
+    /// <param name="writeThrough">Whether to bypass OS write caching and flush directly to physical storage.</param>
     public static void WriteAllText(string path, string content, Encoding? encoding = null, bool writeThrough = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(content);
 
-        var activeEncoding = encoding ?? Utf8NoBom;
-        var byteCount = activeEncoding.GetByteCount(content);
-        var bytes = new byte[byteCount];
+        Encoding activeEncoding = encoding ?? Utf8WithoutBom;
+        int byteCount = activeEncoding.GetByteCount(content);
+        byte[] bytes = new byte[byteCount];
         activeEncoding.GetBytes(content, bytes);
         WriteAllBytes(path, bytes, writeThrough);
     }
 
+    /// <summary>Atomically writes <paramref name="bytes"/> to <paramref name="path"/> via a sibling temporary file.</summary>
+    /// <param name="path">Destination file path.</param>
+    /// <param name="bytes">Complete binary payload to persist.</param>
+    /// <param name="writeThrough">Whether to open with <see cref="FileOptions.WriteThrough"/> and flush to physical disk.</param>
     public static void WriteAllBytes(string path, ReadOnlySpan<byte> bytes, bool writeThrough = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
-        var fullPath = Path.GetFullPath(path);
-        var directory = Path.GetDirectoryName(fullPath);
+        string fullPath = Path.GetFullPath(path);
+        string? directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
             Directory.CreateDirectory(directory);
         }
 
-        var tempPath = fullPath + ".tmp";
-        var buffer = bytes.ToArray();
-        var options = writeThrough ? FileOptions.WriteThrough : FileOptions.None;
+        string tempPath = fullPath + TempFileSuffix;
+        byte[] buffer = bytes.ToArray();
+        FileOptions options = writeThrough ? FileOptions.WriteThrough : FileOptions.None;
 
         try
         {
-            Resilience.ExecuteResiliently(() =>
+            ExecuteResiliently(() =>
             {
                 ClearReadOnlyIfPresent(tempPath);
-                using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 4096, options))
+                using (var stream = new FileStream(
+                    tempPath,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    DefaultStreamBufferBytes,
+                    options))
                 {
                     stream.Write(buffer, 0, buffer.Length);
                     stream.Flush(flushToDisk: writeThrough);
@@ -75,7 +121,7 @@ public static class AtomicFile
                 ClearReadOnlyIfPresent(fullPath);
                 File.Move(tempPath, fullPath, overwrite: true);
                 return true;
-            }, ex => !Directory.Exists(tempPath) && IsSharingOrAccessCollision(ex));
+            }, exception => !Directory.Exists(tempPath) && IsSharingOrAccessCollision(exception));
         }
         finally
         {
@@ -83,6 +129,8 @@ public static class AtomicFile
         }
     }
 
+    /// <summary>Deletes a temporary staging file on a best-effort basis without masking prior exceptions.</summary>
+    /// <param name="tempPath">Temporary file path to remove if still present.</param>
     public static void TryDeleteTempFile(string tempPath)
     {
         try
@@ -93,9 +141,9 @@ public static class AtomicFile
                 File.Delete(tempPath);
             }
         }
-        catch
+        catch (Exception exception)
         {
-            // Best-effort cleanup of partial temporary file.
+            Log($"Temporary staging file cleanup skipped for '{tempPath}' ({exception.GetType().Name})", isRun: IsLogEnabled);
         }
     }
 }

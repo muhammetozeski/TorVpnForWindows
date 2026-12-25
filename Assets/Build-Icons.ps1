@@ -30,9 +30,9 @@ $states = 'disconnected', 'connecting', 'connected'
 $size = 256
 
 foreach ($state in $states) {
-    $source = Get-ChildItem -Path $AssetsDir -Filter "raw-$state.*" -File |
-        Where-Object { $_.Extension -in '.jpg', '.png' } |
-        Select-Object -First 1
+    $candidates = @(Get-ChildItem -Path $AssetsDir -Filter "raw-$state.*" -File |
+        Where-Object { $_.Extension -in '.jpg', '.png' })
+    $source = if ($candidates.Count -gt 0) { $candidates[0] } else { $null }
 
     if (-not $source) {
         throw "Artwork for '$state' was not found in $AssetsDir (expected raw-$state.jpg or .png)."

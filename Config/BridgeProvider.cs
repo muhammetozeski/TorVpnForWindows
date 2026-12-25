@@ -1,28 +1,46 @@
-using System.Text.Json;
-using System.Text.Json.Serialization;
+using Polly.Timeout;
 using TorVpnForWindows.Core;
 
 namespace TorVpnForWindows.Config;
 
+/// <summary>Identifies where a resolved set of Tor bridge lines originated.</summary>
 public enum BridgeOrigin
 {
-    /// <summary>Fetched from the Tor Project during this session.</summary>
+    /// <summary>Fetched from the Tor Project Moat endpoint during this session.</summary>
     Live,
 
-    /// <summary>Read from a previous fetch stored on disk.</summary>
+    /// <summary>Loaded from the portable Moat bridge cache on disk.</summary>
     Cached,
 
-    /// <summary>The list compiled into this build, used when the Tor Project cannot be reached.</summary>
+    /// <summary>Loaded from the compiled-in <see cref="BuiltInBridges"/> snapshot.</summary>
     Embedded,
 
-    /// <summary>Lines the user pasted in themselves.</summary>
+    /// <summary>Supplied explicitly by the user in custom bridge lines.</summary>
     User
 }
 
+/// <summary>Describes one timed stage inside a profile's bridge execution plan.</summary>
+/// <param name="Mode">Bridge transport mode attempted in this stage.</param>
+/// <param name="Timeout">Active connection time budget before advancing.</param>
+/// <param name="IsPrimary">Whether this stage represents the user's primary selection.</param>
+/// <param name="StepNumber">One-based index of this stage in the plan.</param>
+/// <param name="TotalSteps">Total number of stages in the plan.</param>
 public sealed record BridgeStage(BridgeMode Mode, TimeSpan Timeout, bool IsPrimary, int StepNumber, int TotalSteps);
 
-public sealed record BridgePlan(IReadOnlyList<BridgeStage> Stages, BridgeFallbackEndAction EndAction, BridgeMode? TerminalStayMode);
+/// <summary>Ordered execution plan and terminal action computed for a profile's bridge configuration.</summary>
+/// <param name="Stages">Ordered stages attempted sequentially.</param>
+/// <param name="EndAction">Action taken once every stage expires.</param>
+/// <param name="TerminalStayMode">Bridge mode held indefinitely for stay end-actions, or <c>null</c> for restarts.</param>
+public sealed record BridgePlan(
+    IReadOnlyList<BridgeStage> Stages,
+    BridgeFallbackEndAction EndAction,
+    BridgeMode? TerminalStayMode);
 
+/// <summary>Resolved bridge lines together with their provenance and effective transport mode.</summary>
+/// <param name="Lines">Normalized bridge lines ready for DNS preparation and <c>torrc</c> output.</param>
+/// <param name="Origin">Provenance of <paramref name="Lines"/>.</param>
+/// <param name="FetchedAt">UTC timestamp of cached/live Moat data, or <c>null</c> for embedded/user lists.</param>
+/// <param name="EffectiveMode">Effective transport mode represented by <paramref name="Lines"/>.</param>
 public sealed record BridgeSet(
     IReadOnlyList<string> Lines,
     BridgeOrigin Origin,
@@ -30,62 +48,52 @@ public sealed record BridgeSet(
     BridgeMode EffectiveMode = BridgeMode.None);
 
 /// <summary>
-/// Supplies the bridge lines Tor should use.
-///
-/// The Tor Project publishes its built-in bridges at a stable endpoint, and those bridges are
-/// retired and replaced over time. Shipping a copy compiled into the application would mean the
-/// list ages with the release rather than with the network, so the current list is fetched and
-/// cached instead. The compiled-in copy is only the last resort, for the case where the endpoint
-/// itself is unreachable, which is exactly when someone needs bridges most.
-/// </summary>
-/// <summary>
 /// Thrown when <see cref="BridgeMode.Custom"/> is requested while the custom bridge list contains
-/// no bridge lines, allowing the supervisor to advance immediately to configured fallback stages.
+/// no usable bridge lines, allowing the supervisor to advance immediately to configured fallback stages.
 /// </summary>
+/// <param name="message">Diagnostic description of the missing custom bridge configuration.</param>
 public sealed class EmptyCustomBridgesException(string message) : InvalidOperationException(message);
 
+/// <summary>
+/// Builds conditional bridge fallback plans, resolves offline/cached/embedded bridge lines without
+/// touching the clearnet before Tor connects, and refreshes the Moat bridge cache exclusively over Tor SOCKS5.
+/// </summary>
+[ShowInUISection(AdvancedSection.TorAndBridges, Order = 12)]
 public static class BridgeProvider
 {
     const bool IsLogEnabled = true;
-    private const string BuiltinUrl = "https://bridges.torproject.org/moat/circumvention/builtin";
+    const string BuiltinUrl = "https://bridges.torproject.org/moat/circumvention/builtin";
+    const int CacheStaleMergeMultiplier = 3;
+    const int RefreshRetryCount = 1;
 
+    /// <summary>How long a cached Moat bridge list remains fresh before refreshing through Tor.</summary>
     [ShowInUI(nameof(TimeSpan.FromDays), Min = 0.1, Max = 90, Order = 1)]
     public static TimeSpan CacheLifetime = TimeSpan.FromDays(3);
 
+    /// <summary>Stage timeout applied when connecting directly without bridges.</summary>
     [ShowInUI(Min = 10, Max = 600, Order = 2)]
     public static TimeSpan DirectPlanTimeout = TimeSpan.FromSeconds(45);
 
+    /// <summary>SOCKS5 connect timeout when fetching built-in bridges through Tor.</summary>
     [ShowInUI(Min = 3, Max = 120, Order = 3)]
     public static TimeSpan RefreshConnectTimeout = TimeSpan.FromSeconds(15);
 
+    /// <summary>Per-attempt HTTP request timeout when fetching built-in bridges through Tor.</summary>
     [ShowInUI(Min = 5, Max = 300, Order = 4)]
     public static TimeSpan RefreshRequestTimeout = TimeSpan.FromSeconds(60);
 
-    private static string CacheFile => AppPaths.BridgesCacheFile;
-
-    private static readonly JsonSerializerOptions SerializerOptions = new()
+    static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
     /// <summary>
-    /// Resolves the bridge lines for the configured mode, without touching the network.
-    ///
-    /// This runs before Tor exists, so it must not make a connection of any kind. Asking
-    /// bridges.torproject.org for the list at this point would put that name into a plaintext DNS
-    /// query and into the SNI field of a TLS handshake, telling anyone watching the network that
-    /// Tor is about to be used. Hiding exactly that is the only reason to be using a bridge.
-    ///
-    /// The list is instead refreshed by <see cref="RefreshThroughTorAsync"/> once a connection
-    /// exists, and read from the cache here on the next run. A first run with no cache uses the
-    /// compiled-in list, which is what it is for.
-    /// </summary>
-    /// <summary>
     /// Builds the selection-specific timed execution plan (primary stage, ordered enabled fallback
-    /// stages, and terminal action). When bridges are enabled, <see cref="BridgeMode.None"/> is
-    /// never produced at any stage or terminal action.
+    /// stages, and terminal action). When bridges are enabled, <see cref="BridgeMode.None"/> is never emitted.
     /// </summary>
+    /// <param name="settings">Effective profile preferences.</param>
+    /// <returns>Complete <see cref="BridgePlan"/>.</returns>
     public static BridgePlan BuildPlan(SettingsValues settings)
     {
         if (settings.BridgeMode == BridgeMode.None)
@@ -96,14 +104,14 @@ public static class BridgeProvider
                 TerminalStayMode: null);
         }
 
-        var hasCustomLines = HasCustomLines(settings);
-        var rule = (settings.BridgeFallbacks ?? BridgeFallbacks.Default).RuleFor(settings.BridgeMode);
-        var raw = new List<(BridgeMode Mode, TimeSpan Timeout, bool IsPrimary)>
-        {
+        bool hasCustomLines = HasCustomLines(settings);
+        BridgeFallbackRule rule = (settings.BridgeFallbacks ?? BridgeFallbacks.Default).RuleFor(settings.BridgeMode);
+        List<(BridgeMode Mode, TimeSpan Timeout, bool IsPrimary)> rawStages =
+        [
             (settings.BridgeMode, TimeSpan.FromSeconds(rule.PrimaryTimeoutSeconds), true)
-        };
+        ];
 
-        foreach (var step in rule.Steps)
+        foreach (BridgeFallbackStep step in rule.Steps)
         {
             if (!step.Enabled || step.Mode == BridgeMode.None)
             {
@@ -115,60 +123,45 @@ public static class BridgeProvider
                 continue;
             }
 
-            raw.Add((step.Mode, TimeSpan.FromSeconds(step.TimeoutSeconds), false));
+            rawStages.Add((step.Mode, TimeSpan.FromSeconds(step.TimeoutSeconds), false));
         }
 
-        var stages = new List<BridgeStage>(raw.Count);
-        for (var i = 0; i < raw.Count; i++)
+        List<BridgeStage> stages = new(rawStages.Count);
+        for (int index = 0; index < rawStages.Count; index++)
         {
-            stages.Add(new BridgeStage(raw[i].Mode, raw[i].Timeout, raw[i].IsPrimary, i + 1, raw.Count));
+            stages.Add(new BridgeStage(
+                rawStages[index].Mode,
+                rawStages[index].Timeout,
+                rawStages[index].IsPrimary,
+                index + 1,
+                rawStages.Count));
         }
 
-        BridgeMode? terminal = rule.EndAction switch
+        BridgeMode? terminalStayMode = rule.EndAction switch
         {
             BridgeFallbackEndAction.StayObfs4 => BridgeMode.Obfs4,
             BridgeFallbackEndAction.StayMeek => BridgeMode.Meek,
             BridgeFallbackEndAction.StaySnowflake => BridgeMode.Snowflake,
             BridgeFallbackEndAction.StayCustom => hasCustomLines
                 ? BridgeMode.Custom
-                : stages.FirstOrDefault(s => s.Mode != BridgeMode.Custom)?.Mode ?? BridgeMode.Obfs4,
+                : stages.FirstOrDefault(static stage => stage.Mode != BridgeMode.Custom)?.Mode ?? BridgeMode.Obfs4,
             _ => null
         };
 
-        return new BridgePlan(stages, rule.EndAction, terminal);
+        return new BridgePlan(stages, rule.EndAction, terminalStayMode);
     }
 
     /// <summary>
-    /// Trims whitespace and strips an optional leading <c>Bridge </c> directive pasted from
-    /// <c>torrc</c>, Tor Browser, or <c>bridges.torproject.org</c> so generated configurations
-    /// never emit <c>Bridge Bridge ...</c> and parsers always inspect the transport token first.
+    /// Trims whitespace and strips an optional leading <c>Bridge </c> directive pasted from <c>torrc</c>
+    /// or Tor Browser via <see cref="TorBridgeLine.StripDirective"/>.
     /// </summary>
-    public static string StripBridgeDirective(string? rawLine)
-    {
-        if (string.IsNullOrWhiteSpace(rawLine))
-        {
-            return string.Empty;
-        }
+    /// <param name="rawLine">Raw bridge line text.</param>
+    /// <returns>Directive-free trimmed bridge body, or empty string when blank.</returns>
+    public static string StripBridgeDirective(string? rawLine) => TorBridgeLine.StripDirective(rawLine);
 
-        var trimmed = rawLine.Trim();
-
-        // A bare "Bridge" directive with nothing after it carries no bridge; passing it through
-        // would emit an invalid "Bridge Bridge" torrc line and make tor.exe refuse to start.
-        if (trimmed.Equals("bridge", StringComparison.OrdinalIgnoreCase))
-        {
-            return string.Empty;
-        }
-
-        if (trimmed.Length > 7 &&
-            trimmed.StartsWith("bridge", StringComparison.OrdinalIgnoreCase) &&
-            char.IsWhiteSpace(trimmed[6]))
-        {
-            return trimmed[6..].TrimStart();
-        }
-
-        return trimmed;
-    }
-
+    /// <summary>Normalizes raw bridge lines by stripping directives, empty lines, and <c>#</c> comments.</summary>
+    /// <param name="lines">Raw candidate lines.</param>
+    /// <returns>Cleaned non-comment bridge lines.</returns>
     public static List<string> CleanBridgeLines(IEnumerable<string?>? lines)
     {
         if (lines is null)
@@ -176,79 +169,105 @@ public static class BridgeProvider
             return [];
         }
 
-        var cleaned = new List<string>();
-        foreach (var raw in lines)
+        List<string> cleaned = [];
+        foreach (string? rawLine in lines)
         {
-            var clean = StripBridgeDirective(raw);
-            if (clean.Length > 0 && !clean.StartsWith('#'))
+            string stripped = StripBridgeDirective(rawLine);
+            if (stripped.Length > 0 && !stripped.StartsWith('#'))
             {
-                cleaned.Add(clean);
+                cleaned.Add(stripped);
             }
         }
 
         return cleaned;
     }
 
+    /// <summary>Splits multiline custom bridge editor text into cleaned bridge lines.</summary>
+    /// <param name="rawText">Multiline text entered or pasted by the user.</param>
+    /// <returns>Cleaned custom bridge lines.</returns>
     public static List<string> ParseCustomBridgeLines(string? rawText) =>
         string.IsNullOrWhiteSpace(rawText)
             ? []
             : CleanBridgeLines(rawText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
 
+    /// <summary>Creates an <see cref="HttpClient"/> routed strictly through Tor's local SOCKS5 listener.</summary>
+    /// <param name="socksPort">Local Tor SOCKS5 port on <see cref="AppConstants.LoopbackIpv4"/>.</param>
+    /// <param name="connectTimeout">TCP/SOCKS connection timeout.</param>
+    /// <param name="requestTimeout">HTTP request timeout (use <see cref="Timeout.InfiniteTimeSpan"/> when managed by Polly).</param>
+    /// <returns>Configured <see cref="HttpClient"/> using <see cref="AppConstants.NeutralHttpUserAgent"/>.</returns>
     public static HttpClient CreateTorSocksHttpClient(int socksPort, TimeSpan connectTimeout, TimeSpan requestTimeout)
     {
         var handler = new SocketsHttpHandler
         {
-            Proxy = new System.Net.WebProxy($"socks5://{AppConstants.LoopbackIpv4}:{socksPort}"),
+            Proxy = new WebProxy($"socks5://{AppConstants.LoopbackIpv4}:{socksPort}"),
             UseProxy = true,
             UseCookies = false,
             ConnectTimeout = connectTimeout
         };
 
-        var http = new HttpClient(handler, disposeHandler: true) { Timeout = requestTimeout };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.NeutralHttpUserAgent);
-        return http;
+        var client = new HttpClient(handler, disposeHandler: true) { Timeout = requestTimeout };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.NeutralHttpUserAgent);
+        return client;
     }
 
+    /// <summary>Checks whether <paramref name="settings"/> contains at least one usable custom bridge line.</summary>
+    /// <param name="settings">Profile preferences to inspect.</param>
+    /// <returns><c>true</c> when at least one non-comment custom bridge line is present.</returns>
     public static bool HasCustomLines(SettingsValues settings) =>
         !settings.CustomBridges.IsDefault &&
         CleanBridgeLines(settings.CustomBridges).Count > 0;
 
+    /// <summary>Returns the ordered sequence of bridge modes in the execution plan for <paramref name="settings"/>.</summary>
+    /// <param name="settings">Profile preferences to evaluate.</param>
+    /// <returns>Ordered bridge modes.</returns>
     public static IReadOnlyList<BridgeMode> CandidateModes(SettingsValues settings) =>
-        BuildPlan(settings).Stages.Select(stage => stage.Mode).ToArray();
+        BuildPlan(settings).Stages.Select(static stage => stage.Mode).ToArray();
 
+    /// <summary>
+    /// Resolves bridge lines offline from custom lines, the portable Moat cache, or embedded defaults
+    /// without making any clearnet connection before Tor is running.
+    /// </summary>
+    /// <param name="settings">Effective profile preferences.</param>
+    /// <param name="cancellationToken">Cancellation token for caller compatibility.</param>
+    /// <param name="fallbackAttempt">Zero-based retry index within the current stage.</param>
+    /// <param name="explicitMode">Optional explicit stage mode overriding candidate indexing.</param>
+    /// <returns>Resolved <see cref="BridgeSet"/>.</returns>
     public static Task<BridgeSet> ResolveAsync(
         SettingsValues settings,
         CancellationToken cancellationToken,
         int fallbackAttempt = 0,
         BridgeMode? explicitMode = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (settings.BridgeMode == BridgeMode.None)
         {
             return Task.FromResult(new BridgeSet([], BridgeOrigin.User, null, BridgeMode.None));
         }
 
         BridgeMode selectedMode;
-        if (explicitMode is { } forced && forced != BridgeMode.None)
+        if (explicitMode is { } forcedMode && forcedMode != BridgeMode.None)
         {
-            selectedMode = forced;
+            selectedMode = forcedMode;
         }
         else
         {
-            var candidates = CandidateModes(settings);
-            var index = fallbackAttempt <= 0 ? 0 : fallbackAttempt % candidates.Count;
+            IReadOnlyList<BridgeMode> candidates = CandidateModes(settings);
+            int index = fallbackAttempt <= 0 ? 0 : fallbackAttempt % candidates.Count;
             selectedMode = candidates[index];
         }
 
-        var isFallback = selectedMode != settings.BridgeMode;
+        bool isFallback = selectedMode != settings.BridgeMode;
 
         if (selectedMode == BridgeMode.Custom)
         {
-            var customSource = settings.CustomBridges.IsDefault
-                ? System.Collections.Immutable.ImmutableArray<string>.Empty
-                : settings.CustomBridges;
-            var lines = CleanBridgeLines(customSource);
-
-            if (lines.Count == 0) throw new EmptyCustomBridgesException("Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
+            ImmutableArray<string> customSource = settings.CustomBridges.IsDefault ? [] : settings.CustomBridges;
+            List<string> lines = CleanBridgeLines(customSource);
+            if (lines.Count == 0)
+            {
+                throw new EmptyCustomBridgesException(
+                    "Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
+            }
 
             return Task.FromResult(new BridgeSet(lines, BridgeOrigin.User, null, BridgeMode.Custom));
         }
@@ -260,28 +279,25 @@ public static class BridgeProvider
                 isRun: IsLogEnabled);
         }
 
-        // When falling back to meek from another mode (or retrying meek after a single front failed),
-        // hand lyrebird all verified fronts so a single blocked front does not stall the fallback.
-        var meekFront = isFallback || fallbackAttempt > 0 ? MeekFronts.Mixed : settings.MeekFront;
-        var cache = ReadCache();
+        // On fallback or retry, hand lyrebird all verified fronts so one blocked front cannot stall meek.
+        string? meekFront = isFallback || fallbackAttempt > 0 ? MeekFronts.Mixed : settings.MeekFront;
+        BridgeCache? cache = ReadCache();
 
         if (cache is not null)
         {
-            var cached = Select(cache, selectedMode);
-            if (cached.Count > 0)
+            List<string> cachedLines = Select(cache, selectedMode);
+            if (cachedLines.Count > 0)
             {
-                var age = DateTimeOffset.UtcNow - cache.FetchedAt;
-                var effectiveLines = cached;
-                if (fallbackAttempt > 0 || age < TimeSpan.Zero || age > CacheLifetime * 3)
+                TimeSpan age = DateTimeOffset.UtcNow - cache.FetchedAt;
+                List<string> effectiveLines = cachedLines;
+                if (fallbackAttempt > 0 || age < TimeSpan.Zero || age > CacheLifetime * CacheStaleMergeMultiplier)
                 {
-                    // Merge embedded bridges behind cached ones on retry or when the cache is very old,
-                    // so a stale cache of retired relays can never permanently shadow newer built-in bridges.
-                    var combined = new List<string>(cached);
-                    foreach (var builtin in BuiltInBridges.For(selectedMode))
+                    List<string> combined = [.. cachedLines];
+                    foreach (string builtInLine in BuiltInBridges.For(selectedMode))
                     {
-                        if (!combined.Contains(builtin, StringComparer.Ordinal))
+                        if (!combined.Contains(builtInLine, StringComparer.Ordinal))
                         {
-                            combined.Add(builtin);
+                            combined.Add(builtInLine);
                         }
                     }
 
@@ -290,27 +306,34 @@ public static class BridgeProvider
 
                 Log(
                     $"Using cached {selectedMode} bridges from {cache.FetchedAt:yyyy-MM-dd HH:mm} UTC " +
-                    $"({age.TotalDays:0.#} day(s) old, {effectiveLines.Count} line(s))", isRun: IsLogEnabled);
+                    $"({age.TotalDays:0.#} day(s) old, {effectiveLines.Count} line(s))",
+                    isRun: IsLogEnabled);
 
-                return Task.FromResult(
-                    new BridgeSet(WithChosenFront(effectiveLines, selectedMode, meekFront), BridgeOrigin.Cached, cache.FetchedAt, selectedMode));
+                return Task.FromResult(new BridgeSet(
+                    WithChosenFront(effectiveLines, selectedMode, meekFront),
+                    BridgeOrigin.Cached,
+                    cache.FetchedAt,
+                    selectedMode));
             }
         }
 
         Log($"No cached {selectedMode} bridge list yet; using the built-in one until a connection can refresh it", isRun: IsLogEnabled);
 
-        var embedded = BuiltInBridges.For(selectedMode).ToList();
-        return Task.FromResult(new BridgeSet(WithChosenFront(embedded, selectedMode, meekFront), BridgeOrigin.Embedded, null, selectedMode));
+        List<string> embeddedLines = [.. BuiltInBridges.For(selectedMode)];
+        return Task.FromResult(new BridgeSet(
+            WithChosenFront(embeddedLines, selectedMode, meekFront),
+            BridgeOrigin.Embedded,
+            null,
+            selectedMode));
     }
 
     /// <summary>
-    /// Refreshes the cached bridge list over an existing Tor connection.
-    ///
-    /// Called after the tunnel is up and routed through Tor's SOCKS port, so the request to the Tor
-    /// Project is inside Tor: the network sees a connection to whatever the bridge is disguised as,
-    /// and nothing more. The result is only used by the next run, which is the trade for never
-    /// naming the Tor Project on an unprotected connection.
+    /// Refreshes the cached built-in bridge list exclusively through Tor's active SOCKS5 port whenever
+    /// bridges are enabled and the existing cache is missing or older than <see cref="CacheLifetime"/>.
     /// </summary>
+    /// <param name="settings">Active profile preferences.</param>
+    /// <param name="socksPort">Local Tor SOCKS5 port.</param>
+    /// <param name="cancellationToken">Cancellation token tied to the active VPN session.</param>
     public static async Task RefreshThroughTorAsync(
         SettingsValues settings,
         int socksPort,
@@ -321,47 +344,73 @@ public static class BridgeProvider
             return;
         }
 
-        var cache = ReadCache();
-        if (cache is not null && cache.Transports.Count > 0)
+        BridgeCache? existingCache = ReadCache();
+        if (existingCache is not null && existingCache.Transports.Count > 0)
         {
-            var age = DateTimeOffset.UtcNow - cache.FetchedAt;
+            TimeSpan age = DateTimeOffset.UtcNow - existingCache.FetchedAt;
             if (age >= TimeSpan.Zero && age < CacheLifetime)
             {
                 return;
             }
         }
 
-        var fetched = await FetchThroughTorAsync(socksPort, cancellationToken).ConfigureAwait(false);
-        if (fetched is null)
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        try
         {
-            return;
+            BridgeCache? fetched = await FetchThroughTorAsync(socksPort, cancellationToken).ConfigureAwait(false);
+            if (fetched is null)
+            {
+                return;
+            }
+
+            WriteCache(fetched);
+            int totalLines = fetched.Transports.Sum(static entry => entry.Value.Count);
+            Log(
+                $"Refreshed the bridge list through Tor: {totalLines} line(s) across {fetched.Transports.Count} transport(s)",
+                isRun: IsLogEnabled);
         }
-
-        WriteCache(fetched);
-
-        var total = fetched.Transports.Sum(t => t.Value.Count);
-        Log($"Refreshed the bridge list through Tor: {total} line(s) across {fetched.Transports.Count} transport(s)", isRun: IsLogEnabled);
+        finally
+        {
+            stopwatch.Stop();
+            Log(
+                $"BridgeProvider.RefreshThroughTorAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}",
+                isRun: IsLogEnabled);
+        }
     }
 
-    private static async Task<BridgeCache?> FetchThroughTorAsync(int socksPort, CancellationToken cancellationToken)
+    static async Task<BridgeCache?> FetchThroughTorAsync(int socksPort, CancellationToken cancellationToken)
     {
         try
         {
-            using var http = CreateTorSocksHttpClient(socksPort, RefreshConnectTimeout, RefreshRequestTimeout);
+            TimeSpan totalTimeout = RefreshRequestTimeout + RefreshRequestTimeout + TimeSpan.FromSeconds(5);
+            string json = await ExecuteResilientlyAsync(
+                async token =>
+                {
+                    using HttpClient client = CreateTorSocksHttpClient(
+                        socksPort,
+                        RefreshConnectTimeout,
+                        Timeout.InfiniteTimeSpan);
+                    return await client.GetStringAsync(BuiltinUrl, token).WaitAsync(token).ConfigureAwait(false);
+                },
+                exception => exception is HttpRequestException or IOException or TimeoutRejectedException ||
+                             (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested),
+                cancellationToken,
+                retryCount: RefreshRetryCount,
+                attemptTimeout: RefreshRequestTimeout,
+                totalTimeout: totalTimeout,
+                operationName: nameof(FetchThroughTorAsync)).ConfigureAwait(false);
 
-            var json = await http.GetStringAsync(BuiltinUrl, cancellationToken).ConfigureAwait(false);
-
-            using var document = JsonDocument.Parse(json);
+            using JsonDocument document = JsonDocument.Parse(json);
             var cache = new BridgeCache { FetchedAt = DateTimeOffset.UtcNow };
 
-            foreach (var property in document.RootElement.EnumerateObject())
+            foreach (JsonProperty property in document.RootElement.EnumerateObject())
             {
                 if (property.Value.ValueKind != JsonValueKind.Array)
                 {
                     continue;
                 }
 
-                var lines = CleanBridgeLines(
+                List<string> lines = CleanBridgeLines(
                     property.Value.EnumerateArray()
                         .Where(static item => item.ValueKind == JsonValueKind.String)
                         .Select(static item => item.GetString()));
@@ -378,37 +427,29 @@ public static class BridgeProvider
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log($"Refreshing the bridge list through Tor failed: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
+            Log($"Refreshing the bridge list through Tor failed: {exception.GetType().Name}: {exception.Message}", isRun: IsLogEnabled);
             return null;
         }
     }
 
-    /// <summary>
-    /// Puts the user's chosen front into the meek lines. Only meek has a front, so every other mode
-    /// passes through and the call costs nothing.
-    /// </summary>
-    private static List<string> WithChosenFront(IReadOnlyList<string> lines, BridgeMode mode, string? meekFront) =>
-        mode == BridgeMode.Meek
-            ? MeekFronts.ApplyTo(lines, meekFront)
-            : [.. lines];
+    static List<string> WithChosenFront(IReadOnlyList<string> lines, BridgeMode mode, string? meekFront) =>
+        mode == BridgeMode.Meek ? MeekFronts.ApplyTo(lines, meekFront) : [.. lines];
 
-    private static List<string> Select(BridgeCache cache, BridgeMode mode)
+    static List<string> Select(BridgeCache cache, BridgeMode mode)
     {
-        // The endpoint keys its lists by transport name; meek is published under "meek-azure" as
-        // well as "meek", so more than one key is accepted per mode.
-        string[] keys = mode switch
+        string[] transportKeys = mode switch
         {
-            BridgeMode.Obfs4 => ["obfs4"],
-            BridgeMode.Snowflake => ["snowflake"],
-            BridgeMode.Meek => ["meek-azure", "meek"],
+            BridgeMode.Obfs4 => [TorBridgeLine.TransportObfs4],
+            BridgeMode.Snowflake => [TorBridgeLine.TransportSnowflake],
+            BridgeMode.Meek => [TorBridgeLine.TransportMeekAzure, TorBridgeLine.TransportMeek],
             _ => []
         };
 
-        foreach (var key in keys)
+        foreach (string key in transportKeys)
         {
-            if (cache.Transports.TryGetValue(key, out var lines) && lines.Count > 0)
+            if (cache.Transports.TryGetValue(key, out List<string>? lines) && lines.Count > 0)
             {
                 return lines;
             }
@@ -417,33 +458,33 @@ public static class BridgeProvider
         return [];
     }
 
-    private static BridgeCache? ReadCache()
+    static BridgeCache? ReadCache()
     {
         try
         {
-            if (!File.Exists(CacheFile))
+            if (!File.Exists(AppPaths.BridgesCacheFile))
             {
                 return null;
             }
 
-            var json = ExecuteResiliently(
-                () => File.ReadAllText(CacheFile),
-                static error => error is IOException && (error.HResult & 0xFFFF) is 32 or 33);
-            var raw = JsonSerializer.Deserialize<BridgeCache>(json, SerializerOptions);
-            if (raw?.Transports is not { Count: > 0 })
+            string json = ExecuteResiliently(
+                static () => File.ReadAllText(AppPaths.BridgesCacheFile),
+                AtomicFile.IsSharingViolation);
+            BridgeCache? rawCache = JsonSerializer.Deserialize<BridgeCache>(json, SerializerOptions);
+            if (rawCache?.Transports is not { Count: > 0 })
             {
                 return null;
             }
 
             var cleanTransports = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (key, value) in raw.Transports)
+            foreach ((string key, List<string> value) in rawCache.Transports)
             {
                 if (string.IsNullOrWhiteSpace(key) || value is null)
                 {
                     continue;
                 }
 
-                var cleanLines = CleanBridgeLines(value);
+                List<string> cleanLines = CleanBridgeLines(value);
                 if (cleanLines.Count > 0)
                 {
                     cleanTransports[key.Trim()] = cleanLines;
@@ -452,31 +493,30 @@ public static class BridgeProvider
 
             return cleanTransports.Count == 0
                 ? null
-                : new BridgeCache { FetchedAt = raw.FetchedAt, Transports = cleanTransports };
+                : new BridgeCache { FetchedAt = rawCache.FetchedAt, Transports = cleanTransports };
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not read the bridge cache", ex, isRun: IsLogEnabled);
+            Log("Could not read the bridge cache", exception, isRun: IsLogEnabled);
             return null;
         }
     }
 
-    private static void WriteCache(BridgeCache cache)
+    static void WriteCache(BridgeCache cache)
     {
         try
         {
-            AtomicFile.WriteAllText(CacheFile, JsonSerializer.Serialize(cache, SerializerOptions));
+            AtomicFile.WriteAllText(AppPaths.BridgesCacheFile, JsonSerializer.Serialize(cache, SerializerOptions));
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not write the bridge cache", ex, isRun: IsLogEnabled);
+            Log("Could not write the bridge cache", exception, isRun: IsLogEnabled);
         }
     }
 
-    private sealed class BridgeCache
+    sealed class BridgeCache
     {
         public DateTimeOffset FetchedAt { get; set; }
-
         public Dictionary<string, List<string>> Transports { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

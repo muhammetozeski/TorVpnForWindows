@@ -1,80 +1,148 @@
-using System.Globalization;
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
-using System.Text.RegularExpressions;
-
 namespace TorVpnForWindows.Core;
 
+/// <summary>Represents one complete Tor control-protocol reply frame.</summary>
+/// <param name="Code">Three-digit numeric Tor reply status code.</param>
+/// <param name="Lines">Ordered payload lines belonging to the reply.</param>
 public sealed record TorReply(int Code, IReadOnlyList<string> Lines)
 {
+    /// <summary>Whether <see cref="Code"/> indicates success (<c>200..299</c>).</summary>
     public bool IsOk => Code is >= 200 and < 300;
 
+    /// <summary>All payload lines joined with platform newlines.</summary>
     public string Text => string.Join(Environment.NewLine, Lines);
 }
 
+/// <summary>Represents one Tor bootstrap progress update parsed from <c>STATUS_CLIENT</c> or <c>GETINFO</c>.</summary>
+/// <param name="Progress">Bootstrap completion percentage (<c>0..100</c>).</param>
+/// <param name="Tag">Tor bootstrap phase tag (for example <c>conn_pt</c> or <c>done</c>).</param>
+/// <param name="Summary">Human-readable Tor bootstrap summary text.</param>
 public sealed record BootstrapStatus(int Progress, string Tag, string Summary);
 
 /// <summary>
-/// Speaks Tor's control protocol over the loopback control port. Used for bootstrap progress,
-/// byte counters, country lookups against Tor's own GeoIP data, and requesting a new circuit.
+/// Speaks Tor's loopback control protocol to authenticate via cookie, stream <c>STATUS_CLIENT</c>
+/// bootstrap events, query circuits/descriptors/GeoIP/traffic, and issue <c>NEWNYM</c> or <c>HALT</c> signals.
 /// </summary>
+[ShowInUISection(AdvancedSection.TorAndBridges, Order = 11)]
 public sealed partial class TorControlClient : IAsyncDisposable
 {
     const bool IsLogEnabled = true;
+    const int MaxAuthAttempts = 2;
+    const int ControlCookieLengthBytes = 32;
+    const int StreamBufferSize = 1024;
+    const int AsyncEventReplyCode = 650;
+    const double MinCommandTimeoutMilliseconds = 2000;
+    const double MaxCommandTimeoutMilliseconds = 120000;
+    const string ProtocolLineEnding = "\r\n";
+    const string CommandAuthenticate = "AUTHENTICATE";
+    const string CommandSetEventsStatusClient = "SETEVENTS STATUS_CLIENT";
+    const string CommandGetInfo = "GETINFO";
+    const string CommandSignalNewNym = "SIGNAL NEWNYM";
+    const string CommandSignalHalt = "SIGNAL HALT";
+    const string InfoBootstrapPhase = "status/bootstrap-phase";
+    const string InfoCircuitEstablished = "status/circuit-established";
+    const string InfoCircuitStatus = "circuit-status";
+    const string InfoTrafficRead = "traffic/read";
+    const string InfoTrafficWritten = "traffic/written";
+    const string InfoNetworkStatusPrefix = "ns/id/";
+    const string InfoDescriptorPrefix = "desc/id/";
+    const string InfoIpToCountryPrefix = "ip-to-country/";
+    const string UnknownCountryCode = "??";
 
+    /// <summary>Maximum number of polling iterations while waiting for Tor to write its 32-byte control cookie.</summary>
     [ShowInUI(Min = 10, Max = 1000, Order = 1)]
     public static int CookiePollAttempts = 100;
 
+    /// <summary>Delay between cookie-file polling attempts and authentication cookie-rotation retries.</summary>
     [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 20, Max = 2000, Order = 2)]
     public static TimeSpan CookiePollInterval = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>Per-command response timeout enforced on control-port commands.</summary>
     [ShowInUI(Min = 2, Max = 120, Order = 3)]
     public static TimeSpan CommandTimeout = TimeSpan.FromSeconds(20);
 
+    /// <summary>Maximum time waited for the background socket reader loop to unwind during shutdown.</summary>
     [ShowInUI(Min = 0.5, Max = 30, Order = 4)]
     public static TimeSpan ReaderStopTimeout = TimeSpan.FromSeconds(2);
-    private readonly SemaphoreSlim _commandGate = new(1, 1);
-    private readonly Queue<TaskCompletionSource<TorReply>> _pending = new();
-    private readonly Lock _pendingGate = new();
 
-    private TcpClient? _client;
-    private NetworkStream? _stream;
-    private StreamWriter? _writer;
-    private CancellationTokenSource? _readerCts;
-    private Task? _readerTask;
-    private volatile bool _closed;
+    readonly SemaphoreSlim CommandGate = new(1, 1);
+    readonly Queue<TaskCompletionSource<TorReply>> PendingReplies = new();
+    readonly Lock PendingGate = new();
 
-    public bool IsConnected => Volatile.Read(ref _disposed) == 0 && !_closed && _client?.Connected == true;
+    TcpClient? Client;
+    NetworkStream? Stream;
+    StreamWriter? Writer;
+    CancellationTokenSource? ReaderCancellation;
+    Task? ReaderTask;
+    volatile bool Closed;
+    int Disposed;
 
+    /// <summary>Whether the control socket is currently open, authenticated, and not disposed.</summary>
+    public bool IsConnected => Volatile.Read(ref Disposed) == 0 && !Closed && Client?.Connected == true;
+
+    /// <summary>Raised when Tor emits a <c>BOOTSTRAP</c> status event.</summary>
     public event Action<BootstrapStatus>? BootstrapChanged;
+
+    /// <summary>Raised for every <c>650</c> asynchronous status line emitted by Tor.</summary>
     public event Action<string>? NoticeReceived;
+
+    /// <summary>Raised once when the control reader loop terminates.</summary>
     public event Action? Disconnected;
 
+    /// <summary>
+    /// Connects to Tor's loopback control port, authenticates using the 32-byte cookie file (retrying
+    /// once on <c>515</c> or immediate socket-close rotation races), and subscribes to <c>STATUS_CLIENT</c>.
+    /// </summary>
+    /// <param name="controlPort">Local loopback control port opened by Tor.</param>
+    /// <param name="cookieFilePath">Path to Tor's <c>control_auth_cookie</c> file.</param>
+    /// <param name="cancellationToken">Cancellation token aborting connection or cookie polling.</param>
     public async Task ConnectAsync(int controlPort, string cookieFilePath, CancellationToken cancellationToken)
     {
-        var cookie = await ReadCookieAsync(cookieFilePath, cancellationToken).ConfigureAwait(false);
+        byte[] cookie = await ReadCookieAsync(cookieFilePath, cancellationToken).ConfigureAwait(false);
 
-        for (var authAttempt = 0; authAttempt < 2; authAttempt++)
+        for (int authAttempt = 0; authAttempt < MaxAuthAttempts; authAttempt++)
         {
+            bool canRetryRotation = authAttempt == 0 && !cancellationToken.IsCancellationRequested;
             try
             {
-                _closed = false;
-                _client = new TcpClient();
-                await _client.ConnectAsync(IPAddress.Loopback, controlPort, cancellationToken).ConfigureAwait(false);
+                Closed = false;
+                Client = new TcpClient();
+                await Client.ConnectAsync(IPAddress.Loopback, controlPort, cancellationToken)
+                    .AsTask()
+                    .WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
 
-                _stream = _client.GetStream();
-                _writer = new StreamWriter(_stream, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true) { AutoFlush = true, NewLine = "\r\n" };
-
-                // The reader lives as long as this client, not as long as the connect call.
-                _readerCts = new CancellationTokenSource();
-                _readerTask = Task.Run(() => ReadLoopAsync(_readerCts.Token), CancellationToken.None);
-
-                var hex = Convert.ToHexString(cookie);
-                var auth = await SendAsync($"AUTHENTICATE {hex}", cancellationToken).ConfigureAwait(false);
-                if (!auth.IsOk)
+                Stream = Client.GetStream();
+                Writer = new StreamWriter(Stream, new UTF8Encoding(false), bufferSize: StreamBufferSize, leaveOpen: true)
                 {
-                    if (authAttempt == 0)
+                    AutoFlush = true,
+                    NewLine = ProtocolLineEnding
+                };
+
+                ReaderCancellation = new CancellationTokenSource();
+                ReaderTask = Task.Run(() => ReadLoopAsync(ReaderCancellation.Token), CancellationToken.None);
+
+                string hexCookie = Convert.ToHexString(cookie);
+                TorReply authReply;
+                try
+                {
+                    authReply = await SendAsync($"{CommandAuthenticate} {hexCookie}", cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception authException) when (canRetryRotation && authException is IOException or SocketException)
+                {
+                    // Tor often sends 515 and immediately closes the TCP socket when a rotated cookie
+                    // replaces an outdated one; reset only this socket and reload the fresh cookie.
+                    Log(
+                        $"Tor control connection closed during initial cookie authentication ({authException.GetType().Name}); reloading cookie and retrying",
+                        isRun: IsLogEnabled);
+                    await CloseSocketForRetryAsync().ConfigureAwait(false);
+                    await Task.Delay(CookiePollInterval, cancellationToken).ConfigureAwait(false);
+                    cookie = await ReadCookieAsync(cookieFilePath, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (!authReply.IsOk)
+                {
+                    if (canRetryRotation)
                     {
                         await CloseSocketForRetryAsync().ConfigureAwait(false);
                         await Task.Delay(CookiePollInterval, cancellationToken).ConfigureAwait(false);
@@ -82,18 +150,16 @@ public sealed partial class TorControlClient : IAsyncDisposable
                         continue;
                     }
 
-                    throw new InvalidOperationException($"Tor rejected the control cookie: {auth.Code} {auth.Text}");
+                    throw new InvalidOperationException($"Tor rejected the control cookie: {authReply.Code} {authReply.Text}");
                 }
 
-                // Standard output already receives notice/warn/err once via torrc; subscribing only to
-                // STATUS_CLIENT here avoids interleaving duplicate log lines and breaking repeat collapsing.
-                var events = await SendAsync("SETEVENTS STATUS_CLIENT", cancellationToken).ConfigureAwait(false);
-                if (!events.IsOk)
+                TorReply eventsReply = await SendAsync(CommandSetEventsStatusClient, cancellationToken).ConfigureAwait(false);
+                if (!eventsReply.IsOk)
                 {
-                    Log($"SETEVENTS was refused: {events.Code} {events.Text}", isRun: IsLogEnabled);
+                    Log($"SETEVENTS was refused: {eventsReply.Code} {eventsReply.Text}", isRun: IsLogEnabled);
                 }
 
-                Log($"Control port authenticated on 127.0.0.1:{controlPort}", isRun: IsLogEnabled);
+                Log($"Control port authenticated on {AppConstants.LoopbackIpv4}:{controlPort}", isRun: IsLogEnabled);
                 return;
             }
             catch
@@ -104,49 +170,393 @@ public sealed partial class TorControlClient : IAsyncDisposable
         }
     }
 
-    private async Task CloseSocketForRetryAsync()
+    /// <summary>Sends a single serialized Tor control command and awaits its framed reply.</summary>
+    /// <param name="command">Raw control protocol command line without trailing CRLF.</param>
+    /// <param name="cancellationToken">Optional cancellation token aborting the wait.</param>
+    /// <returns>Complete <see cref="TorReply"/> frame returned by Tor.</returns>
+    public async Task<TorReply> SendAsync(string command, CancellationToken cancellationToken = default)
     {
-        var readerTask = _readerTask;
+        if (Volatile.Read(ref Disposed) != 0 || Closed || Writer is null)
+        {
+            throw new IOException("The control connection is not open.");
+        }
+
+        bool gateAcquired = false;
         try
         {
-            if (_readerCts is not null)
+            await CommandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            gateAcquired = true;
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new IOException("The control connection is closed.");
+        }
+
+        try
+        {
+            StreamWriter? writer = Writer;
+            if (Volatile.Read(ref Disposed) != 0 || writer is null)
             {
-                try { await _readerCts.CancelAsync().ConfigureAwait(false); } catch { }
+                throw new IOException("The control connection is closed.");
             }
 
-            // Dispose the socket/stream BEFORE awaiting _readerTask so any blocked ReadLineAsync
-            // unblocks immediately, then wait for ReadLoopAsync's finally block to finish before
-            // resetting _closed = false for the retry attempt.
-            _writer?.Dispose();
-            _writer = null;
-            _stream?.Dispose();
-            _stream = null;
-            _client?.Dispose();
-            _client = null;
+            var replySource = new TaskCompletionSource<TorReply>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            if (readerTask is not null)
+            lock (PendingGate)
             {
-                try { await readerTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false); } catch { }
+                if (Closed || Volatile.Read(ref Disposed) != 0)
+                {
+                    throw new IOException("The control connection is closed.");
+                }
+
+                PendingReplies.Enqueue(replySource);
             }
+
+            TimeSpan effectiveTimeout = TimeSpan.FromMilliseconds(
+                Math.Clamp(CommandTimeout.TotalMilliseconds, MinCommandTimeoutMilliseconds, MaxCommandTimeoutMilliseconds));
+            using CancellationTokenSource timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutSource.CancelAfter(effectiveTimeout);
+
+            try
+            {
+                await writer.WriteLineAsync(command.AsMemory(), timeoutSource.Token)
+                    .WaitAsync(timeoutSource.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                FailAllPending(new IOException("The control command was canceled while writing."));
+                throw;
+            }
+            catch (Exception writeException)
+            {
+                var ioError = new IOException("Writing to the Tor control connection failed.", writeException);
+                FailAllPending(ioError);
+                throw ioError;
+            }
+
+            using CancellationTokenRegistration registration = timeoutSource.Token.Register(() =>
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    replySource.TrySetCanceled(cancellationToken);
+                }
+                else
+                {
+                    replySource.TrySetException(new TimeoutException(
+                        $"Tor control command '{command.Split(' ')[0]}' timed out after {effectiveTimeout.TotalSeconds:0.#}s."));
+                }
+            });
+
+            return await replySource.Task.ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new IOException("The control connection is closed.");
         }
         finally
         {
-            _readerCts?.Dispose();
-            _readerCts = null;
-            _readerTask = null;
-            lock (_pendingGate)
+            if (gateAcquired)
             {
-                _pending.Clear();
-                _closed = false;
+                try
+                {
+                    CommandGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Disposed during concurrent shutdown.
+                }
             }
         }
     }
 
-    private static async Task<byte[]> ReadCookieAsync(string path, CancellationToken cancellationToken)
+    #region Typed Control Queries And Signals
+
+    /// <summary>Queries Tor's single-line <c>GETINFO</c> value for <paramref name="key"/>.</summary>
+    /// <param name="key">Tor <c>GETINFO</c> key name.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Associated value text, or <c>null</c> if unavailable or rejected.</returns>
+    public async Task<string?> GetInfoAsync(string key, CancellationToken cancellationToken = default)
     {
-        // Tor writes the cookie as it finishes starting up, so the file can lag the port opening.
-        var maxAttempts = Math.Max(1, CookiePollAttempts);
-        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        try
+        {
+            TorReply reply = await SendAsync($"{CommandGetInfo} {key}", cancellationToken).ConfigureAwait(false);
+            if (!reply.IsOk)
+            {
+                return null;
+            }
+
+            string prefix = key + "=";
+            foreach (string line in reply.Lines)
+            {
+                if (line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return line[prefix.Length..];
+                }
+            }
+
+            return null;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            Log($"GETINFO {key} failed", exception, isRun: IsLogEnabled);
+            return null;
+        }
+    }
+
+    /// <summary>Queries a multiline <c>GETINFO</c> block such as <c>circuit-status</c> or relay descriptors.</summary>
+    /// <param name="key">Tor <c>GETINFO</c> key name.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Reply lines excluding the closing <c>250 OK</c>, or empty when unavailable.</returns>
+    public async Task<IReadOnlyList<string>> GetInfoLinesAsync(string key, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            TorReply reply = await SendAsync($"{CommandGetInfo} {key}", cancellationToken).ConfigureAwait(false);
+            if (!reply.IsOk)
+            {
+                return [];
+            }
+
+            string prefix = key + "=";
+            int startIndex = -1;
+            for (int index = 0; index < reply.Lines.Count; index++)
+            {
+                if (reply.Lines[index].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    startIndex = index;
+                    break;
+                }
+            }
+
+            if (startIndex < 0)
+            {
+                return [];
+            }
+
+            List<string> lines = [];
+            string inlineValue = reply.Lines[startIndex][prefix.Length..];
+            if (inlineValue.Length > 0)
+            {
+                lines.Add(inlineValue);
+            }
+
+            for (int index = startIndex + 1; index < reply.Lines.Count - 1; index++)
+            {
+                lines.Add(reply.Lines[index]);
+            }
+
+            return lines;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            Log($"GETINFO {key} failed", exception, isRun: IsLogEnabled);
+            return [];
+        }
+    }
+
+    /// <summary>Queries Tor's current <c>status/bootstrap-phase</c> line.</summary>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Bootstrap phase text, or <c>null</c> if unavailable.</returns>
+    public Task<string?> GetBootstrapPhaseAsync(CancellationToken cancellationToken = default) =>
+        GetInfoAsync(InfoBootstrapPhase, cancellationToken);
+
+    /// <summary>Checks whether Tor currently reports at least one usable general-purpose circuit.</summary>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns><c>true</c> when <c>status/circuit-established</c> equals <c>"1"</c>.</returns>
+    public async Task<bool> IsCircuitEstablishedAsync(CancellationToken cancellationToken = default) =>
+        await GetInfoAsync(InfoCircuitEstablished, cancellationToken).ConfigureAwait(false) == "1";
+
+    /// <summary>Queries Tor's <c>circuit-status</c> lines.</summary>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Active circuit descriptions.</returns>
+    public Task<IReadOnlyList<string>> GetCircuitStatusLinesAsync(CancellationToken cancellationToken = default) =>
+        GetInfoLinesAsync(InfoCircuitStatus, cancellationToken);
+
+    /// <summary>Queries Tor's consensus network-status entry for <paramref name="fingerprint"/>.</summary>
+    /// <param name="fingerprint">40-character hexadecimal relay identity fingerprint.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Network-status lines for the relay, or empty if unknown.</returns>
+    public Task<IReadOnlyList<string>> GetNetworkStatusLinesAsync(string fingerprint, CancellationToken cancellationToken = default) =>
+        GetInfoLinesAsync(InfoNetworkStatusPrefix + fingerprint, cancellationToken);
+
+    /// <summary>Queries Tor's cached relay or bridge descriptor for <paramref name="fingerprint"/>.</summary>
+    /// <param name="fingerprint">40-character hexadecimal relay or bridge identity fingerprint.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Descriptor lines, or empty if unavailable.</returns>
+    public Task<IReadOnlyList<string>> GetDescriptorLinesAsync(string fingerprint, CancellationToken cancellationToken = default) =>
+        GetInfoLinesAsync(InfoDescriptorPrefix + fingerprint, cancellationToken);
+
+    /// <summary>Reads cumulative Tor protocol bytes read or written, returning <c>null</c> if unavailable.</summary>
+    /// <param name="read"><c>true</c> for received bytes; <c>false</c> for transmitted bytes.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Cumulative byte counter, or <c>null</c> when parsing failed.</returns>
+    public async Task<long?> TryGetTrafficBytesAsync(bool read, CancellationToken cancellationToken = default)
+    {
+        string? value = await GetInfoAsync(read ? InfoTrafficRead : InfoTrafficWritten, cancellationToken).ConfigureAwait(false);
+        return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bytes)
+            ? bytes
+            : null;
+    }
+
+    /// <summary>Reads cumulative Tor protocol bytes read or written, defaulting to <c>0</c> if unavailable.</summary>
+    /// <param name="read"><c>true</c> for received bytes; <c>false</c> for transmitted bytes.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Cumulative byte counter.</returns>
+    public async Task<long> GetTrafficAsync(bool read, CancellationToken cancellationToken = default) =>
+        await TryGetTrafficBytesAsync(read, cancellationToken).ConfigureAwait(false) ?? 0;
+
+    /// <summary>Resolves the two-letter ISO country code for <paramref name="ipAddress"/> using Tor's local GeoIP database.</summary>
+    /// <param name="ipAddress">IPv4 or IPv6 address literal.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Two-letter country code, or <c>null</c> when unknown.</returns>
+    public async Task<string?> LookupCountryAsync(string ipAddress, CancellationToken cancellationToken = default)
+    {
+        string? value = await GetInfoAsync(InfoIpToCountryPrefix + ipAddress, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(value) || value.Equals(UnknownCountryCode, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return value.Trim();
+    }
+
+    /// <summary>Requests fresh Tor circuits via <c>SIGNAL NEWNYM</c>.</summary>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns><c>true</c> when Tor accepted the signal.</returns>
+    public async Task<bool> NewIdentityAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            TorReply reply = await SendAsync(CommandSignalNewNym, cancellationToken).ConfigureAwait(false);
+            return reply.IsOk;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            Log("SIGNAL NEWNYM failed", exception, isRun: IsLogEnabled);
+            return false;
+        }
+    }
+
+    /// <summary>Requests a clean cooperative Tor shutdown via <c>SIGNAL HALT</c>.</summary>
+    /// <param name="cancellationToken">Optional cancellation token bounding the handshake wait.</param>
+    /// <returns><c>true</c> when Tor acknowledged <c>SIGNAL HALT</c>.</returns>
+    public async Task<bool> SignalHaltAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            TorReply reply = await SendAsync(CommandSignalHalt, cancellationToken).ConfigureAwait(false);
+            return reply.IsOk;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            Log($"SIGNAL HALT did not go through ({exception.GetType().Name}), terminating instead", isRun: IsLogEnabled);
+            return false;
+        }
+    }
+
+    #endregion
+
+    /// <summary>Stops the background reader loop and disposes all sockets, streams, and synchronization primitives.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref Disposed, 1) == 1)
+        {
+            return;
+        }
+
+        FailAllPending(new IOException("The control connection is closing."));
+
+        try
+        {
+            if (ReaderCancellation is not null)
+            {
+                await ReaderCancellation.CancelAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception)
+        {
+            Log("Cancelling the control reader failed", exception, isRun: IsLogEnabled);
+        }
+
+        try
+        {
+            if (ReaderTask is not null)
+            {
+                await ReaderTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception) when (exception is TimeoutException or OperationCanceledException)
+        {
+            // Disposing the stream below unblocks a reader stuck on a dead socket.
+        }
+        catch (Exception exception)
+        {
+            Log("Waiting for the control reader failed", exception, isRun: IsLogEnabled);
+        }
+
+        Writer?.Dispose();
+        Stream?.Dispose();
+        Client?.Dispose();
+        ReaderCancellation?.Dispose();
+        CommandGate.Dispose();
+    }
+
+    #region Internal Framing And Socket Lifecycle
+
+    async Task CloseSocketForRetryAsync()
+    {
+        Task? readerTask = ReaderTask;
+        try
+        {
+            if (ReaderCancellation is not null)
+            {
+                try
+                {
+                    await ReaderCancellation.CancelAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Continue tearing down the socket below.
+                }
+            }
+
+            Writer?.Dispose();
+            Writer = null;
+            Stream?.Dispose();
+            Stream = null;
+            Client?.Dispose();
+            Client = null;
+
+            if (readerTask is not null)
+            {
+                try
+                {
+                    await readerTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Reader already terminated or timed out.
+                }
+            }
+        }
+        finally
+        {
+            ReaderCancellation?.Dispose();
+            ReaderCancellation = null;
+            ReaderTask = null;
+            lock (PendingGate)
+            {
+                PendingReplies.Clear();
+                Closed = false;
+            }
+        }
+    }
+
+    static async Task<byte[]> ReadCookieAsync(string path, CancellationToken cancellationToken)
+    {
+        int maxAttempts = Math.Max(1, CookiePollAttempts);
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -159,17 +569,17 @@ public sealed partial class TorControlClient : IAsyncDisposable
                         FileMode.Open,
                         FileAccess.Read,
                         FileShare.ReadWrite | FileShare.Delete);
-                    if (stream.Length == 32)
+                    if (stream.Length == ControlCookieLengthBytes)
                     {
-                        var bytes = new byte[32];
+                        byte[] bytes = new byte[ControlCookieLengthBytes];
                         await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
                         return bytes;
                     }
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or EndOfStreamException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or EndOfStreamException)
             {
-                // Tor or a real-time scanner still has the file locked or half-written; try again shortly.
+                // Tor or real-time antivirus still holds the cookie while creating it.
             }
 
             await Task.Delay(CookiePollInterval, cancellationToken).ConfigureAwait(false);
@@ -178,295 +588,97 @@ public sealed partial class TorControlClient : IAsyncDisposable
         throw new FileNotFoundException($"Tor did not create its control cookie at {path}.", path);
     }
 
-    public async Task<TorReply> SendAsync(string command, CancellationToken cancellationToken = default)
+    async Task ReadLoopAsync(CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _closed || _writer is null)
-        {
-            throw new IOException("The control connection is not open.");
-        }
-
-        var gateAcquired = false;
-        try
-        {
-            await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            gateAcquired = true;
-        }
-        catch (ObjectDisposedException)
-        {
-            throw new IOException("The control connection is closed.");
-        }
-
-        try
-        {
-            var writer = _writer;
-            if (Volatile.Read(ref _disposed) != 0 || writer is null)
-            {
-                throw new IOException("The control connection is closed.");
-            }
-
-            var tcs = new TaskCompletionSource<TorReply>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            lock (_pendingGate)
-            {
-                if (_closed || Volatile.Read(ref _disposed) != 0)
-                {
-                    throw new IOException("The control connection is closed.");
-                }
-
-                _pending.Enqueue(tcs);
-            }
-
-            var effectiveTimeout = TimeSpan.FromMilliseconds(Math.Clamp(CommandTimeout.TotalMilliseconds, 2000, 120000));
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(effectiveTimeout);
-
-            try
-            {
-                await writer.WriteLineAsync(command.AsMemory(), timeout.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                FailAllPending(new IOException("The control command was canceled while writing."));
-                throw;
-            }
-            catch (Exception writeEx)
-            {
-                var ioError = new IOException("Writing to the Tor control connection failed.", writeEx);
-                FailAllPending(ioError);
-                throw ioError;
-            }
-
-            // An abandoned entry deliberately stays in the queue so a late reply dequeues it and keeps
-            // replies aligned. Distinguish CommandTimeout (TimeoutException) from caller cancellation!
-            using var registration = timeout.Token.Register(() =>
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    tcs.TrySetCanceled(cancellationToken);
-                }
-                else
-                {
-                    tcs.TrySetException(new TimeoutException(
-                        $"Tor control command '{command.Split(' ')[0]}' timed out after {effectiveTimeout.TotalSeconds:0.#}s."));
-                }
-            });
-
-            return await tcs.Task.ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException)
-        {
-            throw new IOException("The control connection is closed.");
-        }
-        finally
-        {
-            if (gateAcquired)
-            {
-                try
-                {
-                    _commandGate.Release();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Disposed during concurrent shutdown.
-                }
-            }
-        }
-    }
-
-    /// <summary>Returns the value of a single-key GETINFO, or null when Tor does not know it.</summary>
-    public async Task<string?> GetInfoAsync(string key, CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            var reply = await SendAsync($"GETINFO {key}", cancellationToken).ConfigureAwait(false);
-            if (!reply.IsOk)
-            {
-                return null;
-            }
-
-            foreach (var line in reply.Lines)
-            {
-                var prefix = key + "=";
-                if (line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    return line[prefix.Length..];
-                }
-            }
-
-            return null;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            Log($"GETINFO {key} failed", ex, isRun: IsLogEnabled);
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// The value of a GETINFO key that Tor answers with a block of lines, such as circuit-status, one
-    /// entry per line. Empty when Tor does not know the key or has nothing for it.
-    /// </summary>
-    public async Task<IReadOnlyList<string>> GetInfoLinesAsync(string key, CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            var reply = await SendAsync($"GETINFO {key}", cancellationToken).ConfigureAwait(false);
-            if (!reply.IsOk)
-            {
-                return [];
-            }
-
-            var prefix = key + "=";
-            var start = -1;
-
-            for (var i = 0; i < reply.Lines.Count; i++)
-            {
-                if (reply.Lines[i].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    start = i;
-                    break;
-                }
-            }
-
-            if (start < 0)
-            {
-                return [];
-            }
-
-            var lines = new List<string>();
-
-            // A short value comes on the key's own line; a block starts on the next one.
-            var inline = reply.Lines[start][prefix.Length..];
-            if (inline.Length > 0)
-            {
-                lines.Add(inline);
-            }
-
-            // The last line is the closing "250 OK".
-            for (var i = start + 1; i < reply.Lines.Count - 1; i++)
-            {
-                lines.Add(reply.Lines[i]);
-            }
-
-            return lines;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            Log($"GETINFO {key} failed", ex, isRun: IsLogEnabled);
-            return [];
-        }
-    }
-
-    public async Task<long> GetTrafficAsync(bool read, CancellationToken cancellationToken = default)
-    {
-        var value = await GetInfoAsync(read ? "traffic/read" : "traffic/written", cancellationToken).ConfigureAwait(false);
-        return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
-    }
-
-    /// <summary>Two-letter country code for an address, resolved from Tor's bundled GeoIP database.</summary>
-    public async Task<string?> LookupCountryAsync(string ipAddress, CancellationToken cancellationToken = default)
-    {
-        var value = await GetInfoAsync($"ip-to-country/{ipAddress}", cancellationToken).ConfigureAwait(false);
-
-        if (string.IsNullOrWhiteSpace(value) || value.Equals("??", StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        return value.Trim();
-    }
-
-    public async Task<bool> NewIdentityAsync(CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            var reply = await SendAsync("SIGNAL NEWNYM", cancellationToken).ConfigureAwait(false);
-            return reply.IsOk;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            Log("SIGNAL NEWNYM failed", ex, isRun: IsLogEnabled);
-            return false;
-        }
-    }
-
-    private async Task ReadLoopAsync(CancellationToken cancellationToken)
-    {
-        if (_stream is null)
+        if (Stream is null)
         {
             return;
         }
 
-        using var reader = new StreamReader(_stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-        var responseBuffer = new List<string>();
-        var eventBuffer = new List<string>();
-        var activeIsEvent = false;
-        var responseInData = false;
-        var eventInData = false;
-        var code = 0;
+        using var reader = new StreamReader(
+            Stream,
+            new UTF8Encoding(false),
+            detectEncodingFromByteOrderMarks: false,
+            bufferSize: StreamBufferSize,
+            leaveOpen: true);
+
+        List<string> responseBuffer = [];
+        List<string> eventBuffer = [];
+        bool activeIsEvent = false;
+        bool responseInData = false;
+        bool eventInData = false;
 
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
                 }
 
-                // Inside a data block (the "250+key=" form) every line is data until a line holding
-                // a single dot, whatever it starts with. Circuit lines start with the circuit's
-                // number, and "123 BUILT ..." used to be read as a final status line, which ended the
-                // reply in the middle of its data and shifted every reply after it.
                 if (activeIsEvent ? eventInData : responseInData)
                 {
                     if (line == ".")
                     {
-                        if (activeIsEvent) eventInData = false; else responseInData = false;
+                        if (activeIsEvent)
+                        {
+                            eventInData = false;
+                        }
+                        else
+                        {
+                            responseInData = false;
+                        }
+
                         continue;
                     }
 
-                    // A data line that really starts with a dot is sent with a second one.
-                    var targetDataBuffer = activeIsEvent ? eventBuffer : responseBuffer;
+                    List<string> targetDataBuffer = activeIsEvent ? eventBuffer : responseBuffer;
                     targetDataBuffer.Add(line.StartsWith("..", StringComparison.Ordinal) ? line[1..] : line);
                     continue;
                 }
 
                 if (line.Length < 4 ||
-                    !int.TryParse(line.AsSpan(0, 3), NumberStyles.None, CultureInfo.InvariantCulture, out var lineCode) ||
+                    !int.TryParse(line.AsSpan(0, 3), NumberStyles.None, CultureInfo.InvariantCulture, out int lineCode) ||
                     line[3] is not (' ' or '-' or '+'))
                 {
                     (activeIsEvent ? eventBuffer : responseBuffer).Add(line);
                     continue;
                 }
 
-                code = lineCode;
-                activeIsEvent = code == 650;
-                var buffer = activeIsEvent ? eventBuffer : responseBuffer;
-                var separator = line[3];
-                var payload = line.Length > 4 ? line[4..] : string.Empty;
+                activeIsEvent = lineCode == AsyncEventReplyCode;
+                List<string> activeBuffer = activeIsEvent ? eventBuffer : responseBuffer;
+                char separator = line[3];
+                string payload = line.Length > 4 ? line[4..] : string.Empty;
 
                 if (separator == '+')
                 {
-                    buffer.Add(payload);
-                    if (activeIsEvent) eventInData = true; else responseInData = true;
+                    activeBuffer.Add(payload);
+                    if (activeIsEvent)
+                    {
+                        eventInData = true;
+                    }
+                    else
+                    {
+                        responseInData = true;
+                    }
+
                     continue;
                 }
 
                 if (separator == '-')
                 {
-                    buffer.Add(payload);
+                    activeBuffer.Add(payload);
                     continue;
                 }
 
-                // A space in the fourth position marks the final line of the reply.
-                buffer.Add(payload);
-                var reply = new TorReply(code, buffer.ToArray());
-                buffer.Clear();
+                activeBuffer.Add(payload);
+                var reply = new TorReply(lineCode, activeBuffer.ToArray());
+                activeBuffer.Clear();
                 activeIsEvent = false;
 
-                if (code == 650)
+                if (lineCode == AsyncEventReplyCode)
                 {
                     DispatchAsyncEvent(reply);
                 }
@@ -480,9 +692,9 @@ public sealed partial class TorControlClient : IAsyncDisposable
         {
             // Normal shutdown.
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("The control connection read loop stopped", ex, isRun: IsLogEnabled);
+            Log("The control connection read loop stopped", exception, isRun: IsLogEnabled);
         }
         finally
         {
@@ -492,33 +704,33 @@ public sealed partial class TorControlClient : IAsyncDisposable
             {
                 Disconnected?.Invoke();
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log("A Disconnected handler threw", ex, isRun: IsLogEnabled);
+                Log("A Disconnected handler threw", exception, isRun: IsLogEnabled);
             }
         }
     }
 
-    private void DispatchAsyncEvent(TorReply reply)
+    void DispatchAsyncEvent(TorReply reply)
     {
-        foreach (var line in reply.Lines)
+        foreach (string line in reply.Lines)
         {
             if (line.Contains("BOOTSTRAP", StringComparison.Ordinal))
             {
-                var match = BootstrapPattern().Match(line);
+                Match match = BootstrapPattern().Match(line);
                 if (match.Success)
                 {
-                    var progress = int.Parse(match.Groups["progress"].Value, CultureInfo.InvariantCulture);
-                    var tag = match.Groups["tag"].Success ? match.Groups["tag"].Value : string.Empty;
-                    var summary = match.Groups["summary"].Success ? match.Groups["summary"].Value : string.Empty;
+                    int progress = int.Parse(match.Groups["progress"].Value, CultureInfo.InvariantCulture);
+                    string tag = match.Groups["tag"].Success ? match.Groups["tag"].Value : string.Empty;
+                    string summary = match.Groups["summary"].Success ? match.Groups["summary"].Value : string.Empty;
 
                     try
                     {
                         BootstrapChanged?.Invoke(new BootstrapStatus(progress, tag, summary));
                     }
-                    catch (Exception ex)
+                    catch (Exception exception)
                     {
-                        Log("A BootstrapChanged handler threw", ex, isRun: IsLogEnabled);
+                        Log("A BootstrapChanged handler threw", exception, isRun: IsLogEnabled);
                     }
                 }
             }
@@ -527,90 +739,44 @@ public sealed partial class TorControlClient : IAsyncDisposable
             {
                 NoticeReceived?.Invoke(line);
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log("A NoticeReceived handler threw", ex, isRun: IsLogEnabled);
+                Log("A NoticeReceived handler threw", exception, isRun: IsLogEnabled);
             }
         }
     }
 
-    private void CompleteNextPending(TorReply reply)
+    void CompleteNextPending(TorReply reply)
     {
-        TaskCompletionSource<TorReply>? tcs = null;
+        TaskCompletionSource<TorReply>? pending = null;
 
-        lock (_pendingGate)
+        lock (PendingGate)
         {
-            if (_pending.Count > 0)
+            if (PendingReplies.Count > 0)
             {
-                tcs = _pending.Dequeue();
+                pending = PendingReplies.Dequeue();
             }
         }
 
-        tcs?.TrySetResult(reply);
+        pending?.TrySetResult(reply);
     }
 
-    private void FailAllPending(Exception exception)
+    void FailAllPending(Exception exception)
     {
-        lock (_pendingGate)
+        lock (PendingGate)
         {
-            _closed = true;
-            while (_pending.Count > 0)
+            Closed = true;
+            while (PendingReplies.Count > 0)
             {
-                _pending.Dequeue().TrySetException(exception);
+                PendingReplies.Dequeue().TrySetException(exception);
             }
         }
-    }
-
-    private int _disposed;
-
-    public async ValueTask DisposeAsync()
-    {
-        // Teardown can arrive from the connect path and from a process-exit handler at the same
-        // time; only the first caller does the work.
-        if (Interlocked.Exchange(ref _disposed, 1) == 1)
-        {
-            return;
-        }
-
-        FailAllPending(new IOException("The control connection is closing."));
-
-        try
-        {
-            if (_readerCts is not null)
-            {
-                await _readerCts.CancelAsync().ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex)
-        {
-            Log("Cancelling the control reader failed", ex, isRun: IsLogEnabled);
-        }
-
-        try
-        {
-            if (_readerTask is not null)
-            {
-                await _readerTask.WaitAsync(ReaderStopTimeout).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
-        {
-            // The reader is blocked on a dead socket; disposing the stream below releases it.
-        }
-        catch (Exception ex)
-        {
-            Log("Waiting for the control reader failed", ex, isRun: IsLogEnabled);
-        }
-
-        _writer?.Dispose();
-        _stream?.Dispose();
-        _client?.Dispose();
-        _readerCts?.Dispose();
-        _commandGate.Dispose();
     }
 
     [GeneratedRegex(
         """BOOTSTRAP\s+PROGRESS=(?<progress>\d+)(?:\s+TAG=(?<tag>\S+))?(?:\s+SUMMARY="(?<summary>[^"]*)")?""",
         RegexOptions.ExplicitCapture)]
     private static partial Regex BootstrapPattern();
+
+    #endregion
 }

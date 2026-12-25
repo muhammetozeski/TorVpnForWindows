@@ -167,8 +167,8 @@
                                 <Canvas x:Name="MapCanvas" Width="720" Height="300" ClipToBounds="True">
                                     <Path x:Name="MapLand"
                                           Canvas.Left="0" Canvas.Top="-12"
-                                          Fill="#FF2B3141"
-                                          Stroke="#FF3A4256"
+                                          Fill="{StaticResource MapLandFillBrush}"
+                                          Stroke="{StaticResource MapLandStrokeBrush}"
                                           StrokeThickness="0.6" />
                                     <Ellipse x:Name="MapHalo"
                                              Width="34" Height="34"
@@ -501,7 +501,7 @@
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <Border Grid.Row="0" Background="#FF101319"
+                    <Border Grid.Row="0" Background="{StaticResource LogSurfaceBrush}"
                             BorderBrush="{StaticResource BorderBrush}"
                             BorderThickness="1" CornerRadius="8">
                         <ListBox x:Name="LogList"
@@ -554,7 +554,7 @@
                 </Grid>
             </TabItem>
         </TabControl>
-        <Border x:Name="ShortcutToast" Grid.RowSpan="3" Panel.ZIndex="10" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="16,0,16,24" Padding="18,12" CornerRadius="14" Background="#CC000000" MouseLeftButtonUp="OnShortcutToastClick">
+        <Border x:Name="ShortcutToast" Grid.RowSpan="3" Panel.ZIndex="10" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="16,0,16,24" Padding="18,12" CornerRadius="14" Background="{StaticResource ToastBackdropBrush}" MouseLeftButtonUp="OnShortcutToastClick">
             <TextBlock x:Name="ShortcutToastText" Foreground="White" TextWrapping="Wrap" />
         </Border>
     </Grid>

@@ -6,38 +6,42 @@ using TorVpnForWindows.Core;
 namespace TorVpnForWindows.Verification;
 
 /// <summary>
-/// Checks how the control client reads Tor's replies, and how the entry address is found from them,
-/// against a stand-in for Tor's control port on 127.0.0.1 that answers with recorded reply shapes.
-///
-/// No Tor, no network, no privileges. The cookie file lives in a temporary folder that is removed.
+/// Exercises <see cref="TorControlClient"/> and <see cref="EntryNodeChecker"/> against a local
+/// loopback stand-in for Tor's control port with recorded protocol replies and edge cases.
 /// </summary>
 internal static class ControlCases
 {
-    private const string Bridge = "F228C0A440F33D338C8A38C9313BE5587533CD2B";
-    private const string Middle = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    private const string Exit = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-    private const string Relay = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    const string Bridge = "F228C0A440F33D338C8A38C9313BE5587533CD2B";
+    const string Middle = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const string Exit = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const string Relay = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    const int CookieLengthBytes = 32;
+    const int HandshakeTimeoutSeconds = 5;
 
-    private static int _failures;
+    static int Failures;
 
+    /// <summary>Runs every control-protocol, cookie-retry, and SOCKS5 verification case.</summary>
+    /// <param name="folder">Disposable temporary folder for synthetic cookie files.</param>
+    /// <returns><c>0</c> when every check passes; otherwise <c>1</c>.</returns>
     public static async Task<int> RunAsync(string folder)
     {
+        Failures = 0;
         Directory.CreateDirectory(folder);
-        var cookie = Path.Combine(folder, "control_auth_cookie");
-        await File.WriteAllBytesAsync(cookie, new byte[32]);
+        string cookiePath = Path.Combine(folder, "control_auth_cookie");
+        await File.WriteAllBytesAsync(cookiePath, new byte[CookieLengthBytes]);
 
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        using var stop = new CancellationTokenSource();
-        var server = ServeAsync(listener, stop.Token);
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var stopSource = new CancellationTokenSource();
+        Task serverTask = ServeAsync(listener, stopSource.Token);
 
         try
         {
             await using var control = new TorControlClient();
-            await control.ConnectAsync(port, cookie, CancellationToken.None);
+            await control.ConnectAsync(port, cookiePath, CancellationToken.None);
 
-            var circuits = await control.GetInfoLinesAsync("circuit-status");
+            IReadOnlyList<string> circuits = await control.GetCircuitStatusLinesAsync();
             Say($"circuit-status: {string.Join(" | ", circuits)}");
 
             Check("a data block keeps every line, including one that starts with a three digit number",
@@ -47,18 +51,20 @@ internal static class ControlCases
                 circuits.Count == 3 && circuits[2] == ".not the end");
 
             Check("the reply after a data block is still matched to its own command",
-                await control.GetInfoAsync("status/circuit-established") == "1");
+                await control.IsCircuitEstablishedAsync());
 
             Check("the first hop of the built circuit is the bridge",
                 EntryNodeChecker.FirstHopOf(circuits) == Bridge);
 
-            var withBridgeLine = await EntryNodeChecker.QueryAsync(control,
-                [$"obfs4 86.94.218.55:9085 {Bridge} cert=abc iat-mode=0"], CancellationToken.None);
+            EntryInfo? withBridgeLine = await EntryNodeChecker.QueryAsync(
+                control,
+                [$"obfs4 86.94.218.55:9085 {Bridge} cert=abc iat-mode=0"],
+                CancellationToken.None);
 
             Check("with the bridge line the entry is its address, and the country comes from Tor",
                 withBridgeLine is { Address: "86.94.218.55:9085", CountryCode: "NL" });
 
-            var fromDescriptor = await EntryNodeChecker.QueryAsync(control, [], CancellationToken.None);
+            EntryInfo? fromDescriptor = await EntryNodeChecker.QueryAsync(control, [], CancellationToken.None);
             Check("without a bridge line the address comes from the bridge's descriptor",
                 fromDescriptor is { Address: "86.94.218.55:9085", CountryCode: "NL" });
 
@@ -73,7 +79,7 @@ internal static class ControlCases
                 EntryNodeChecker.FromBridgeLines(Bridge, [$"86.94.218.55:9085 {Bridge}"]) == "86.94.218.55:9085");
 
             Check("a relay's address comes from its network status entry",
-                EntryNodeChecker.FromNetworkStatus([$"r guard AAAA BBBB 2026-09-14 09:00:00 1.2.3.4 9001 0", "s Fast Guard Running Stable Valid"]) == "1.2.3.4:9001");
+                EntryNodeChecker.FromNetworkStatus(["r guard AAAA BBBB 2026-09-14 09:00:00 1.2.3.4 9001 0", "s Fast Guard Running Stable Valid"]) == "1.2.3.4:9001");
 
             Check("a circuit that is only launched is not taken as the entry",
                 EntryNodeChecker.FirstHopOf(["5 LAUNCHED BUILD_FLAGS=NEED_CAPACITY PURPOSE=GENERAL"]) is null);
@@ -86,7 +92,7 @@ internal static class ControlCases
                 EntryNodeChecker.FromBridgeLines(Bridge, [$"Bridge webtunnel 192.0.2.3:1 {Bridge} url=https://x/"]) == "webtunnel");
 
             await control.DisposeAsync();
-            var disposedCleanly = false;
+            bool disposedCleanly = false;
             try
             {
                 await control.SendAsync("SIGNAL HALT");
@@ -95,56 +101,60 @@ internal static class ControlCases
             {
                 disposedCleanly = true;
             }
-            Check("sending after disposal throws IOException instead of ObjectDisposedException", disposedCleanly && !control.IsConnected);
+
+            Check("sending after disposal throws IOException instead of ObjectDisposedException",
+                disposedCleanly && !control.IsConnected);
 
             Check("515 cookie-rotation auth retry closes first socket cleanly without poisoning retry reader",
-                await VerifyCookieRotationAuthRetryAsync(folder));
+                await VerifyCookieRotationAuthRetryAsync(folder, dropConnectionWithoutReply: false));
+
+            Check("cookie-rotation immediate socket close (IOException) retries cleanly with fresh cookie",
+                await VerifyCookieRotationAuthRetryAsync(folder, dropConnectionWithoutReply: true));
 
             Check("SOCKS5 client connects with remote domain resolution (ATYP 0x03)",
                 await VerifySocks5DomainHandshakeAsync());
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Fail($"run: {ex}");
+            Fail($"run: {exception}");
         }
         finally
         {
-            await stop.CancelAsync();
+            await stopSource.CancelAsync();
             listener.Stop();
 
             try
             {
-                await server;
+                await serverTask;
             }
-            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException or IOException)
+            catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException or SocketException or IOException)
             {
-                // Stopped on purpose.
+                // Listener was stopped intentionally at test completion.
             }
 
             Directory.Delete(folder, recursive: true);
         }
 
-        Say(_failures == 0 ? "RESULT: ALL CHECKS PASSED" : $"RESULT: {_failures} CHECK(S) FAILED");
-        return _failures == 0 ? 0 : 1;
+        Say(Failures == 0 ? "RESULT: ALL CHECKS PASSED" : $"RESULT: {Failures} CHECK(S) FAILED");
+        return Failures == 0 ? 0 : 1;
     }
 
-    /// <summary>Answers one client the way Tor's control port does.</summary>
-    private static async Task ServeAsync(TcpListener listener, CancellationToken token)
+    static async Task ServeAsync(TcpListener listener, CancellationToken cancellationToken)
     {
-        using var client = await listener.AcceptTcpClientAsync(token);
-        using var stream = client.GetStream();
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        using NetworkStream stream = client.GetStream();
         using var reader = new StreamReader(stream, new UTF8Encoding(false));
         await using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { NewLine = "\r\n", AutoFlush = true };
 
-        while (!token.IsCancellationRequested)
+        while (!cancellationToken.IsCancellationRequested)
         {
-            var command = await reader.ReadLineAsync(token);
+            string? command = await reader.ReadLineAsync(cancellationToken);
             if (command is null)
             {
                 return;
             }
 
-            var reply = command switch
+            string reply = command switch
             {
                 _ when command.StartsWith("AUTHENTICATE", StringComparison.Ordinal) => "250 OK",
                 "SETEVENTS STATUS_CLIENT" => "250 OK",
@@ -158,8 +168,6 @@ internal static class ControlCases
                     "250 OK",
 
                 "GETINFO status/circuit-established" => "250-status/circuit-established=1\r\n650 NOTICE interleaved\r\n250 OK",
-
-                // A bridge is not in the consensus; Tor answers with an error.
                 $"GETINFO ns/id/{Bridge}" => $"552 Unrecognized key \"ns/id/{Bridge}\"",
 
                 $"GETINFO desc/id/{Bridge}" =>
@@ -178,37 +186,37 @@ internal static class ControlCases
         }
     }
 
-    private static async Task<bool> VerifySocks5DomainHandshakeAsync()
+    static async Task<bool> VerifySocks5DomainHandshakeAsync()
     {
         using var socksListener = new TcpListener(IPAddress.Loopback, 0);
         socksListener.Start();
-        var socksPort = ((IPEndPoint)socksListener.LocalEndpoint).Port;
+        int socksPort = ((IPEndPoint)socksListener.LocalEndpoint).Port;
 
-        var serverTask = Task.Run(async () =>
+        Task<(byte AddressType, string Host)> serverTask = Task.Run(async () =>
         {
             try
             {
-                using var client = await socksListener.AcceptTcpClientAsync();
-                using var stream = client.GetStream();
-                var greeting = new byte[16];
-                var read = await stream.ReadAsync(greeting.AsMemory(0, 3));
-                if (read < 3 || greeting[0] != 0x05)
+                using TcpClient client = await socksListener.AcceptTcpClientAsync();
+                using NetworkStream stream = client.GetStream();
+                byte[] greeting = new byte[16];
+                int bytesRead = await stream.ReadAsync(greeting.AsMemory(0, 3));
+                if (bytesRead < 3 || greeting[0] != 0x05)
                 {
-                    return (Atyp: (byte)0, Host: string.Empty);
+                    return (AddressType: (byte)0, Host: string.Empty);
                 }
 
                 await stream.WriteAsync(new byte[] { 0x05, 0x00 });
-                var header = new byte[5];
+                byte[] header = new byte[5];
                 await stream.ReadExactlyAsync(header);
-                var atyp = header[3];
-                if (atyp != 0x03)
+                byte addressType = header[3];
+                if (addressType != 0x03)
                 {
-                    return (Atyp: atyp, Host: string.Empty);
+                    return (AddressType: addressType, Host: string.Empty);
                 }
 
-                var hostBytes = new byte[header[4]];
+                byte[] hostBytes = new byte[header[4]];
                 await stream.ReadExactlyAsync(hostBytes);
-                return (Atyp: atyp, Host: Encoding.ASCII.GetString(hostBytes));
+                return (AddressType: addressType, Host: Encoding.ASCII.GetString(hostBytes));
             }
             finally
             {
@@ -217,62 +225,64 @@ internal static class ControlCases
         });
 
         _ = await ExitIpChecker.QueryAsync(socksPort, control: null, CancellationToken.None);
-        var observed = await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
-        return observed.Atyp == 0x03 &&
-               string.Equals(observed.Host, "check.torproject.org", StringComparison.OrdinalIgnoreCase);
+        (byte addressType, string host) = await serverTask.WaitAsync(TimeSpan.FromSeconds(HandshakeTimeoutSeconds));
+        return addressType == 0x03 &&
+               string.Equals(host, "check.torproject.org", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static async Task<bool> VerifyCookieRotationAuthRetryAsync(string folder)
+    static async Task<bool> VerifyCookieRotationAuthRetryAsync(string folder, bool dropConnectionWithoutReply)
     {
-        var retryCookiePath = Path.Combine(folder, "retry_auth_cookie");
-        var staleCookie = Enumerable.Range(0, 32).Select(i => (byte)(0xA0 + i)).ToArray();
-        var freshCookie = Enumerable.Range(0, 32).Select(i => (byte)(0x10 + i)).ToArray();
-        var freshHex = Convert.ToHexString(freshCookie);
+        string cookieFileName = dropConnectionWithoutReply ? "retry_drop_cookie" : "retry_515_cookie";
+        string retryCookiePath = Path.Combine(folder, cookieFileName);
+        byte[] staleCookie = Enumerable.Range(0, CookieLengthBytes).Select(static index => (byte)(0xA0 + index)).ToArray();
+        byte[] freshCookie = Enumerable.Range(0, CookieLengthBytes).Select(static index => (byte)(0x10 + index)).ToArray();
+        string freshHex = Convert.ToHexString(freshCookie);
         await File.WriteAllBytesAsync(retryCookiePath, staleCookie);
 
         using var retryListener = new TcpListener(IPAddress.Loopback, 0);
         retryListener.Start();
-        var port = ((IPEndPoint)retryListener.LocalEndpoint).Port;
+        int port = ((IPEndPoint)retryListener.LocalEndpoint).Port;
 
-        var serverTask = Task.Run(async () =>
+        Task<bool> serverTask = Task.Run(async () =>
         {
-            // Connection 1: client authenticates with stale cookie -> overwrite cookie with freshCookie and reply 515.
-            using (var first = await retryListener.AcceptTcpClientAsync())
-            await using (var s1 = first.GetStream())
-            using (var r1 = new StreamReader(s1, Encoding.ASCII))
-            await using (var w1 = new StreamWriter(s1, Encoding.ASCII) { AutoFlush = true, NewLine = "\r\n" })
+            using (TcpClient firstClient = await retryListener.AcceptTcpClientAsync())
+            await using (NetworkStream firstStream = firstClient.GetStream())
+            using (var firstReader = new StreamReader(firstStream, Encoding.ASCII))
+            await using (var firstWriter = new StreamWriter(firstStream, Encoding.ASCII) { AutoFlush = true, NewLine = "\r\n" })
             {
-                _ = await r1.ReadLineAsync();
+                _ = await firstReader.ReadLineAsync();
                 await File.WriteAllBytesAsync(retryCookiePath, freshCookie);
-                await w1.WriteLineAsync("515 Authentication failed: Wrong length or stale cookie");
+                if (!dropConnectionWithoutReply)
+                {
+                    await firstWriter.WriteLineAsync("515 Authentication failed: Wrong length or stale cookie");
+                }
             }
 
-            // Connection 2: client must reconnect with freshCookie and complete SETEVENTS + GETINFO cleanly.
-            using (var second = await retryListener.AcceptTcpClientAsync())
-            await using (var s2 = second.GetStream())
-            using (var r2 = new StreamReader(s2, Encoding.ASCII))
-            await using (var w2 = new StreamWriter(s2, Encoding.ASCII) { AutoFlush = true, NewLine = "\r\n" })
+            using (TcpClient secondClient = await retryListener.AcceptTcpClientAsync())
+            await using (NetworkStream secondStream = secondClient.GetStream())
+            using (var secondReader = new StreamReader(secondStream, Encoding.ASCII))
+            await using (var secondWriter = new StreamWriter(secondStream, Encoding.ASCII) { AutoFlush = true, NewLine = "\r\n" })
             {
-                var authLine = await r2.ReadLineAsync();
+                string? authLine = await secondReader.ReadLineAsync();
                 if (!string.Equals(authLine, $"AUTHENTICATE {freshHex}", StringComparison.OrdinalIgnoreCase))
                 {
-                    await w2.WriteLineAsync("515 Unexpected cookie");
+                    await secondWriter.WriteLineAsync("515 Unexpected cookie");
                     return false;
                 }
 
-                await w2.WriteLineAsync("250 OK");
-                var setEvents = await r2.ReadLineAsync();
+                await secondWriter.WriteLineAsync("250 OK");
+                string? setEvents = await secondReader.ReadLineAsync();
                 if (setEvents is null || !setEvents.StartsWith("SETEVENTS ", StringComparison.Ordinal))
                 {
                     return false;
                 }
 
-                await w2.WriteLineAsync("250 OK");
-                var getInfo = await r2.ReadLineAsync();
+                await secondWriter.WriteLineAsync("250 OK");
+                string? getInfo = await secondReader.ReadLineAsync();
                 if (string.Equals(getInfo, "GETINFO status/circuit-established", StringComparison.Ordinal))
                 {
-                    await w2.WriteLineAsync("250-status/circuit-established=1");
-                    await w2.WriteLineAsync("250 OK");
+                    await secondWriter.WriteLineAsync("250-status/circuit-established=1");
+                    await secondWriter.WriteLineAsync("250 OK");
                 }
 
                 return true;
@@ -281,12 +291,12 @@ internal static class ControlCases
 
         await using var retryClient = new TorControlClient();
         await retryClient.ConnectAsync(port, retryCookiePath, CancellationToken.None);
-        var val = await retryClient.GetInfoAsync("status/circuit-established");
-        var serverOk = await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
-        return serverOk && val == "1";
+        bool established = await retryClient.IsCircuitEstablishedAsync();
+        bool serverSucceeded = await serverTask.WaitAsync(TimeSpan.FromSeconds(HandshakeTimeoutSeconds));
+        return serverSucceeded && established;
     }
 
-    private static void Check(string name, bool passed)
+    static void Check(string name, bool passed)
     {
         if (passed)
         {
@@ -297,11 +307,11 @@ internal static class ControlCases
         Fail(name);
     }
 
-    private static void Fail(string name)
+    static void Fail(string name)
     {
-        _failures++;
+        Failures++;
         Say($"FAIL  {name}");
     }
 
-    private static void Say(string line) => Console.WriteLine(line);
+    static void Say(string line) => Console.WriteLine(line);
 }

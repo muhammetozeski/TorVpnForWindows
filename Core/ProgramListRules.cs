@@ -3,30 +3,31 @@ using TorVpnForWindows.Config;
 namespace TorVpnForWindows.Core;
 
 /// <summary>
-/// Turns the entries of a program list into what the enforcing parts need: every spelling of each
-/// executable, with Tor's own processes and this application taken out, because those are always
-/// allowed whatever a list says.
+/// Expands user program-list entries into all canonical, 8.3 short-name, upgraded package, and
+/// unprefixed Win32 spellings while filtering out core tunnel infrastructure binaries.
 /// </summary>
 public static class ProgramListRules
 {
     const bool IsLogEnabled = true;
+
     /// <summary>
-    /// Every spelling of the entries: each as stored, as the file system resolves it now, and the
-    /// short form of that. The stored path is kept even when the file is gone, so a program that is
-    /// reinstalled to the same place is covered again without touching the list.
+    /// Expands <paramref name="entries"/> into every equivalent file-system spelling a running process
+    /// can report, retaining stored missing paths so reinstalled applications remain covered.
     /// </summary>
+    /// <param name="entries">Stored executable path entries.</param>
+    /// <returns>Case-insensitively deduplicated executable path spellings.</returns>
     public static IReadOnlyList<string> SpellingsOf(IEnumerable<string> entries)
     {
-        var spellings = new List<string>();
+        List<string> spellings = [];
 
-        foreach (var rawEntry in entries)
+        foreach (string rawEntry in entries)
         {
             if (string.IsNullOrWhiteSpace(rawEntry))
             {
                 continue;
             }
 
-            var cleaned = Environment.ExpandEnvironmentVariables(rawEntry.Trim().Trim('"').Trim());
+            string cleaned = Environment.ExpandEnvironmentVariables(rawEntry.Trim().Trim('"').Trim());
             string normalizedEntry;
             try
             {
@@ -37,17 +38,17 @@ public static class ProgramListRules
                 normalizedEntry = cleaned;
             }
 
-            Add(spellings, normalizedEntry);
-            foreach (var entrySpelling in ExecutablePaths.SpellingsOf(normalizedEntry))
+            AddWithUnprefixedWin32Form(spellings, normalizedEntry);
+            foreach (string entrySpelling in ExecutablePaths.SpellingsOf(normalizedEntry))
             {
-                Add(spellings, entrySpelling);
+                AddWithUnprefixedWin32Form(spellings, entrySpelling);
             }
 
-            foreach (var canonical in ExecutablePaths.ResolveInstalledTargets(normalizedEntry))
+            foreach (string installedTarget in ExecutablePaths.ResolveInstalledTargets(normalizedEntry))
             {
-                foreach (var spelling in ExecutablePaths.SpellingsOf(canonical))
+                foreach (string targetSpelling in ExecutablePaths.SpellingsOf(installedTarget))
                 {
-                    Add(spellings, spelling);
+                    AddWithUnprefixedWin32Form(spellings, targetSpelling);
                 }
             }
         }
@@ -56,12 +57,15 @@ public static class ProgramListRules
     }
 
     /// <summary>
-    /// The spellings with Tor, its transports, sing-box and this application removed. Blocking any of
-    /// them, or sending them into the tunnel they provide, would take the whole connection down.
+    /// Filters out Tor, its pluggable transports, <c>sing-box</c>, and this host executable from
+    /// <paramref name="spellings"/> so user lists can never block or loop the tunnel's own binaries.
     /// </summary>
+    /// <param name="spellings">Expanded program-list spellings.</param>
+    /// <param name="binaries">Resolved helper binaries for the session.</param>
+    /// <returns>Spellings with all infrastructure binaries removed.</returns>
     public static IReadOnlyList<string> WithoutInfrastructure(IReadOnlyList<string> spellings, Binaries binaries)
     {
-        var infrastructure = binaries.InfrastructurePaths
+        HashSet<string> infrastructure = binaries.InfrastructurePaths
             .Concat([
                 binaries.Tor.Path,
                 binaries.Lyrebird.Path,
@@ -75,9 +79,8 @@ public static class ProgramListRules
             .SelectMany(static path => SpellingsOf([path!]))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var kept = new List<string>();
-
-        foreach (var spelling in spellings)
+        List<string> kept = [];
+        foreach (string spelling in spellings)
         {
             if (infrastructure.Contains(spelling))
             {
@@ -91,7 +94,10 @@ public static class ProgramListRules
         return kept;
     }
 
-    /// <summary>A short description of a list for the log.</summary>
+    /// <summary>Formats a concise diagnostic summary of <paramref name="lists"/> for log output.</summary>
+    /// <param name="name">Logical list title (for example, <c>Internet lists</c> or <c>Tunnel lists</c>).</param>
+    /// <param name="lists">Program list mode and entries.</param>
+    /// <returns>Single-line diagnostic description.</returns>
     public static string Describe(string name, ProgramLists lists) => lists.Mode switch
     {
         ProgramListMode.Whitelist => $"{name}: white list, {lists.Whitelist.Length} program(s)",
@@ -99,26 +105,18 @@ public static class ProgramListRules
         _ => $"{name}: off"
     };
 
-    private static void Add(List<string> spellings, string spelling)
+    static void AddWithUnprefixedWin32Form(List<string> spellings, string spelling)
     {
         AddExact(spellings, spelling);
 
-        // Long paths (>= MAX_PATH) may retain the Win32 extended device prefix (\\?\) from canonicalization,
-        // whereas QueryFullProcessImageNameW (used by sing-box process_path_regex) emits unprefixed Win32 paths.
-        if (spelling.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        string unprefixed = ExecutablePaths.StripExtendedDevicePrefixUnconditionally(spelling);
+        if (!string.Equals(unprefixed, spelling, StringComparison.Ordinal))
         {
-            AddExact(spellings, @"\\" + spelling[8..]);
-        }
-        else if (spelling.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase) &&
-                 spelling.Length > 6 &&
-                 char.IsAsciiLetter(spelling[4]) &&
-                 spelling[5] == ':')
-        {
-            AddExact(spellings, spelling[4..]);
+            AddExact(spellings, unprefixed);
         }
     }
 
-    private static void AddExact(List<string> spellings, string spelling)
+    static void AddExact(List<string> spellings, string spelling)
     {
         if (!string.IsNullOrWhiteSpace(spelling) &&
             !spellings.Contains(spelling, StringComparer.OrdinalIgnoreCase))

@@ -1,64 +1,106 @@
-using System.Collections.Concurrent;
-using System.Collections;
-using System.Text;
+using TorVpnForWindows.Localization;
 
 namespace TorVpnForWindows.Core;
 
+/// <summary>Identifies which process produced a diagnostic log entry.</summary>
 public enum LogSource
 {
+    /// <summary>The host WPF application and its supervision/networking services.</summary>
     App,
+
+    /// <summary>The <c>tor.exe</c> daemon or its <c>lyrebird.exe</c> pluggable transport.</summary>
     Tor,
+
+    /// <summary>The <c>sing-box.exe</c> Wintun routing engine.</summary>
     SingBox
 }
 
+/// <summary>Immutable log record stored in the bounded UI buffer and written to disk.</summary>
+/// <param name="Timestamp">Local wall-clock timestamp when the record was captured.</param>
+/// <param name="Source">Originating application or helper process.</param>
+/// <param name="Message">Formatted single- or multi-line diagnostic text.</param>
 public sealed record LogEntry(DateTime Timestamp, LogSource Source, string Message)
 {
+    /// <summary>Preformatted fixed-column string rendered in the Log tab list.</summary>
     public string Display => $"{Timestamp:HH:mm:ss}  [{Source,-7}]  {Message}";
 }
 
 /// <summary>
-/// Single log sink for the application and both child processes. Keeps a bounded in-memory ring
-/// for the UI and appends everything to a rolling file on disk.
+/// Central diagnostic log sink for the application and its helper processes, providing repeat-burst
+/// collapsing, a bounded in-memory ring buffer for the UI, and size-rotated UTF-8 file persistence.
 /// </summary>
+[ShowInUISection(AdvancedSection.ProcessesAndLogging, Order = 33)]
 public static partial class Logger
 {
     const bool IsLogEnabled = true;
+    const int WritesBetweenSizeChecks = 500;
+    const string RolledFileSuffix = ".1";
 
-    [ShowInUI(Min = 100, Max = 50000, UnitKey = nameof(Localization.Strings.AdvUnitLines), Order = 1)]
+    /// <summary>Maximum number of recent log entries kept in memory for the Log tab.</summary>
+    [ShowInUI(Min = 100, Max = 50000, UnitKey = nameof(Strings.AdvUnitLines), Order = 1)]
     public static int MaxInMemory = 2000;
 
-    [ShowInUI(Min = 262144, Max = 104857600, UnitKey = nameof(Localization.Strings.AdvUnitBytes), Order = 2)]
+    /// <summary>Maximum byte size of <c>app.log</c> before rotating it to <c>app.log.1</c>.</summary>
+    [ShowInUI(Min = 262144, Max = 104857600, UnitKey = nameof(Strings.AdvUnitBytes), Order = 2)]
     public static long MaxFileBytes = 4 * 1024 * 1024;
 
-    private static readonly ConcurrentQueue<LogEntry> Buffer = new();
-    private static readonly Lock FileGate = new();
-    private static bool _fileReady;
+    /// <summary>Number of consecutive identical messages allowed before collapsing subsequent repeats.</summary>
+    [ShowInUI(Min = 2, Max = 1000, Order = 3)]
+    public static int RepeatsBeforeCollapsing = 10;
 
-    private const int WritesBetweenSizeChecks = 500;
-    private static int _writesSinceSizeCheck;
+    /// <summary>Minimum interval between running repeat-count summary lines during an active log flood.</summary>
+    [ShowInUI(Min = 1, Max = 120, Order = 4)]
+    public static TimeSpan RepeatSummaryInterval = TimeSpan.FromSeconds(5);
 
+    static readonly ConcurrentQueue<LogEntry> Buffer = new();
+    static readonly Lock FileGate = new();
+    static readonly Lock RepeatGate = new();
+
+    static bool FileReady;
+    static int WritesSinceSizeCheck;
+    static string? LastRepeatKey;
+    static string? LastRepeatText;
+    static LogSource LastRepeatSource;
+    static int RepeatCount;
+    static DateTime RepeatFirstAt;
+    static DateTime RepeatLastAt;
+    static DateTime LastSummaryAt = DateTime.MinValue;
+
+    /// <summary>Raised synchronously for each non-suppressed log entry so open UI views can append it.</summary>
     public static event Action<LogEntry>? Entry;
 
-    public static IReadOnlyList<LogEntry> Snapshot() => Buffer.ToArray();
+    /// <summary>Returns a point-in-time array copy of the in-memory ring buffer.</summary>
+    /// <returns>Currently buffered log entries ordered from oldest to newest.</returns>
+    public static IReadOnlyList<LogEntry> Snapshot() => [.. Buffer];
 
-    /// <summary>Formats a record or collection once, retaining complete exception details.</summary>
-    /// <param name="message">Text, a data object, or a collection to record.</param>
-    /// <param name="exception">The failure associated with the operation, including inner exceptions.</param>
-    /// <param name="source">The application or child process producing the record.</param>
-    /// <param name="isRun">The originating component's logging switch.</param>
+    /// <summary>Formats an object, string, or collection together with an optional exception and writes it to the log.</summary>
+    /// <param name="message">Text, structured value, or <see cref="IEnumerable"/> collection to record.</param>
+    /// <param name="exception">Optional exception whose full chain and stack trace are appended.</param>
+    /// <param name="source">Originating component or child process stream.</param>
+    /// <param name="isRun">Caller class logging switch; <c>false</c> skips formatting and output.</param>
     public static void Log(object? message, Exception? exception = null, LogSource source = LogSource.App, bool isRun = true)
     {
-        if (!isRun || !IsLogEnabled) return;
+        if (!isRun || !IsLogEnabled)
+        {
+            return;
+        }
+
         string text = message switch
         {
             null => string.Empty,
             string value => value,
-            IEnumerable values => string.Join(Environment.NewLine, values.Cast<object?>().Select(value => value?.ToString() ?? "null")),
+            IEnumerable values => string.Join(
+                Environment.NewLine,
+                values.Cast<object?>().Select(static value => value?.ToString() ?? "null")),
             _ => message.ToString() ?? string.Empty
         };
+
         Write(source, exception is null ? text : $"{text}: {exception}");
     }
 
+    /// <summary>Appends a non-empty message for <paramref name="source"/> after applying repeat-burst suppression.</summary>
+    /// <param name="source">Originating stream identifier.</param>
+    /// <param name="message">Raw message text.</param>
     public static void Write(LogSource source, string message)
     {
         if (string.IsNullOrWhiteSpace(message))
@@ -66,9 +108,8 @@ public static partial class Logger
             return;
         }
 
-        var text = message.TrimEnd();
-
-        if (ShouldSuppressAsRepeat(source, text, out var summary))
+        string text = message.TrimEnd();
+        if (ShouldSuppressAsRepeat(source, text, out string? summary))
         {
             if (summary is null)
             {
@@ -79,7 +120,6 @@ public static partial class Logger
         }
 
         var entry = new LogEntry(DateTime.Now, source, text);
-
         Buffer.Enqueue(entry);
         while (Buffer.Count > MaxInMemory && Buffer.TryDequeue(out _))
         {
@@ -91,106 +131,13 @@ public static partial class Logger
         {
             Entry?.Invoke(entry);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            // A misbehaving UI subscriber must never take down logging.
-            ReportLogFailure("A log subscriber failed", ex);
+            ReportLogFailure("A log subscriber failed", exception);
         }
     }
 
-    // Collapses a message that keeps repeating.
-    //
-    // A network that goes away while the tunnel is up makes sing-box report an unreachable route for
-    // every connection Tor attempts. One such night produced 323,692 identical lines and a 347 MB
-    // file, which buried the handful of lines that actually said what happened.
-    //
-    // The first ten are written as they arrive. After that the message becomes a single running line
-    // carrying the count and the span it covers, rewritten as the count grows, so the information is
-    // all still there and takes one line instead of hundreds of thousands.
-    [ShowInUI(Min = 2, Max = 1000, Order = 3)]
-    public static int RepeatsBeforeCollapsing = 10;
-
-    [ShowInUI(Min = 1, Max = 120, Order = 4)]
-    public static TimeSpan RepeatSummaryInterval = TimeSpan.FromSeconds(5);
-
-    private static string? _lastKey;
-    private static string? _lastText;
-    private static LogSource _lastSource;
-    private static int _repeatCount;
-    private static DateTime _repeatFirstAt;
-    private static DateTime _repeatLastAt;
-    private static DateTime _lastSummaryAt = DateTime.MinValue;
-    private static readonly Lock RepeatGate = new();
-
-    private static string RepeatSummary(string text, int count, DateTime from, DateTime to) =>
-        $"{text}   [repeated {count} times from {from:yyyy.MM.dd HH.mm.ss} to {to:yyyy.MM.dd HH.mm.ss}]";
-
-    private static bool ShouldSuppressAsRepeat(LogSource source, string text, out string? summary)
-    {
-        summary = null;
-        var now = DateTime.Now;
-
-        // Child process lines carry a timestamp and a connection id, so compare what is left after
-        // the numbers are stripped; otherwise every repeat looks unique.
-        var key = source + "|" + DigitRun().Replace(text, "#");
-
-        lock (RepeatGate)
-        {
-            if (key != _lastKey)
-            {
-                FlushPendingRepeat();
-
-                _lastKey = key;
-                _lastText = text;
-                _lastSource = source;
-                _repeatCount = 1;
-                _repeatFirstAt = now;
-                _repeatLastAt = now;
-                _lastSummaryAt = DateTime.MinValue;
-                return false;
-            }
-
-            _repeatCount++;
-            _repeatLastAt = now;
-
-            if (_repeatCount <= RepeatsBeforeCollapsing)
-            {
-                return false;
-            }
-
-            // Rewriting the running total on every single repeat would put the flood back, so it is
-            // refreshed on an interval. The final count is written when the burst ends.
-            if (now - _lastSummaryAt < RepeatSummaryInterval)
-            {
-                return true;
-            }
-
-            _lastSummaryAt = now;
-            summary = RepeatSummary(text, _repeatCount, _repeatFirstAt, _repeatLastAt);
-            return true;
-        }
-    }
-
-    /// <summary>
-    /// Writes the closing count for a burst that has just ended. Call inside <see cref="RepeatGate"/>.
-    /// </summary>
-    private static void FlushPendingRepeat()
-    {
-        if (_repeatCount <= RepeatsBeforeCollapsing || _lastText is null)
-        {
-            return;
-        }
-
-        AppendToFile(new LogEntry(
-            _repeatLastAt,
-            _lastSource,
-            RepeatSummary(_lastText, _repeatCount, _repeatFirstAt, _repeatLastAt)));
-
-        _repeatCount = 0;
-        _lastText = null;
-    }
-
-    /// <summary>Writes any outstanding repeat count, so a burst still running at exit is recorded.</summary>
+    /// <summary>Flushes any pending collapsed repeat count to disk prior to process shutdown.</summary>
     public static void Flush()
     {
         try
@@ -198,36 +145,97 @@ public static partial class Logger
             lock (RepeatGate)
             {
                 FlushPendingRepeat();
-                _lastKey = null;
+                LastRepeatKey = null;
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            System.Diagnostics.Debug.WriteLine($"Flushing the log failed: {ex.Message}");
+            Debug.WriteLine($"Flushing the log failed: {exception.Message}");
         }
     }
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"\d+")]
-    private static partial System.Text.RegularExpressions.Regex DigitRun();
+    /// <summary>Formats a collapsed repeat summary line spanning <paramref name="firstTimestamp"/> to <paramref name="lastTimestamp"/>.</summary>
+    static string RepeatSummary(string text, int count, DateTime firstTimestamp, DateTime lastTimestamp) =>
+        $"{text}   [repeated {count} times from {firstTimestamp:yyyy.MM.dd HH.mm.ss} to {lastTimestamp:yyyy.MM.dd HH.mm.ss}]";
 
-    private static void AppendToFile(LogEntry entry)
+    /// <summary>
+    /// Determines whether <paramref name="text"/> is part of a consecutive repeat burst after
+    /// normalizing variable digit runs (timestamps, ports, connection IDs).
+    /// </summary>
+    static bool ShouldSuppressAsRepeat(LogSource source, string text, out string? summary)
+    {
+        summary = null;
+        DateTime now = DateTime.Now;
+        string repeatKey = $"{source}|{DigitRun().Replace(text, "#")}";
+
+        lock (RepeatGate)
+        {
+            if (repeatKey != LastRepeatKey)
+            {
+                FlushPendingRepeat();
+                LastRepeatKey = repeatKey;
+                LastRepeatText = text;
+                LastRepeatSource = source;
+                RepeatCount = 1;
+                RepeatFirstAt = now;
+                RepeatLastAt = now;
+                LastSummaryAt = DateTime.MinValue;
+                return false;
+            }
+
+            RepeatCount++;
+            RepeatLastAt = now;
+
+            if (RepeatCount <= RepeatsBeforeCollapsing)
+            {
+                return false;
+            }
+
+            if (now - LastSummaryAt < RepeatSummaryInterval)
+            {
+                return true;
+            }
+
+            LastSummaryAt = now;
+            summary = RepeatSummary(text, RepeatCount, RepeatFirstAt, RepeatLastAt);
+            return true;
+        }
+    }
+
+    /// <summary>Writes the closing repeat count for a burst that has just ended (caller holds <see cref="RepeatGate"/>).</summary>
+    static void FlushPendingRepeat()
+    {
+        if (RepeatCount <= RepeatsBeforeCollapsing || LastRepeatText is null)
+        {
+            return;
+        }
+
+        AppendToFile(new LogEntry(
+            RepeatLastAt,
+            LastRepeatSource,
+            RepeatSummary(LastRepeatText, RepeatCount, RepeatFirstAt, RepeatLastAt)));
+
+        RepeatCount = 0;
+        LastRepeatText = null;
+    }
+
+    /// <summary>Appends <paramref name="entry"/> to <see cref="AppPaths.AppLogFile"/> and checks periodic size rotation.</summary>
+    static void AppendToFile(LogEntry entry)
     {
         try
         {
             lock (FileGate)
             {
-                if (!_fileReady)
+                if (!FileReady)
                 {
                     Directory.CreateDirectory(AppPaths.LogDir);
                     RollIfTooLarge();
-                    _fileReady = true;
+                    FileReady = true;
                 }
 
-                // Checked while running, not only at startup. Rolling once on open meant a long
-                // session wrote into a single file until it stopped, however large it became.
-                if (++_writesSinceSizeCheck >= WritesBetweenSizeChecks)
+                if (++WritesSinceSizeCheck >= WritesBetweenSizeChecks)
                 {
-                    _writesSinceSizeCheck = 0;
+                    WritesSinceSizeCheck = 0;
                     RollIfTooLarge();
                 }
 
@@ -237,14 +245,14 @@ public static partial class Logger
                     Encoding.UTF8);
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            // Disk logging is best effort; the in-memory log remains available in the UI.
-            ReportLogFailure($"Could not append to {AppPaths.AppLogFile}", ex);
+            ReportLogFailure($"Could not append to {AppPaths.AppLogFile}", exception);
         }
     }
 
-    private static void RollIfTooLarge()
+    /// <summary>Rotates <see cref="AppPaths.AppLogFile"/> to <c>app.log.1</c> when its size reaches <see cref="MaxFileBytes"/>.</summary>
+    static void RollIfTooLarge()
     {
         try
         {
@@ -254,25 +262,24 @@ public static partial class Logger
                 return;
             }
 
-            var previous = AppPaths.AppLogFile + ".1";
-            if (File.Exists(previous))
+            string previousPath = AppPaths.AppLogFile + RolledFileSuffix;
+            if (File.Exists(previousPath))
             {
-                File.Delete(previous);
+                File.Delete(previousPath);
             }
 
-            file.MoveTo(previous);
+            file.MoveTo(previousPath);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            // If rolling fails the log simply keeps growing; not worth failing startup over.
-            ReportLogFailure($"Could not rotate {AppPaths.AppLogFile}", ex);
+            ReportLogFailure($"Could not rotate {AppPaths.AppLogFile}", exception);
         }
     }
 
-    /// <summary>Records a logger failure without calling the logger recursively or replacing the original error.</summary>
+    /// <summary>Writes logger sink failures directly to <see cref="AppPaths.EmergencyLogFile"/> without recursion.</summary>
     static void ReportLogFailure(string message, Exception exception)
     {
-        var text = $"{DateTime.Now:O} {message}: {exception}{Environment.NewLine}";
+        string text = $"{DateTime.Now:O} {message}: {exception}{Environment.NewLine}";
         try
         {
             Directory.CreateDirectory(AppPaths.LogDir);
@@ -286,8 +293,11 @@ public static partial class Logger
             }
             catch
             {
-                // Logging is the final error boundary and must never replace a caller's failure.
+                // Never allow a logging failure to escape into application logic.
             }
         }
     }
+
+    [GeneratedRegex(@"\d+")]
+    private static partial Regex DigitRun();
 }

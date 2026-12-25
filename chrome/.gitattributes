@@ -1,2 +1,0 @@
-# Keep the vendored runtime byte-identical to its pinned npm release on Windows checkouts.
-extension/tor/** -text

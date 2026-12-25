@@ -59,7 +59,8 @@ if (-not $SkipSigning) {
     foreach ($file in $files) {
         if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'Valid') { throw "Invalid signature: $file" }
     }
-    Compress-Archive -Path (Join-Path $signing 'Dagitim\*') -DestinationPath (Join-Path $publish 'SignatureTrust.zip') -Force
+    $trustFiles = @(Get-ChildItem -LiteralPath (Join-Path $signing 'Dagitim') -File | Where-Object { $_.Name -ne 'SignatureTrust.zip' } | ForEach-Object { $_.FullName })
+    Compress-Archive -LiteralPath $trustFiles -DestinationPath (Join-Path $publish 'SignatureTrust.zip') -Force
 }
 if (-not $SkipLocalCopy) {
     if ($SkipSigning) { throw 'An unsigned build will not replace the installed application.' }

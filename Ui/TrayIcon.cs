@@ -1,4 +1,3 @@
-using System.Drawing;
 using System.Windows.Forms;
 using TorVpnForWindows.Core;
 using TorVpnForWindows.Localization;
@@ -6,48 +5,59 @@ using TorVpnForWindows.Localization;
 namespace TorVpnForWindows.Ui;
 
 /// <summary>
-/// The notification area icon and its menu. Kept separate from the window so closing to the tray
-/// does not have to keep any window state alive.
+/// Manages the Windows notification-area icon and context menu independently of the main window
+/// so closing to the tray keeps connection controls reachable.
 /// </summary>
 public sealed class TrayIcon : IDisposable
 {
     const bool IsLogEnabled = true;
-    public const int MaxTooltipLength = 62;
-    private readonly NotifyIcon _icon;
-    private readonly ToolStripMenuItem _showItem;
-    private readonly ToolStripMenuItem _connectItem;
-    private readonly ToolStripMenuItem _disconnectItem;
-    private readonly ToolStripMenuItem _exitItem;
-    private bool _disposed;
 
+    /// <summary>Maximum tooltip length safely below the Windows <see cref="NotifyIcon.Text"/> 63-character limit.</summary>
+    public const int MaxTooltipLength = 62;
+
+    readonly NotifyIcon Icon;
+    readonly ToolStripMenuItem ShowItem;
+    readonly ToolStripMenuItem ConnectItem;
+    readonly ToolStripMenuItem DisconnectItem;
+    readonly ToolStripMenuItem ExitItem;
+    bool Disposed;
+
+    /// <summary>Raised when the user asks to restore or focus the main window from the tray.</summary>
     public event Action? ShowRequested;
+
+    /// <summary>Raised when the user selects Connect from the tray menu.</summary>
     public event Action? ConnectRequested;
+
+    /// <summary>Raised when the user selects Disconnect from the tray menu.</summary>
     public event Action? DisconnectRequested;
+
+    /// <summary>Raised when the user selects Exit from the tray menu.</summary>
     public event Action? ExitRequested;
 
+    /// <summary>Creates the tray icon, builds its context menu, and displays it in the notification area.</summary>
     public TrayIcon()
     {
-        _showItem = new ToolStripMenuItem(Strings.TrayShow);
-        _showItem.Click += (_, _) => { if (_disposed) return; Log("Tray action: Show clicked", isRun: IsLogEnabled); ShowRequested?.Invoke(); };
+        ShowItem = new ToolStripMenuItem(Strings.TrayShow);
+        ShowItem.Click += (_, _) => DispatchTrayAction("Show", ShowRequested);
 
-        _connectItem = new ToolStripMenuItem(Strings.TrayConnect);
-        _connectItem.Click += (_, _) => { if (_disposed) return; Log("Tray action: Connect clicked", isRun: IsLogEnabled); ConnectRequested?.Invoke(); };
+        ConnectItem = new ToolStripMenuItem(Strings.TrayConnect);
+        ConnectItem.Click += (_, _) => DispatchTrayAction("Connect", ConnectRequested);
 
-        _disconnectItem = new ToolStripMenuItem(Strings.TrayDisconnect);
-        _disconnectItem.Click += (_, _) => { if (_disposed) return; Log("Tray action: Disconnect clicked", isRun: IsLogEnabled); DisconnectRequested?.Invoke(); };
+        DisconnectItem = new ToolStripMenuItem(Strings.TrayDisconnect);
+        DisconnectItem.Click += (_, _) => DispatchTrayAction("Disconnect", DisconnectRequested);
 
-        _exitItem = new ToolStripMenuItem(Strings.TrayExit);
-        _exitItem.Click += (_, _) => { if (_disposed) return; Log("Tray action: Exit clicked", isRun: IsLogEnabled); ExitRequested?.Invoke(); };
+        ExitItem = new ToolStripMenuItem(Strings.TrayExit);
+        ExitItem.Click += (_, _) => DispatchTrayAction("Exit", ExitRequested);
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add(_showItem);
+        menu.Items.Add(ShowItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(_connectItem);
-        menu.Items.Add(_disconnectItem);
+        menu.Items.Add(ConnectItem);
+        menu.Items.Add(DisconnectItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(_exitItem);
+        menu.Items.Add(ExitItem);
 
-        _icon = new NotifyIcon
+        Icon = new NotifyIcon
         {
             Icon = StateIcons.ForTray(VpnState.Disconnected),
             Text = TruncateTooltip(Strings.TrayTipDisconnected),
@@ -55,40 +65,55 @@ public sealed class TrayIcon : IDisposable
             ContextMenuStrip = menu
         };
 
-        _icon.DoubleClick += (_, _) => { if (!_disposed) ShowRequested?.Invoke(); };
+        Icon.DoubleClick += (_, _) => DispatchTrayAction("DoubleClickShow", ShowRequested);
     }
 
+    #region Public Operations
+
+    /// <summary>Reapplies localized labels to every tray context-menu item.</summary>
     public void ApplyStrings()
     {
-        if (_disposed) return;
-        _showItem.Text = Strings.TrayShow;
-        _connectItem.Text = Strings.TrayConnect;
-        _disconnectItem.Text = Strings.TrayDisconnect;
-        _exitItem.Text = Strings.TrayExit;
+        if (Disposed)
+        {
+            return;
+        }
+
+        ShowItem.Text = Strings.TrayShow;
+        ConnectItem.Text = Strings.TrayConnect;
+        DisconnectItem.Text = Strings.TrayDisconnect;
+        ExitItem.Text = Strings.TrayExit;
     }
 
+    /// <summary>Updates the tray tooltip, state artwork, and enabled state of connect/disconnect items.</summary>
+    /// <param name="connected">Whether the VPN tunnel is currently connected.</param>
+    /// <param name="state">Current VPN lifecycle state.</param>
     public void Update(bool connected, VpnState state)
     {
-        if (_disposed) return;
-        // The tooltip is capped at 63 characters by the shell, so keep it to the essentials.
-        var text = connected ? Strings.TrayTipConnected : Strings.TrayTipDisconnected;
-        _icon.Text = TruncateTooltip(text);
+        if (Disposed)
+        {
+            return;
+        }
+
+        string tooltipText = connected ? Strings.TrayTipConnected : Strings.TrayTipDisconnected;
+        Icon.Text = TruncateTooltip(tooltipText);
 
         try
         {
-            _icon.Icon = StateIcons.ForTray(state);
+            Icon.Icon = StateIcons.ForTray(state);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not change the notification area icon", ex, isRun: IsLogEnabled);
+            Log("Could not change the notification area icon", exception, isRun: IsLogEnabled);
         }
 
-        // While reconnecting or waiting for a network the connection is already being worked on, so
-        // only disconnect makes sense.
-        _connectItem.Enabled = state is VpnState.Disconnected or VpnState.Failed;
-        _disconnectItem.Enabled = state is not (VpnState.Disconnected or VpnState.Disconnecting);
+        // While reconnecting or waiting for a network, only disconnect makes sense.
+        ConnectItem.Enabled = state is VpnState.Disconnected or VpnState.Failed;
+        DisconnectItem.Enabled = state is not (VpnState.Disconnected or VpnState.Disconnecting);
     }
 
+    /// <summary>Truncates <paramref name="text"/> so it never overflows the Windows tray tooltip limit.</summary>
+    /// <param name="text">Candidate tooltip text.</param>
+    /// <returns>Safe non-empty tooltip text at most <see cref="MaxTooltipLength"/> characters long.</returns>
     public static string TruncateTooltip(string? text)
     {
         if (string.IsNullOrEmpty(text))
@@ -99,19 +124,40 @@ public sealed class TrayIcon : IDisposable
         return text.Length > MaxTooltipLength ? text[..MaxTooltipLength] : text;
     }
 
+    /// <summary>Hides and disposes the notification-area icon and its context menu.</summary>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Disposed)
+        {
+            return;
+        }
+
+        Disposed = true;
         try
         {
-            _icon.Visible = false;
-            _icon.ContextMenuStrip?.Dispose();
-            _icon.Dispose();
+            Icon.Visible = false;
+            Icon.ContextMenuStrip?.Dispose();
+            Icon.Dispose();
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Disposing the notification area icon failed", ex, isRun: IsLogEnabled);
+            Log("Disposing the notification area icon failed", exception, isRun: IsLogEnabled);
         }
+    }
+
+    #endregion
+
+    void DispatchTrayAction(string actionName, Action? handler)
+    {
+        if (Disposed)
+        {
+            return;
+        }
+
+        RunSafely(() =>
+        {
+            Log($"Tray action: {actionName} triggered", isRun: IsLogEnabled);
+            handler?.Invoke();
+        }, operationName: $"Tray{actionName}");
     }
 }

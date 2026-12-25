@@ -16,49 +16,43 @@ namespace TorVpnForWindows.Ui;
 /// </summary>
 public partial class AdvancedSettingsCard : UserControl
 {
-    private const bool IsLogEnabled = true;
+    const bool IsLogEnabled = true;
+    const string MonoFontResourceKey = "MonoFont";
+    const string MutedStyleResourceKey = "Muted";
+    const string SectionHeaderStyleResourceKey = "SectionHeader";
+    const string SwitchStyleResourceKey = "Switch";
+    const string ResetButtonStyleResourceKey = "SettingResetButton";
+    const double KeyBlockOpacity = 0.78;
+    const double ResetDisabledOpacity = 0.22;
+    const double EnumComboWidth = 128;
+    const double EnumComboHeight = 27;
+    const double WideTextBoxWidth = 156;
+    const double NumericTextBoxWidth = 72;
+    const int TooltipLengthThreshold = 18;
 
-    private sealed record EnumOption(object Value, string Label)
-    {
-        public override string ToString() => Label;
-    }
+    readonly List<SectionBlock> Sections = [];
+    readonly List<RowBinding> Rows = [];
+    SettingsValues Values = SettingDefinitions.Defaults;
+    bool IsEditable = true;
+    bool IsExpanded;
+    bool IsBuilt;
+    bool IsBinding;
 
-    private sealed class SectionBlock(AdvancedSection section, TextBlock header, StackPanel container)
-    {
-        public AdvancedSection Section { get; } = section;
-        public TextBlock Header { get; } = header;
-        public StackPanel Container { get; } = container;
-        public List<RowBinding> Rows { get; } = [];
-    }
-
-    private sealed class RowBinding
-    {
-        public required ShowInUIEntry Entry { get; init; }
-        public required Border RowBorder { get; init; }
-        public required TextBlock TitleBlock { get; init; }
-        public required TextBlock KeyBlock { get; init; }
-        public required TextBlock UnitBlock { get; init; }
-        public required FrameworkElement Editor { get; init; }
-        public required Button ResetButton { get; init; }
-    }
-
-    private readonly List<SectionBlock> _sections = [];
-    private readonly List<RowBinding> _rows = [];
-    private SettingsValues _values = SettingDefinitions.Defaults;
-    private bool _isEditable = true;
-    private bool _expanded;
-    private bool _built;
-    private bool _binding;
-
+    /// <summary>Raised when the user submits a validated value for an advanced setting.</summary>
     public event Action<ShowInUIEntry, object>? ValueSubmitted;
+
+    /// <summary>Raised when the user resets a single advanced setting to its code default.</summary>
     public event Action<ShowInUIEntry>? ValueReset;
+
+    /// <summary>Raised when the user resets every advanced override on the active profile.</summary>
     public event Action? ResetAllRequested;
 
-    public AdvancedSettingsCard()
-    {
-        InitializeComponent();
-    }
+    /// <summary>Initializes the Advanced Settings card XAML layout.</summary>
+    public AdvancedSettingsCard() => InitializeComponent();
 
+    #region Public Operations
+
+    /// <summary>Applies localized headings, placeholders, tooltips, and section labels.</summary>
     public void ApplyStrings()
     {
         TitleText.Text = Strings.AdvancedCardTitle;
@@ -69,17 +63,17 @@ public partial class AdvancedSettingsCard : UserControl
 
         UpdateHeaderIndicators();
 
-        if (!_built)
+        if (!IsBuilt)
         {
             return;
         }
 
-        foreach (var section in _sections)
+        foreach (SectionBlock section in Sections)
         {
             section.Header.Text = SectionTitle(section.Section);
         }
 
-        foreach (var row in _rows)
+        foreach (RowBinding row in Rows)
         {
             row.TitleBlock.Text = row.Entry.DisplayTitle;
             row.UnitBlock.Text = row.Entry.UnitLabel;
@@ -90,13 +84,16 @@ public partial class AdvancedSettingsCard : UserControl
         ApplySearchFilter();
     }
 
+    /// <summary>Binds the active profile's advanced overrides and editability state.</summary>
+    /// <param name="values">Current resolved profile settings.</param>
+    /// <param name="isEditable">Whether the active profile allows editing.</param>
     public void Bind(SettingsValues values, bool isEditable)
     {
-        _values = values;
-        _isEditable = isEditable;
+        Values = values;
+        IsEditable = isEditable;
         UpdateHeaderIndicators();
 
-        if (!_built)
+        if (!IsBuilt)
         {
             return;
         }
@@ -104,33 +101,41 @@ public partial class AdvancedSettingsCard : UserControl
         RefreshRowValues();
     }
 
+    /// <summary>Commits any uncommitted text-box edits across all rendered advanced rows.</summary>
     public void FlushPendingEdits()
     {
-        if (!_built || _binding || !_isEditable)
+        if (!IsBuilt || IsBinding || !IsEditable)
         {
             return;
         }
 
-        foreach (var row in _rows)
+        foreach (RowBinding row in Rows)
         {
-            if (row.Editor is TextBox box)
+            if (row.Editor is TextBox textBox)
             {
-                CommitTextBox(row.Entry, box);
+                CommitTextBox(row.Entry, textBox);
             }
         }
     }
 
-    private void UpdateHeaderIndicators()
-    {
-        ChevronText.Text = _expanded ? "\u25BE" : "\u25B8";
+    #endregion
 
-        var modifiedCount = _values.Advanced.Count;
+    #region Layout Construction and Binding
+
+    void UpdateHeaderIndicators()
+    {
+        ChevronText.Text = IsExpanded ? "\u25BE" : "\u25B8";
+
+        int modifiedCount = Values.Advanced.Count;
         if (modifiedCount > 0)
         {
-            ModifiedBadgeText.Text = string.Format(CultureInfo.CurrentCulture, Strings.AdvancedModifiedCountFormat, modifiedCount);
+            ModifiedBadgeText.Text = string.Format(
+                CultureInfo.CurrentCulture,
+                Strings.AdvancedModifiedCountFormat,
+                modifiedCount);
             ModifiedBadge.Visibility = Visibility.Visible;
-            ResetAllButton.Visibility = _isEditable ? Visibility.Visible : Visibility.Collapsed;
-            ResetAllButton.IsEnabled = _isEditable;
+            ResetAllButton.Visibility = IsEditable ? Visibility.Visible : Visibility.Collapsed;
+            ResetAllButton.IsEnabled = IsEditable;
         }
         else
         {
@@ -139,70 +144,30 @@ public partial class AdvancedSettingsCard : UserControl
         }
     }
 
-    private void OnHeaderMouseUp(object sender, MouseButtonEventArgs e)
+    void BuildReflectedControls()
     {
-        if (e.OriginalSource is DependencyObject source && IsInsideButton(source))
+        if (IsBuilt)
         {
             return;
         }
 
-        if (_expanded)
-        {
-            FlushPendingEdits();
-        }
-
-        _expanded = !_expanded;
-        if (_expanded && !_built)
-        {
-            BuildReflectedControls();
-        }
-
-        BodyPanel.Visibility = _expanded ? Visibility.Visible : Visibility.Collapsed;
-        UpdateHeaderIndicators();
-
-        if (_expanded)
-        {
-            RefreshRowValues();
-        }
-
-        Log($"UI action: AdvancedSettingsCard {(_expanded ? "expanded" : "collapsed")} (entries={_rows.Count}, overrides={_values.Advanced.Count})", isRun: IsLogEnabled);
-    }
-
-    private static bool IsInsideButton(DependencyObject? node)
-    {
-        while (node is not null)
-        {
-            if (node is ButtonBase) return true;
-            node = VisualTreeHelper.GetParent(node);
-        }
-
-        return false;
-    }
-
-    private void BuildReflectedControls()
-    {
-        if (_built)
-        {
-            return;
-        }
-
-        _built = true;
+        IsBuilt = true;
         SectionsPanel.Children.Clear();
-        _sections.Clear();
-        _rows.Clear();
+        Sections.Clear();
+        Rows.Clear();
 
-        var monoFont = (FontFamily)FindResource("MonoFont");
-        var mutedStyle = (Style)FindResource("Muted");
-        var sectionHeaderStyle = (Style)FindResource("SectionHeader");
-        var switchStyle = (Style)FindResource("Switch");
-        var resetButtonStyle = (Style)FindResource("SettingResetButton");
+        var monoFont = (FontFamily)FindResource(MonoFontResourceKey);
+        var mutedStyle = (Style)FindResource(MutedStyleResourceKey);
+        var sectionHeaderStyle = (Style)FindResource(SectionHeaderStyleResourceKey);
+        var switchStyle = (Style)FindResource(SwitchStyleResourceKey);
+        var resetButtonStyle = (Style)FindResource(ResetButtonStyleResourceKey);
 
-        var entriesBySection = ShowInUIRegistry.Entries
-            .GroupBy(e => e.Section)
-            .OrderBy(g => g.Key);
+        IEnumerable<IGrouping<AdvancedSection, ShowInUIEntry>> entriesBySection = ShowInUIRegistry.Entries
+            .GroupBy(static entry => entry.Section)
+            .OrderBy(static group => group.Key);
 
-        var firstSection = true;
-        foreach (var group in entriesBySection)
+        bool firstSection = true;
+        foreach (IGrouping<AdvancedSection, ShowInUIEntry> group in entriesBySection)
         {
             var header = new TextBlock
             {
@@ -217,19 +182,19 @@ public partial class AdvancedSettingsCard : UserControl
             SectionsPanel.Children.Add(container);
 
             var sectionBlock = new SectionBlock(group.Key, header, container);
-            _sections.Add(sectionBlock);
+            Sections.Add(sectionBlock);
 
-            foreach (var entry in group)
+            foreach (ShowInUIEntry entry in group)
             {
-                var row = BuildRow(entry, monoFont, mutedStyle, switchStyle, resetButtonStyle);
+                RowBinding row = BuildRow(entry, monoFont, mutedStyle, switchStyle, resetButtonStyle);
                 container.Children.Add(row.RowBorder);
                 sectionBlock.Rows.Add(row);
-                _rows.Add(row);
+                Rows.Add(row);
             }
         }
     }
 
-    private RowBinding BuildRow(
+    RowBinding BuildRow(
         ShowInUIEntry entry,
         FontFamily monoFont,
         Style mutedStyle,
@@ -242,7 +207,11 @@ public partial class AdvancedSettingsCard : UserControl
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var labelStack = new StackPanel { Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
+        var labelStack = new StackPanel
+        {
+            Margin = new Thickness(0, 0, 10, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
         var titleBlock = new TextBlock
         {
             Text = entry.DisplayTitle,
@@ -255,7 +224,7 @@ public partial class AdvancedSettingsCard : UserControl
             FontFamily = monoFont,
             FontSize = 10,
             Style = mutedStyle,
-            Opacity = 0.78,
+            Opacity = KeyBlockOpacity,
             Margin = new Thickness(0, 1, 0, 0),
             TextTrimming = TextTrimming.CharacterEllipsis
         };
@@ -264,14 +233,13 @@ public partial class AdvancedSettingsCard : UserControl
         Grid.SetColumn(labelStack, 0);
         grid.Children.Add(labelStack);
 
-        var editor = CreateEditorControl(entry, monoFont, switchStyle);
+        FrameworkElement editor = CreateEditorControl(entry, monoFont, switchStyle);
         Grid.SetColumn(editor, 1);
         grid.Children.Add(editor);
 
-        var unitText = entry.UnitLabel;
         var unitBlock = new TextBlock
         {
-            Text = unitText,
+            Text = entry.UnitLabel,
             Style = mutedStyle,
             FontSize = 11,
             MinWidth = 28,
@@ -291,8 +259,14 @@ public partial class AdvancedSettingsCard : UserControl
         };
         resetButton.Click += (_, _) =>
         {
-            if (_binding || !_isEditable) return;
-            Log($"UI action: Advanced setting reset {entry.Key} -> default ({entry.FormatValue(entry.CodeDefault)})", isRun: IsLogEnabled);
+            if (IsBinding || !IsEditable)
+            {
+                return;
+            }
+
+            Log(
+                $"UI action: Advanced setting reset {entry.Key} -> default ({entry.FormatValue(entry.CodeDefault)})",
+                isRun: IsLogEnabled);
             ValueReset?.Invoke(entry);
         };
         Grid.SetColumn(resetButton, 3);
@@ -309,22 +283,12 @@ public partial class AdvancedSettingsCard : UserControl
             Child = grid
         };
 
-        var binding = new RowBinding
-        {
-            Entry = entry,
-            RowBorder = rowBorder,
-            TitleBlock = titleBlock,
-            KeyBlock = keyBlock,
-            UnitBlock = unitBlock,
-            Editor = editor,
-            ResetButton = resetButton
-        };
-
+        var binding = new RowBinding(entry, rowBorder, titleBlock, keyBlock, unitBlock, editor, resetButton);
         UpdateRowTooltip(binding);
         return binding;
     }
 
-    private FrameworkElement CreateEditorControl(ShowInUIEntry entry, FontFamily monoFont, Style switchStyle)
+    FrameworkElement CreateEditorControl(ShowInUIEntry entry, FontFamily monoFont, Style switchStyle)
     {
         if (entry.ValueType == typeof(bool))
         {
@@ -335,43 +299,55 @@ public partial class AdvancedSettingsCard : UserControl
             };
             toggle.Click += (_, _) =>
             {
-                if (_binding || !_isEditable) return;
-                var next = toggle.IsChecked == true;
-                Log($"UI action: Advanced setting toggled {entry.Key} = {next}", isRun: IsLogEnabled);
-                ValueSubmitted?.Invoke(entry, next);
+                if (IsBinding || !IsEditable)
+                {
+                    return;
+                }
+
+                bool nextValue = toggle.IsChecked == true;
+                Log($"UI action: Advanced setting toggled {entry.Key} = {nextValue}", isRun: IsLogEnabled);
+                ValueSubmitted?.Invoke(entry, nextValue);
             };
             return toggle;
         }
 
         if (entry.ValueType.IsEnum)
         {
-            var options = Enum.GetValues(entry.ValueType)
+            List<SelectionOption<object>> options = Enum.GetValues(entry.ValueType)
                 .Cast<object>()
-                .Select(v => new EnumOption(v, v.ToString() ?? string.Empty))
+                .Select(static enumValue => new SelectionOption<object>(enumValue, enumValue.ToString() ?? string.Empty))
                 .ToList();
             var combo = new ComboBox
             {
                 ItemsSource = options,
-                DisplayMemberPath = nameof(EnumOption.Label),
-                Width = 128,
-                Height = 27,
+                DisplayMemberPath = nameof(SelectionOption<object>.Label),
+                Width = EnumComboWidth,
+                Height = EnumComboHeight,
                 VerticalAlignment = VerticalAlignment.Center
             };
             combo.SelectionChanged += (_, _) =>
             {
-                if (_binding || !_isEditable || combo.SelectedItem is not EnumOption picked) return;
-                var current = _values.Advanced.GetEffectiveValue(entry);
-                if (entry.ValuesEqual(picked.Value, current)) return;
+                if (IsBinding || !IsEditable || combo.SelectedItem is not SelectionOption<object> picked)
+                {
+                    return;
+                }
+
+                object current = Values.Advanced.GetEffectiveValue(entry);
+                if (entry.ValuesEqual(picked.Value, current))
+                {
+                    return;
+                }
+
                 Log($"UI action: Advanced setting selected {entry.Key} = {picked.Label}", isRun: IsLogEnabled);
                 ValueSubmitted?.Invoke(entry, picked.Value);
             };
             return combo;
         }
 
-        var isWideText = entry.ValueType == typeof(string) || entry.IsArray;
-        var box = new TextBox
+        bool isWideText = entry.ValueType == typeof(string) || entry.IsArray;
+        var textBox = new TextBox
         {
-            Width = isWideText ? 156 : 72,
+            Width = isWideText ? WideTextBoxWidth : NumericTextBoxWidth,
             Padding = new Thickness(6, 3, 6, 3),
             FontFamily = monoFont,
             FontSize = isWideText ? 11 : 11.5,
@@ -379,66 +355,66 @@ public partial class AdvancedSettingsCard : UserControl
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        box.LostFocus += (_, _) => CommitTextBox(entry, box);
-        box.KeyDown += (_, e) =>
+        textBox.LostFocus += (_, _) => CommitTextBox(entry, textBox);
+        textBox.KeyDown += (_, arguments) =>
         {
-            if (e.Key == Key.Enter)
+            if (arguments.Key == Key.Enter)
             {
-                CommitTextBox(entry, box);
-                e.Handled = true;
+                CommitTextBox(entry, textBox);
+                arguments.Handled = true;
             }
-            else if (e.Key == Key.Escape)
+            else if (arguments.Key == Key.Escape)
             {
-                _binding = true;
+                IsBinding = true;
                 try
                 {
-                    var current = _values.Advanced.GetEffectiveValue(entry);
-                    box.Text = entry.FormatValue(current);
+                    object current = Values.Advanced.GetEffectiveValue(entry);
+                    textBox.Text = entry.FormatValue(current);
                 }
                 finally
                 {
-                    _binding = false;
+                    IsBinding = false;
                 }
 
-                e.Handled = true;
+                arguments.Handled = true;
             }
         };
 
-        return box;
+        return textBox;
     }
 
-    private void CommitTextBox(ShowInUIEntry entry, TextBox box)
+    void CommitTextBox(ShowInUIEntry entry, TextBox textBox)
     {
-        if (_binding || !_isEditable)
+        if (IsBinding || !IsEditable)
         {
             return;
         }
 
-        var current = _values.Advanced.GetEffectiveValue(entry);
-        if (!entry.TryParseInput(box.Text, out var parsed))
+        object current = Values.Advanced.GetEffectiveValue(entry);
+        if (!entry.TryParseInput(textBox.Text, out object parsed))
         {
-            _binding = true;
+            IsBinding = true;
             try
             {
-                box.Text = entry.FormatValue(current);
+                textBox.Text = entry.FormatValue(current);
             }
             finally
             {
-                _binding = false;
+                IsBinding = false;
             }
 
             return;
         }
 
-        _binding = true;
+        IsBinding = true;
         try
         {
-            box.Text = entry.FormatValue(parsed);
-            box.ToolTip = box.Text;
+            textBox.Text = entry.FormatValue(parsed);
+            textBox.ToolTip = textBox.Text;
         }
         finally
         {
-            _binding = false;
+            IsBinding = false;
         }
 
         if (entry.ValuesEqual(parsed, current))
@@ -446,71 +422,67 @@ public partial class AdvancedSettingsCard : UserControl
             return;
         }
 
-        Log($"UI action: Advanced setting edited {entry.Key}: {entry.FormatValue(current)} -> {entry.FormatValue(parsed)}", isRun: IsLogEnabled);
+        Log(
+            $"UI action: Advanced setting edited {entry.Key}: {entry.FormatValue(current)} -> {entry.FormatValue(parsed)}",
+            isRun: IsLogEnabled);
         ValueSubmitted?.Invoke(entry, parsed);
     }
 
-    private void RefreshRowValues()
+    void RefreshRowValues()
     {
-        _binding = true;
+        IsBinding = true;
         try
         {
-            var accentBrush = (Brush)FindResource("AccentBrush");
-            var modifiedBackground = new SolidColorBrush(Color.FromArgb(0x16, 0x8B, 0x5C, 0xF6));
-            modifiedBackground.Freeze();
-            var modifiedBorder = new SolidColorBrush(Color.FromArgb(0x70, 0x8B, 0x5C, 0xF6));
-            modifiedBorder.Freeze();
-
-            foreach (var row in _rows)
+            foreach (RowBinding row in Rows)
             {
-                var entry = row.Entry;
-                var effective = _values.Advanced.GetEffectiveValue(entry);
-                var isOverridden = _values.Advanced.HasOverride(entry.Key);
+                ShowInUIEntry entry = row.Entry;
+                object effective = Values.Advanced.GetEffectiveValue(entry);
+                bool isOverridden = Values.Advanced.HasOverride(entry.Key);
 
                 if (row.Editor is CheckBox toggle)
                 {
                     toggle.IsChecked = effective is true;
-                    toggle.IsEnabled = _isEditable;
+                    toggle.IsEnabled = IsEditable;
                 }
-                else if (row.Editor is ComboBox combo && combo.ItemsSource is IEnumerable<EnumOption> options)
+                else if (row.Editor is ComboBox combo && combo.ItemsSource is IEnumerable<SelectionOption<object>> options)
                 {
-                    combo.SelectedItem = options.FirstOrDefault(o => entry.ValuesEqual(o.Value, effective));
-                    combo.IsEnabled = _isEditable;
+                    combo.SelectedItem = options.FirstOrDefault(option => entry.ValuesEqual(option.Value, effective));
+                    combo.IsEnabled = IsEditable;
                 }
-                else if (row.Editor is TextBox box)
+                else if (row.Editor is TextBox textBox)
                 {
-                    var formatted = entry.FormatValue(effective);
-                    box.Text = formatted;
-                    box.ToolTip = formatted.Length > 18 ? formatted : null;
-                    box.IsEnabled = _isEditable;
+                    string formatted = entry.FormatValue(effective);
+                    textBox.Text = formatted;
+                    textBox.ToolTip = formatted.Length > TooltipLengthThreshold ? formatted : null;
+                    textBox.IsEnabled = IsEditable;
                 }
 
-                row.RowBorder.Background = isOverridden ? modifiedBackground : Brushes.Transparent;
-                row.RowBorder.BorderBrush = isOverridden ? modifiedBorder : Brushes.Transparent;
+                row.RowBorder.Background = isOverridden ? UiTheme.ModifiedRowTintBrush : Brushes.Transparent;
+                row.RowBorder.BorderBrush = isOverridden ? UiTheme.ModifiedRowBorderBrush : Brushes.Transparent;
                 row.TitleBlock.FontWeight = isOverridden ? FontWeights.SemiBold : FontWeights.Normal;
-                row.KeyBlock.Foreground = isOverridden ? accentBrush : (Brush)FindResource("MutedBrush");
+                row.KeyBlock.Foreground = isOverridden ? UiTheme.AccentBrush : UiTheme.MutedBrush;
 
-                var canReset = _isEditable && isOverridden;
+                bool canReset = IsEditable && isOverridden;
                 row.ResetButton.IsEnabled = canReset;
-                row.ResetButton.Opacity = canReset ? 1.0 : 0.22;
+                row.ResetButton.Opacity = canReset ? 1.0 : ResetDisabledOpacity;
             }
         }
         finally
         {
-            _binding = false;
+            IsBinding = false;
         }
     }
 
-    private static void UpdateRowTooltip(RowBinding row)
+    static void UpdateRowTooltip(RowBinding row)
     {
-        var entry = row.Entry;
-        var unit = string.IsNullOrEmpty(entry.UnitLabel) ? string.Empty : " " + entry.UnitLabel;
-        var defaultText = string.Format(
+        ShowInUIEntry entry = row.Entry;
+        string unit = string.IsNullOrEmpty(entry.UnitLabel) ? string.Empty : " " + entry.UnitLabel;
+        string defaultText = string.Format(
             CultureInfo.CurrentCulture,
             Strings.AdvancedDefaultTooltipFormat,
             entry.FormatValue(entry.CodeDefault) + unit);
 
-        var lines = new List<string> { entry.Key, defaultText };
+        List<string> lines = [entry.Key, defaultText];
         if (!double.IsNaN(entry.Attribute.Min) && !double.IsNaN(entry.Attribute.Max))
         {
             lines.Add(string.Format(
@@ -523,61 +495,111 @@ public partial class AdvancedSettingsCard : UserControl
         row.RowBorder.ToolTip = string.Join(Environment.NewLine, lines);
     }
 
-    private void OnResetAllClick(object sender, RoutedEventArgs e)
+    #endregion
+
+    #region Event Handlers and Search
+
+    void OnHeaderMouseUp(object sender, MouseButtonEventArgs arguments)
     {
-        e.Handled = true;
-        if (!_isEditable || _values.Advanced.IsEmpty)
+        if (arguments.OriginalSource is DependencyObject source && IsInsideButton(source))
         {
             return;
         }
 
-        Log($"UI action: AdvancedSettingsCard ResetAll clicked (clearing {_values.Advanced.Count} override(s))", isRun: IsLogEnabled);
+        if (IsExpanded)
+        {
+            FlushPendingEdits();
+        }
+
+        IsExpanded = !IsExpanded;
+        if (IsExpanded && !IsBuilt)
+        {
+            BuildReflectedControls();
+        }
+
+        BodyPanel.Visibility = IsExpanded ? Visibility.Visible : Visibility.Collapsed;
+        UpdateHeaderIndicators();
+
+        if (IsExpanded)
+        {
+            RefreshRowValues();
+        }
+
+        Log(
+            $"UI action: AdvancedSettingsCard {(IsExpanded ? "expanded" : "collapsed")} (entries={Rows.Count}, overrides={Values.Advanced.Count})",
+            isRun: IsLogEnabled);
+    }
+
+    static bool IsInsideButton(DependencyObject? node)
+    {
+        while (node is not null)
+        {
+            if (node is ButtonBase)
+            {
+                return true;
+            }
+
+            node = VisualTreeHelper.GetParent(node);
+        }
+
+        return false;
+    }
+
+    void OnResetAllClick(object sender, RoutedEventArgs arguments)
+    {
+        arguments.Handled = true;
+        if (!IsEditable || Values.Advanced.IsEmpty)
+        {
+            return;
+        }
+
+        Log($"UI action: AdvancedSettingsCard ResetAll clicked (clearing {Values.Advanced.Count} override(s))", isRun: IsLogEnabled);
         ResetAllRequested?.Invoke();
     }
 
-    private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
+    void OnSearchTextChanged(object sender, TextChangedEventArgs arguments)
     {
-        var hasText = SearchBox.Text.Length > 0;
+        bool hasText = SearchBox.Text.Length > 0;
         SearchPlaceholder.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
         ClearSearchButton.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
         ApplySearchFilter();
     }
 
-    private void OnSearchKeyDown(object sender, KeyEventArgs e)
+    void OnSearchKeyDown(object sender, KeyEventArgs arguments)
     {
-        if (e.Key == Key.Escape && SearchBox.Text.Length > 0)
+        if (arguments.Key == Key.Escape && SearchBox.Text.Length > 0)
         {
             SearchBox.Clear();
-            e.Handled = true;
+            arguments.Handled = true;
         }
     }
 
-    private void OnClearSearchClick(object sender, RoutedEventArgs e)
+    void OnClearSearchClick(object sender, RoutedEventArgs arguments)
     {
         SearchBox.Clear();
         SearchBox.Focus();
     }
 
-    private void ApplySearchFilter()
+    void ApplySearchFilter()
     {
-        if (!_built)
+        if (!IsBuilt)
         {
             return;
         }
 
-        var query = SearchBox.Text.Trim();
-        var anyVisible = false;
+        string query = SearchBox.Text.Trim();
+        bool anyVisible = false;
 
-        foreach (var section in _sections)
+        foreach (SectionBlock section in Sections)
         {
-            var sectionTitle = SectionTitle(section.Section);
-            var sectionMatches = query.Length > 0 &&
+            string sectionTitle = SectionTitle(section.Section);
+            bool sectionMatches = query.Length > 0 &&
                 sectionTitle.Contains(query, StringComparison.CurrentCultureIgnoreCase);
-            var visibleInSection = 0;
+            int visibleInSection = 0;
 
-            foreach (var row in section.Rows)
+            foreach (RowBinding row in section.Rows)
             {
-                var visible = query.Length == 0 ||
+                bool visible = query.Length == 0 ||
                     sectionMatches ||
                     row.Entry.DisplayTitle.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
                     row.Entry.Key.Contains(query, StringComparison.OrdinalIgnoreCase) ||
@@ -590,7 +612,7 @@ public partial class AdvancedSettingsCard : UserControl
                 }
             }
 
-            var showSection = visibleInSection > 0;
+            bool showSection = visibleInSection > 0;
             section.Header.Visibility = showSection ? Visibility.Visible : Visibility.Collapsed;
             section.Container.Visibility = showSection ? Visibility.Visible : Visibility.Collapsed;
             if (showSection)
@@ -602,11 +624,39 @@ public partial class AdvancedSettingsCard : UserControl
         EmptyMatchText.Visibility = anyVisible ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private static string SectionTitle(AdvancedSection section) => section switch
+    static string SectionTitle(AdvancedSection section) => section switch
     {
         AdvancedSection.ConnectionAndResilience => Strings.AdvancedSectionConnection,
         AdvancedSection.TorAndBridges => Strings.AdvancedSectionTor,
         AdvancedSection.TunnelAndDns => Strings.AdvancedSectionTunnel,
         _ => Strings.AdvancedSectionProcesses
     };
+
+    #endregion
+
+    sealed class SectionBlock(AdvancedSection section, TextBlock header, StackPanel container)
+    {
+        public readonly AdvancedSection Section = section;
+        public readonly TextBlock Header = header;
+        public readonly StackPanel Container = container;
+        public readonly List<RowBinding> Rows = [];
+    }
+
+    sealed class RowBinding(
+        ShowInUIEntry entry,
+        Border rowBorder,
+        TextBlock titleBlock,
+        TextBlock keyBlock,
+        TextBlock unitBlock,
+        FrameworkElement editor,
+        Button resetButton)
+    {
+        public readonly ShowInUIEntry Entry = entry;
+        public readonly Border RowBorder = rowBorder;
+        public readonly TextBlock TitleBlock = titleBlock;
+        public readonly TextBlock KeyBlock = keyBlock;
+        public readonly TextBlock UnitBlock = unitBlock;
+        public readonly FrameworkElement Editor = editor;
+        public readonly Button ResetButton = resetButton;
+    }
 }

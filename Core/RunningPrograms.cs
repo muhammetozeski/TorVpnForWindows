@@ -1,70 +1,81 @@
-using System.Diagnostics;
-
 namespace TorVpnForWindows.Core;
 
-/// <summary>A program that is running now, by the exact path of its executable.</summary>
+/// <summary>Represents one distinct running executable resolved to its canonical file-system path.</summary>
+/// <param name="Path">Canonical executable file path.</param>
+/// <param name="Name">Human-readable product description or file name.</param>
 public sealed record RunningProgram(string Path, string Name);
 
 /// <summary>
-/// Lists the executables behind the running processes, one entry per file however many processes it
-/// has. Each path is resolved the same way the lists store it, so what is picked here is exactly what
-/// the rules will match.
+/// Enumerates distinct running executables on the system using canonical file paths so entries selected
+/// in the UI match the exact path rules enforced by WFP and <c>sing-box</c>.
 /// </summary>
 public static class RunningPrograms
 {
+    const bool IsLogEnabled = true;
+
+    /// <summary>
+    /// Collects one <see cref="RunningProgram"/> per unique executable path across all accessible running processes.
+    /// </summary>
+    /// <returns>Running executables sorted alphabetically by display name and path.</returns>
     public static IReadOnlyList<RunningProgram> Enumerate()
     {
-        var byPath = new Dictionary<string, RunningProgram>(StringComparer.OrdinalIgnoreCase);
+        var programsByPath = new Dictionary<string, RunningProgram>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var process in Process.GetProcesses())
+        foreach (Process process in Process.GetProcesses())
         {
             using (process)
             {
                 try
                 {
-                    // The system and idle processes have no image; protected ones refuse to say.
-                    var path = ExecutablePaths.ImagePathOfProcess(process.Id);
-
-                    if (path is null || byPath.ContainsKey(path))
+                    string? path = ExecutablePaths.ImagePathOfProcess(process.Id);
+                    if (path is null || programsByPath.ContainsKey(path))
                     {
                         continue;
                     }
 
-                    byPath[path] = new RunningProgram(path, DisplayNameOf(path));
+                    programsByPath[path] = new RunningProgram(path, DisplayNameOf(path));
                 }
-                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                catch (Exception exception) when (exception is InvalidOperationException or Win32Exception)
                 {
-                    // Exited while being read.
+                    // Process exited during enumeration.
+                }
+                catch (Exception exception)
+                {
+                    Log($"Skipping unreadable running process ({exception.GetType().Name})", isRun: IsLogEnabled);
                 }
             }
         }
 
-        return byPath.Values
-            .OrderBy(program => program.Name, StringComparer.CurrentCultureIgnoreCase)
-            .ThenBy(program => program.Path, StringComparer.OrdinalIgnoreCase)
+        return programsByPath.Values
+            .OrderBy(static program => program.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(static program => program.Path, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
 
-    /// <summary>The name the program gives itself, or its file name when it gives none.</summary>
+    /// <summary>
+    /// Reads the executable's embedded <see cref="FileVersionInfo.FileDescription"/> when non-empty,
+    /// falling back to its file name.
+    /// </summary>
+    /// <param name="path">Executable path to describe.</param>
+    /// <returns>Friendly program title or file name.</returns>
     public static string DisplayNameOf(string path)
     {
         try
         {
             if (File.Exists(path))
             {
-                var description = FileVersionInfo.GetVersionInfo(path).FileDescription?.Trim();
-
+                string? description = FileVersionInfo.GetVersionInfo(path).FileDescription?.Trim();
                 if (!string.IsNullOrEmpty(description))
                 {
                     return description;
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FileNotFoundException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or FileNotFoundException)
         {
-            // Unreadable version data just means the file name is used.
+            // Fall back to the bare file name when version metadata cannot be read.
         }
 
-        return System.IO.Path.GetFileName(path);
+        return Path.GetFileName(path);
     }
 }

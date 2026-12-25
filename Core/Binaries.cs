@@ -1,89 +1,141 @@
-using System.Text;
 using System.IO.Compression;
-using System.Security.Cryptography;
+using IoPath = System.IO.Path;
 
 namespace TorVpnForWindows.Core;
 
-/// <summary>
-/// The executables the session actually runs. Resolved once per connect so that a tool the machine
-/// keeps updated is preferred over the copy shipped inside this application, and a change to PATH
-/// is picked up without restarting.
-/// </summary>
+/// <summary>Indicates whether a helper binary was resolved from <c>PATH</c> or the application's bundled tools directory.</summary>
 public enum BinarySource
 {
-    /// <summary>Found in a directory listed in the PATH environment variable.</summary>
+    /// <summary>Resolved from an absolute directory listed in the <c>PATH</c> environment variable.</summary>
     SystemPath,
 
-    /// <summary>The copy distributed in the application's AppData/Tools directory.</summary>
+    /// <summary>Resolved from the signed application's <c>AppData\Tools</c> directory.</summary>
     Bundled
 }
 
+/// <summary>Identifies one resolved helper executable, where it came from, and its probed version banner.</summary>
+/// <param name="Path">Full path to the resolved executable file.</param>
+/// <param name="Source">Origin of the binary (<see cref="BinarySource.SystemPath"/> or <see cref="BinarySource.Bundled"/>).</param>
+/// <param name="Version">Version line reported during probing, or <c>null</c> for bundled fallbacks.</param>
 public sealed record ResolvedBinary(string Path, BinarySource Source, string? Version)
 {
+    /// <summary>Formats a single-line human-readable description of the binary origin and version for logs.</summary>
+    /// <returns>Formatted diagnostic string.</returns>
     public string Describe() =>
-        $"{System.IO.Path.GetFileName(Path)} <- {(Source == BinarySource.SystemPath ? "PATH" : "bundled")}" +
+        $"{IoPath.GetFileName(Path)} <- {(Source == BinarySource.SystemPath ? "PATH" : "bundled")}" +
         $" ({Path}){(Version is null ? string.Empty : $", {Version}")}";
 }
 
+/// <summary>
+/// Unpacks the embedded helper tools archive into <see cref="AppPaths.Runtime"/>, resolves verified
+/// <c>PATH</c> or bundled copies of <c>tor.exe</c>, <c>lyrebird.exe</c>, and <c>sing-box.exe</c>,
+/// tracks runtime fallback exclusions, and maintains exact infrastructure executable paths for WFP and routing.
+/// </summary>
+/// <param name="Tor">Resolved <c>tor.exe</c> executable.</param>
+/// <param name="Lyrebird">Resolved <c>lyrebird.exe</c> pluggable-transport executable.</param>
+/// <param name="SingBox">Resolved <c>sing-box.exe</c> Wintun tunnel executable.</param>
+[ShowInUISection(AdvancedSection.ProcessesAndLogging, Order = 32)]
 public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, ResolvedBinary SingBox)
 {
     const bool IsLogEnabled = true;
+    const string TorFileName = "tor.exe";
+    const string LyrebirdFileName = "lyrebird.exe";
+    const string SingBoxFileName = "sing-box.exe";
+    const string WintunDllFileName = "wintun.dll";
+    const string PathEnvironmentVariable = "PATH";
+    const string ShimExtension = ".shim";
+    const string ExtractingTempSuffix = ".extracting";
+    const int MinExecutableSizeBytes = 1024;
+    const int MaxVersionLineLength = 120;
+    const int MinProbeTimeoutMs = 1000;
+    const int MaxProbeTimeoutMs = 60000;
 
+    /// <summary>Maximum time waited for a <c>PATH</c> candidate to answer a version probe.</summary>
     [ShowInUI(Min = 1, Max = 60, Order = 1)]
     public static TimeSpan VersionProbeTimeout = TimeSpan.FromSeconds(8);
-    readonly Lock RuntimeGate = new();
-    readonly HashSet<string> RuntimePaths = new(StringComparer.OrdinalIgnoreCase);
+
     static readonly Lock ExtractionGate = new();
     static readonly Lock FaultyGate = new();
     static readonly HashSet<string> FaultyPathBinaries = new(StringComparer.OrdinalIgnoreCase);
     static bool Extracted;
 
-    /// <summary>Notifies WFP guards immediately whenever an additional runtime or fallback binary path is registered.</summary>
+    readonly Lock RuntimeGate = new();
+    readonly HashSet<string> RuntimePaths = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Optional callback notified synchronously whenever a new runtime or fallback helper path is registered.</summary>
     public Action<string>? InfrastructurePathRegistered { get; set; }
 
-    /// <summary>Excludes a PATH executable that crashed at runtime so retries fall back to the bundled binary.</summary>
-    public static void MarkFaulty(ResolvedBinary binary)
+    /// <summary>
+    /// All canonical and alias spellings of the helper binaries active in this session, used by WFP
+    /// and <see cref="NetworkPolicy"/> so permissions never rely on spoofable file names.
+    /// </summary>
+    public IReadOnlyList<string> InfrastructurePaths
     {
-        if (binary.Source != BinarySource.SystemPath) return;
-        lock (FaultyGate)
+        get
         {
-            if (FaultyPathBinaries.Add(binary.Path))
-                Log($"Marked PATH binary as faulty for this process; falling back to bundled copy: {binary.Path}", isRun: IsLogEnabled);
+            lock (RuntimeGate)
+            {
+                return ProgramListRules.SpellingsOf(new[] { Tor.Path, Lyrebird.Path, SingBox.Path }.Concat(RuntimePaths));
+            }
         }
     }
 
-    /// <summary>Clears runtime PATH exclusions.</summary>
-    public static void ClearFaulty()
+    /// <summary>Marks a <c>PATH</c> binary as faulty for the remainder of this process so retries switch to the bundled copy.</summary>
+    /// <param name="binary">Resolved binary that crashed or failed startup.</param>
+    public static void MarkFaulty(ResolvedBinary binary)
     {
-        lock (FaultyGate) FaultyPathBinaries.Clear();
+        if (binary.Source != BinarySource.SystemPath)
+        {
+            return;
+        }
+
+        lock (FaultyGate)
+        {
+            if (FaultyPathBinaries.Add(binary.Path))
+            {
+                Log($"Marked PATH binary as faulty for this process; falling back to bundled copy: {binary.Path}", isRun: IsLogEnabled);
+            }
+        }
     }
 
+    /// <summary>Clears all recorded faulty <c>PATH</c> binary exclusions.</summary>
+    public static void ClearFaulty()
+    {
+        lock (FaultyGate)
+        {
+            FaultyPathBinaries.Clear();
+        }
+    }
+
+    /// <summary>Ensures embedded tools are unpacked and resolves <c>tor.exe</c>, <c>lyrebird.exe</c>, and <c>sing-box.exe</c>.</summary>
+    /// <returns>Verified helper binaries registered for infrastructure permissions.</returns>
     public static Binaries Resolve()
     {
         EnsureExtracted();
-        var tor = Resolve(
-            "tor.exe",
+
+        ResolvedBinary tor = Resolve(
+            TorFileName,
             AppPaths.BundledTorExe,
-            path => ProbeVersion(path, "--version", "Tor version"));
+            static candidatePath => ProbeVersion(candidatePath, "--version", "Tor version"));
 
-        var lyrebird = Resolve(
-            "lyrebird.exe",
+        ResolvedBinary lyrebird = Resolve(
+            LyrebirdFileName,
             AppPaths.BundledLyrebirdExe,
-            path => IsValidWindowsExecutable(path) ? "PE" : null);
+            static candidatePath => IsValidWindowsExecutable(candidatePath) ? "PE" : null);
 
-        var singBox = Resolve(
-            "sing-box.exe",
+        ResolvedBinary singBox = Resolve(
+            SingBoxFileName,
             AppPaths.BundledSingBoxExe,
-            path =>
+            static candidatePath =>
             {
-                var dir = System.IO.Path.GetDirectoryName(path);
-                if (string.IsNullOrEmpty(dir) || !File.Exists(System.IO.Path.Combine(dir, "wintun.dll")))
+                string? directory = Path.GetDirectoryName(candidatePath);
+                if (string.IsNullOrEmpty(directory) || !File.Exists(Path.Combine(directory, WintunDllFileName)))
                 {
-                    Log($"Ignoring {path}: wintun.dll is not present alongside sing-box.exe", isRun: IsLogEnabled);
+                    Log($"Ignoring {candidatePath}: {WintunDllFileName} is not present alongside {SingBoxFileName}", isRun: IsLogEnabled);
                     return null;
                 }
 
-                return ProbeVersion(path, "version", "sing-box");
+                return ProbeVersion(candidatePath, "version", "sing-box");
             });
 
         var resolved = new Binaries(tor, lyrebird, singBox);
@@ -93,247 +145,122 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         return resolved;
     }
 
-    private static bool IsValidWindowsExecutable(string executablePath)
-    {
-        try
-        {
-            using var stream = new FileStream(executablePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length < 1024)
-            {
-                return false;
-            }
-
-            Span<byte> mz = stackalloc byte[2];
-            return stream.Read(mz) == 2 && mz[0] == (byte)'M' && mz[1] == (byte)'Z';
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    /// <summary>Opens the signed host's embedded tools only into its own portable AppData/Tools directory.</summary>
+    /// <summary>
+    /// Verifies and unpacks the embedded <c>payload.zip</c> resource into <see cref="AppPaths.Runtime"/>
+    /// whenever any required file is missing or the archive SHA-256 stamp differs.
+    /// </summary>
     public static void EnsureExtracted()
     {
         lock (ExtractionGate)
         {
-            if (Extracted && RequiredFilesPresent()) return;
-            using var payload = typeof(Binaries).Assembly.GetManifestResourceStream("TorVpnForWindows.payload.zip")
-                ?? throw new InvalidDataException("The application does not contain its distributed tools.");
-            string digest = Convert.ToHexString(SHA256.HashData(payload));
-            payload.Position = 0;
-            string stamp = AppPaths.ToolsStampFile;
-            if (RequiredFilesPresent() && File.Exists(stamp))
+            if (Extracted && RequiredFilesPresent())
             {
-                var existingStamp = ExecuteResiliently(
-                    () => File.ReadAllText(stamp).Trim(),
-                    static error => error is IOException or UnauthorizedAccessException);
-                if (existingStamp == digest)
-                {
-                    Extracted = true;
-                    return;
-                }
+                return;
             }
-            string root = Path.GetFullPath(AppPaths.Runtime) + Path.DirectorySeparatorChar;
-            using var archive = new ZipArchive(payload, ZipArchiveMode.Read);
-            foreach (var entry in archive.Entries)
+
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            try
             {
-                if (string.IsNullOrEmpty(entry.Name)) continue;
-                string destination = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, entry.FullName));
-                if (!destination.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"Embedded tool path escapes AppData/Tools: {entry.FullName}");
-                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
-                if (ExistingFileMatchesEntry(destination, entry))
+                using Stream payload = typeof(Binaries).Assembly.GetManifestResourceStream(AppConstants.PayloadResourceName)
+                    ?? throw new InvalidDataException("The application does not contain its distributed tools.");
+
+                string digest = Convert.ToHexString(SHA256.HashData(payload));
+                payload.Position = 0;
+
+                string stampPath = AppPaths.ToolsStampFile;
+                if (RequiredFilesPresent() && File.Exists(stampPath))
                 {
-                    continue;
+                    string existingStamp = ExecuteResiliently(
+                        () => File.ReadAllText(stampPath).Trim(),
+                        AtomicFile.IsSharingOrAccessCollision);
+                    if (existingStamp == digest)
+                    {
+                        Extracted = true;
+                        return;
+                    }
                 }
 
-                ExecuteResiliently(() =>
+                string runtimeRoot = Path.GetFullPath(AppPaths.Runtime) + Path.DirectorySeparatorChar;
+                using var archive = new ZipArchive(payload, ZipArchiveMode.Read);
+                foreach (ZipArchiveEntry entry in archive.Entries)
                 {
-                    string temporary = destination + ".extracting";
-                    try
+                    if (string.IsNullOrEmpty(entry.Name))
                     {
-                        entry.ExtractToFile(temporary, overwrite: true);
-                        AtomicFile.ClearReadOnlyIfPresent(destination);
-                        File.Move(temporary, destination, overwrite: true);
-                        return true;
+                        continue;
                     }
-                    finally
+
+                    string destination = Path.GetFullPath(Path.Combine(runtimeRoot, entry.FullName));
+                    if (!destination.StartsWith(runtimeRoot, StringComparison.OrdinalIgnoreCase))
                     {
-                        try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                        throw new InvalidDataException($"Embedded tool path escapes AppData/Tools: {entry.FullName}");
                     }
-                }, AtomicFile.IsSharingOrAccessCollision);
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    if (ExistingFileMatchesEntry(destination, entry))
+                    {
+                        continue;
+                    }
+
+                    ExecuteResiliently(() =>
+                    {
+                        string temporaryPath = destination + ExtractingTempSuffix;
+                        try
+                        {
+                            entry.ExtractToFile(temporaryPath, overwrite: true);
+                            AtomicFile.ClearReadOnlyIfPresent(destination);
+                            File.Move(temporaryPath, destination, overwrite: true);
+                            return true;
+                        }
+                        finally
+                        {
+                            AtomicFile.TryDeleteTempFile(temporaryPath);
+                        }
+                    }, AtomicFile.IsSharingOrAccessCollision);
+                }
+
+                if (!RequiredFilesPresent())
+                {
+                    throw new InvalidDataException("Embedded tools are incomplete.");
+                }
+
+                AtomicFile.WriteAllText(stampPath, digest);
+                Extracted = true;
+                Log($"Embedded tools prepared at {AppPaths.Runtime} (elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1})", isRun: IsLogEnabled);
             }
-            if (!RequiredFilesPresent()) throw new InvalidDataException("Embedded tools are incomplete.");
-            AtomicFile.WriteAllText(stamp, digest);
-            Extracted = true;
-            Log($"Embedded tools prepared at {AppPaths.Runtime}", isRun: IsLogEnabled);
-        }
-    }
-
-    private static bool ExistingFileMatchesEntry(string destination, ZipArchiveEntry entry)
-    {
-        try
-        {
-            if (!File.Exists(destination))
+            finally
             {
-                return false;
-            }
-
-            var info = new FileInfo(destination);
-            if (info.Length != entry.Length)
-            {
-                return false;
-            }
-
-            using var existingStream = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var entryStream = entry.Open();
-            var existingHash = SHA256.HashData(existingStream);
-            var entryHash = SHA256.HashData(entryStream);
-            return existingHash.AsSpan().SequenceEqual(entryHash);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    /// <summary>Registers an additional infrastructure executable spelling (such as a space-free PT alias).</summary>
-    public void RegisterInfrastructurePath(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path)) return;
-        var canonical = ExecutablePaths.Canonicalize(path);
-        lock (RuntimeGate)
-        {
-            RuntimePaths.Add(path);
-            if (canonical is not null)
-            {
-                RuntimePaths.Add(canonical);
-            }
-        }
-
-        var callback = InfrastructurePathRegistered;
-        if (callback is not null)
-        {
-            callback(path);
-            if (canonical is not null && !string.Equals(canonical, path, StringComparison.OrdinalIgnoreCase))
-            {
-                callback(canonical);
+                stopwatch.Stop();
             }
         }
     }
 
     /// <summary>
-    /// Builds a clean <see cref="Binaries"/> instance after falling back from a faulty <c>PATH</c>
-    /// <c>sing-box.exe</c> to the bundled copy without retaining the faulty <c>PATH</c> binary in
-    /// <see cref="InfrastructurePaths"/>.
+    /// Resolves <paramref name="fileName"/> from qualified <c>PATH</c> entries first, validating hits
+    /// with <paramref name="versionProbe"/> and falling back to <paramref name="bundledPath"/>.
     /// </summary>
-    public Binaries WithBundledSingBoxFallback(string bundledSingBoxPath)
-    {
-        var faultySpellings = ProgramListRules.SpellingsOf([SingBox.Path]).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var updated = new Binaries(Tor, Lyrebird, new ResolvedBinary(bundledSingBoxPath, BinarySource.Bundled, null))
-        {
-            InfrastructurePathRegistered = InfrastructurePathRegistered
-        };
-        updated.RegisterInfrastructurePath(Tor.Path);
-        updated.RegisterInfrastructurePath(Lyrebird.Path);
-        updated.RegisterInfrastructurePath(bundledSingBoxPath);
-
-        string[] carryOver;
-        lock (RuntimeGate)
-        {
-            carryOver = RuntimePaths.Where(p => !faultySpellings.Contains(p)).ToArray();
-        }
-
-        foreach (var path in carryOver)
-        {
-            updated.RegisterInfrastructurePath(path);
-        }
-
-        return updated;
-    }
-
-    /// <summary>Checks the required tools/data exist and are non-empty before trusting an extraction stamp.</summary>
-    static bool RequiredFilesPresent() => new[] { AppPaths.BundledTorExe, AppPaths.BundledLyrebirdExe,
-        AppPaths.BundledSingBoxExe, AppPaths.BundledWintunDll,
-        AppPaths.GeoIpFile, AppPaths.GeoIpV6File }.All(static path =>
-        {
-            try { return File.Exists(path) && new FileInfo(path).Length > 0; }
-            catch { return false; }
-        });
-
-    public IEnumerable<string> Describe()
-    {
-        yield return Tor.Describe();
-        yield return Lyrebird.Describe();
-        yield return SingBox.Describe();
-    }
-
-    /// <summary>
-    /// Exact image locations used by every permission consumer, including real images launched by
-    /// a PATH shim. The same file name in another directory never receives these permissions.
-    /// </summary>
-    public IReadOnlyList<string> InfrastructurePaths
-    {
-        get
-        {
-            lock (RuntimeGate)
-                return ProgramListRules.SpellingsOf(new[] { Tor.Path, Lyrebird.Path, SingBox.Path }.Concat(RuntimePaths));
-        }
-    }
-
-    /// <summary>Registers actual executable locations only from a process tree started by this session.</summary>
-    /// <param name="rootProcessId">The tracked launcher or tool process.</param>
-    /// <returns>New image locations that must be admitted to the native filters.</returns>
-    public IReadOnlyList<string> DiscoverProcessImages(int rootProcessId, JobObject job)
-    {
-        var added = new List<string>();
-        foreach (var reported in ProcessTree.GetImagePaths(rootProcessId, job.Contains))
-        {
-            var path = ExecutablePaths.Canonicalize(reported);
-            if (path is null) continue;
-            bool isNew;
-            lock (RuntimeGate)
-            {
-                isNew = RuntimePaths.Add(path);
-            }
-
-            if (isNew)
-            {
-                added.Add(path);
-                InfrastructurePathRegistered?.Invoke(path);
-            }
-        }
-        return added;
-    }
-
-
-    /// <summary>
-    /// Resolves <paramref name="fileName"/> from PATH, falling back to <paramref name="bundledPath"/>.
-    ///
-    /// <paramref name="versionProbe"/> runs the candidate and returns its version string, or null if
-    /// the file is not the program it claims to be. A PATH entry that fails the probe is skipped, so
-    /// an unrelated or broken executable with a matching name cannot break the session.
-    /// </summary>
+    /// <param name="fileName">Executable file name to locate.</param>
+    /// <param name="bundledPath">Fallback path under <see cref="AppPaths.Runtime"/>.</param>
+    /// <param name="versionProbe">Optional validator returning a version banner when the candidate is genuine.</param>
+    /// <returns>Resolved binary metadata.</returns>
     public static ResolvedBinary Resolve(
         string fileName,
         string bundledPath,
         Func<string, string?>? versionProbe = null)
     {
-        foreach (var candidate in EnumeratePathCandidates(fileName))
+        foreach (string candidate in EnumeratePathCandidates(fileName))
         {
             if (string.Equals(candidate, bundledPath, StringComparison.OrdinalIgnoreCase))
             {
-                continue; // Already covered by the fallback.
+                continue;
             }
 
-            bool faulty;
+            bool isFaulty;
             lock (FaultyGate)
             {
-                faulty = FaultyPathBinaries.Contains(candidate);
+                isFaulty = FaultyPathBinaries.Contains(candidate);
             }
 
-            if (faulty)
+            if (isFaulty)
             {
                 Log($"Skipping {candidate}: it failed earlier in this process", isRun: IsLogEnabled);
                 continue;
@@ -350,9 +277,9 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             {
                 version = versionProbe(candidate);
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log($"Ignoring {candidate}: the version probe threw {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
+                Log($"Ignoring {candidate}: the version probe threw {exception.GetType().Name}: {exception.Message}", isRun: IsLogEnabled);
                 continue;
             }
 
@@ -366,53 +293,55 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             return new ResolvedBinary(candidate, BinarySource.SystemPath, version);
         }
 
-        if (!File.Exists(bundledPath)) throw new FileNotFoundException($"{fileName} was not found in PATH or AppData/Tools.", bundledPath);
+        if (!File.Exists(bundledPath))
+        {
+            throw new FileNotFoundException($"{fileName} was not found in PATH or AppData/Tools.", bundledPath);
+        }
+
         Log($"Using the bundled {fileName}: {bundledPath}", isRun: IsLogEnabled);
         return new ResolvedBinary(bundledPath, BinarySource.Bundled, null);
     }
 
     /// <summary>
-    /// Every existing file matching <paramref name="fileName"/> in a PATH directory, in PATH order.
-    ///
-    /// Relative PATH entries such as "." are skipped on purpose: they resolve against the current
-    /// working directory, which is the behaviour this lookup exists to avoid.
+    /// Enumerates existing files matching <paramref name="fileName"/> across fully qualified <c>PATH</c>
+    /// directories while rejecting relative paths and package-manager <c>.shim</c> wrappers.
     /// </summary>
+    /// <param name="fileName">Executable file name to search for.</param>
+    /// <returns>Candidate full paths in <c>PATH</c> precedence order.</returns>
     public static IEnumerable<string> EnumeratePathCandidates(string fileName)
     {
-        var raw = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(raw))
+        string? rawPath = Environment.GetEnvironmentVariable(PathEnvironmentVariable);
+        if (string.IsNullOrWhiteSpace(rawPath))
         {
             yield break;
         }
 
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var entry in raw.Split(Path.PathSeparator))
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string entry in rawPath.Split(Path.PathSeparator))
         {
-            var directory = entry.Trim().Trim('"');
-
+            string directory = entry.Trim().Trim('"');
             if (directory.Length == 0)
             {
                 continue;
             }
 
-            if (!System.IO.Path.IsPathFullyQualified(directory))
+            if (!Path.IsPathFullyQualified(directory))
             {
                 Log($"Skipping the non-qualified PATH entry '{directory}'; it would resolve against the working directory", isRun: IsLogEnabled);
                 continue;
             }
 
-            string full;
+            string fullPath;
             try
             {
-                full = Path.GetFullPath(Path.Combine(directory, fileName));
+                fullPath = Path.GetFullPath(Path.Combine(directory, fileName));
             }
-            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                continue; // A malformed PATH entry is not worth failing over.
+                continue;
             }
 
-            if (!seen.Add(full))
+            if (!seenPaths.Add(fullPath))
             {
                 continue;
             }
@@ -420,112 +349,299 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             bool exists;
             try
             {
-                exists = File.Exists(full);
+                exists = File.Exists(fullPath);
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log($"Could not inspect '{full}': {ex.GetType().Name}", isRun: IsLogEnabled);
+                Log($"Could not inspect '{fullPath}': {exception.GetType().Name}", isRun: IsLogEnabled);
                 continue;
             }
 
-            if (exists)
+            if (!exists)
             {
-                bool isShim = false;
-                try
-                {
-                    isShim = File.Exists(Path.ChangeExtension(full, ".shim"));
-                }
-                catch
-                {
-                    // Ignore unreadable sidecar checks and inspect the candidate normally.
-                }
-
-                if (isShim)
-                {
-                    Log($"Skipping the PATH shim '{full}'; package-manager shims inject arguments and spawn wrapper processes", isRun: IsLogEnabled);
-                    continue;
-                }
-
-                yield return full;
+                continue;
             }
+
+            bool hasShimSidecar = false;
+            try
+            {
+                hasShimSidecar = File.Exists(Path.ChangeExtension(fullPath, ShimExtension));
+            }
+            catch
+            {
+                // Inspect the executable normally if sidecar check is inaccessible.
+            }
+
+            if (hasShimSidecar)
+            {
+                Log($"Skipping the PATH shim '{fullPath}'; package-manager shims inject arguments and spawn wrapper processes", isRun: IsLogEnabled);
+                continue;
+            }
+
+            yield return fullPath;
         }
     }
 
     /// <summary>
-    /// Runs a candidate with the given arguments and returns the first output line that contains
-    /// <paramref name="expectedToken"/>, or null. Used to confirm a PATH hit really is the tool.
+    /// Runs <paramref name="executablePath"/> with <paramref name="arguments"/> and returns the first
+    /// output line containing <paramref name="expectedToken"/>, or <c>null</c> on timeout/mismatch.
     /// </summary>
+    /// <param name="executablePath">Candidate binary path.</param>
+    /// <param name="arguments">Space-separated version arguments.</param>
+    /// <param name="expectedToken">Expected banner substring.</param>
+    /// <returns>Trimmed version banner up to 120 characters, or <c>null</c>.</returns>
     public static string? ProbeVersion(string executablePath, string arguments, string expectedToken)
     {
         try
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = executablePath,
-                WorkingDirectory = Path.GetDirectoryName(executablePath) ?? AppPaths.Root,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
+            string[] splitArguments = arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            ProcessStartInfo startInfo = ChildProcess.CreateHeadlessStartInfo(executablePath, splitArguments);
 
-            foreach (var argument in arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                startInfo.ArgumentList.Add(argument);
-            }
-
-            using var process = Process.Start(startInfo);
+            using Process? process = Process.Start(startInfo);
             if (process is null)
             {
                 return null;
             }
 
-            var probeTimeoutMs = (int)Math.Clamp(VersionProbeTimeout.TotalMilliseconds, 1000, 60000);
-            using var timeout = new CancellationTokenSource(probeTimeoutMs);
-            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+            int probeTimeoutMs = (int)Math.Clamp(VersionProbeTimeout.TotalMilliseconds, MinProbeTimeoutMs, MaxProbeTimeoutMs);
+            using var timeoutSource = new CancellationTokenSource(probeTimeoutMs);
+            Task<string> standardOutputTask = process.StandardOutput.ReadToEndAsync(timeoutSource.Token);
+            Task<string> standardErrorTask = process.StandardError.ReadToEndAsync(timeoutSource.Token);
 
             if (!process.WaitForExit(probeTimeoutMs))
             {
-                try { timeout.Cancel(); } catch { }
                 try
                 {
-                    process.Kill(entireProcessTree: true);
+                    timeoutSource.Cancel();
                 }
-                catch (Exception ex)
+                catch
                 {
-                    Log($"Could not stop the hung version probe for {executablePath}", ex, isRun: IsLogEnabled);
+                    // Disposal cleans up the token source below.
                 }
 
-                _ = stdout.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                _ = stderr.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                ChildProcess.KillImmediately(process, executablePath);
+                ObserveFaultedTask(standardOutputTask);
+                ObserveFaultedTask(standardErrorTask);
                 return null;
             }
 
             if (process.ExitCode != 0)
             {
-                _ = stdout.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                _ = stderr.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                ObserveFaultedTask(standardOutputTask);
+                ObserveFaultedTask(standardErrorTask);
                 return null;
             }
 
-            foreach (var line in (stdout.GetAwaiter().GetResult() + Environment.NewLine + stderr.GetAwaiter().GetResult()).Split('\n'))
+            string combinedOutput = standardOutputTask.GetAwaiter().GetResult() +
+                                    Environment.NewLine +
+                                    standardErrorTask.GetAwaiter().GetResult();
+            foreach (string line in combinedOutput.Split('\n'))
             {
-                var trimmed = line.Trim();
+                string trimmed = line.Trim();
                 if (trimmed.Contains(expectedToken, StringComparison.OrdinalIgnoreCase))
                 {
-                    return trimmed.Length > 120 ? trimmed[..120] : trimmed;
+                    return trimmed.Length > MaxVersionLineLength ? trimmed[..MaxVersionLineLength] : trimmed;
                 }
             }
 
             return null;
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log($"Version probe for {executablePath} failed: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
+            Log($"Version probe for {executablePath} failed: {exception.GetType().Name}: {exception.Message}", isRun: IsLogEnabled);
             return null;
         }
     }
+
+    /// <summary>Registers an additional runtime helper path (such as a space-free PT alias) and notifies active WFP guards.</summary>
+    /// <param name="path">Executable path to admit as session infrastructure.</param>
+    public void RegisterInfrastructurePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        string? canonical = ExecutablePaths.Canonicalize(path);
+        lock (RuntimeGate)
+        {
+            RuntimePaths.Add(path);
+            if (canonical is not null)
+            {
+                RuntimePaths.Add(canonical);
+            }
+        }
+
+        Action<string>? callback = InfrastructurePathRegistered;
+        if (callback is not null)
+        {
+            callback(path);
+            if (canonical is not null && !string.Equals(canonical, path, StringComparison.OrdinalIgnoreCase))
+            {
+                callback(canonical);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Produces a replacement <see cref="Binaries"/> set using <paramref name="bundledSingBoxPath"/>
+    /// while removing all spellings of the failed <c>PATH</c> <c>sing-box.exe</c> from <see cref="InfrastructurePaths"/>.
+    /// </summary>
+    /// <param name="bundledSingBoxPath">Bundled <c>sing-box.exe</c> fallback path.</param>
+    /// <returns>Updated <see cref="Binaries"/> instance sharing the existing <see cref="InfrastructurePathRegistered"/> callback.</returns>
+    public Binaries WithBundledSingBoxFallback(string bundledSingBoxPath)
+    {
+        HashSet<string> faultySpellings = ProgramListRules.SpellingsOf([SingBox.Path])
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var updated = new Binaries(Tor, Lyrebird, new ResolvedBinary(bundledSingBoxPath, BinarySource.Bundled, null))
+        {
+            InfrastructurePathRegistered = InfrastructurePathRegistered
+        };
+        updated.RegisterInfrastructurePath(Tor.Path);
+        updated.RegisterInfrastructurePath(Lyrebird.Path);
+        updated.RegisterInfrastructurePath(bundledSingBoxPath);
+
+        string[] retainedRuntimePaths;
+        lock (RuntimeGate)
+        {
+            retainedRuntimePaths = RuntimePaths.Where(existing => !faultySpellings.Contains(existing)).ToArray();
+        }
+
+        foreach (string retainedPath in retainedRuntimePaths)
+        {
+            updated.RegisterInfrastructurePath(retainedPath);
+        }
+
+        return updated;
+    }
+
+    /// <summary>Returns the human-readable descriptions of all three resolved helper binaries.</summary>
+    /// <returns>Three diagnostic summary lines.</returns>
+    public IEnumerable<string> Describe()
+    {
+        yield return Tor.Describe();
+        yield return Lyrebird.Describe();
+        yield return SingBox.Describe();
+    }
+
+    /// <summary>
+    /// Walks the live process tree rooted at <paramref name="rootProcessId"/> inside <paramref name="job"/>
+    /// and registers any newly discovered descendant executable paths.
+    /// </summary>
+    /// <param name="rootProcessId">Root helper process ID.</param>
+    /// <param name="job">Owning Windows Job object verifying process membership.</param>
+    /// <returns>Newly discovered canonical executable paths added during this scan.</returns>
+    public IReadOnlyList<string> DiscoverProcessImages(int rootProcessId, JobObject job) =>
+        DiscoverProcessImages(ProcessTree.GetImagePaths(rootProcessId, job.Contains));
+
+    /// <summary>
+    /// Registers any newly discovered descendant executable paths from a previously captured process-tree snapshot.
+    /// </summary>
+    /// <param name="reportedPaths">Executable image paths returned by a single <see cref="ProcessTree.GetImagePaths"/> scan.</param>
+    /// <returns>Newly discovered canonical executable paths added from <paramref name="reportedPaths"/>.</returns>
+    public IReadOnlyList<string> DiscoverProcessImages(IEnumerable<string> reportedPaths)
+    {
+        List<string> added = [];
+        foreach (string reported in reportedPaths)
+        {
+            string? canonical = ExecutablePaths.Canonicalize(reported);
+            if (canonical is null)
+            {
+                continue;
+            }
+
+            bool isNew;
+            lock (RuntimeGate)
+            {
+                isNew = RuntimePaths.Add(canonical);
+            }
+
+            if (isNew)
+            {
+                added.Add(canonical);
+                InfrastructurePathRegistered?.Invoke(canonical);
+            }
+        }
+
+        return added;
+    }
+
+    static void ObserveFaultedTask(Task task) =>
+        _ = task.ContinueWith(static faulted => _ = faulted.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+    static bool IsValidWindowsExecutable(string executablePath)
+    {
+        try
+        {
+            using var stream = new FileStream(
+                executablePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length < MinExecutableSizeBytes)
+            {
+                return false;
+            }
+
+            Span<byte> dosHeader = stackalloc byte[2];
+            return stream.Read(dosHeader) == 2 && dosHeader[0] == (byte)'M' && dosHeader[1] == (byte)'Z';
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static bool ExistingFileMatchesEntry(string destination, ZipArchiveEntry entry)
+    {
+        try
+        {
+            if (!File.Exists(destination))
+            {
+                return false;
+            }
+
+            var fileInfo = new FileInfo(destination);
+            if (fileInfo.Length != entry.Length)
+            {
+                return false;
+            }
+
+            using var existingStream = new FileStream(
+                destination,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using Stream entryStream = entry.Open();
+            byte[] existingHash = SHA256.HashData(existingStream);
+            byte[] entryHash = SHA256.HashData(entryStream);
+            return existingHash.AsSpan().SequenceEqual(entryHash);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static bool RequiredFilesPresent() =>
+        new[]
+        {
+            AppPaths.BundledTorExe,
+            AppPaths.BundledLyrebirdExe,
+            AppPaths.BundledSingBoxExe,
+            AppPaths.BundledWintunDll,
+            AppPaths.GeoIpFile,
+            AppPaths.GeoIpV6File
+        }.All(static requiredPath =>
+        {
+            try
+            {
+                return File.Exists(requiredPath) && new FileInfo(requiredPath).Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        });
 }

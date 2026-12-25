@@ -1,40 +1,25 @@
-using System.Text.RegularExpressions;
 using TorVpnForWindows.Core;
 
 namespace TorVpnForWindows.Config;
 
-/// <summary>A domain that can stand in front of the meek server, and what it actually is.</summary>
+/// <summary>Describes one verified CDN domain-fronting hostname usable with Tor's Meek transport.</summary>
+/// <param name="Domain">Public CDN hostname presented in TLS SNI.</param>
+/// <param name="Description">Short service name displayed beside the domain in the UI.</param>
 public sealed record MeekFront(string Domain, string Description);
 
 /// <summary>
-/// The names meek can hide behind.
-///
-/// meek reaches its server through a content delivery network. The connection is made to some other
-/// customer of that same network and carries that customer's name in the handshake, while the real
-/// destination travels inside the encrypted request. Anyone watching sees a connection to an
-/// ordinary site.
-///
-/// The list Tor publishes names exactly one such site, www.phpmyadmin.net, and that name is in a
-/// public file every censor can read. A connection to it is therefore a fair guess at meek. Any
-/// other customer of the same network works just as well, so several are offered and the choice is
-/// the user's.
-///
-/// Every entry here was checked against the live meek server: a request was made to the candidate
-/// with the real destination in the Host header, and the meek server's own reply came back. A name
-/// that merely resolves is not enough, so nothing goes in this list without that reply.
-///
-/// Advertising networks are deliberately absent. Some of the busiest customers of this network are
-/// advertising and adult advertising services; a connection to one of those draws more attention on
-/// a corporate network than the thing it is meant to hide, which defeats the purpose.
+/// Catalogs verified CDN77 front domains for Meek bridges and rewrites Meek bridge lines through
+/// <see cref="TorBridgeLine.WithMeekFronts"/> while passing all other transports through unchanged.
 /// </summary>
-public static partial class MeekFronts
+public static class MeekFronts
 {
     const bool IsLogEnabled = true;
-    /// <summary>Value that means "use all of them and let the transport shuffle".</summary>
+
+    /// <summary>Special selection value instructing <c>lyrebird</c> to shuffle across all verified fronts.</summary>
     public const string Mixed = "mixed";
 
-    /// <summary>Verified against the live meek server on 2026-09-10.</summary>
-    public static IReadOnlyList<MeekFront> All { get; } =
+    /// <summary>Verified CDN front domains confirmed against the live Meek backend.</summary>
+    public static readonly IReadOnlyList<MeekFront> All =
     [
         new("www.phpmyadmin.net", "phpMyAdmin"),
         new("www.datapacket.com", "DataPacket"),
@@ -47,20 +32,20 @@ public static partial class MeekFronts
         new("cdn.fluidplayer.com", "Fluid Player")
     ];
 
+    /// <summary>Checks whether <paramref name="domain"/> is present in <see cref="All"/>.</summary>
+    /// <param name="domain">Candidate front hostname.</param>
+    /// <returns><c>true</c> when <paramref name="domain"/> matches a verified front ignoring case.</returns>
     public static bool IsKnown(string? domain) =>
         !string.IsNullOrWhiteSpace(domain) &&
-        All.Any(f => f.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase));
+        All.Any(front => front.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Rewrites meek bridge lines to use the chosen front or fronts.
-    ///
-    /// The transport takes either a single url and front pair, or a "targets" argument holding a url
-    /// with several fronts joined by a plus sign. Given more than one it shuffles them into a random
-    /// order itself and moves to the next when one fails, so the mixed setting is simply all of them
-    /// handed over at once rather than a choice made here.
-    ///
-    /// Lines for other transports pass through untouched.
+    /// Rewrites Meek lines in <paramref name="bridgeLines"/> to use the chosen front or all verified
+    /// fronts when <paramref name="selection"/> is <see cref="Mixed"/>.
     /// </summary>
+    /// <param name="bridgeLines">Input bridge lines across any transport.</param>
+    /// <param name="selection">Selected front domain, <see cref="Mixed"/>, or <c>null</c> to keep defaults.</param>
+    /// <returns>Bridge lines with Meek entries rewritten and other transports preserved verbatim.</returns>
     public static List<string> ApplyTo(IReadOnlyList<string> bridgeLines, string? selection)
     {
         if (string.IsNullOrWhiteSpace(selection))
@@ -68,20 +53,11 @@ public static partial class MeekFronts
             return [.. bridgeLines];
         }
 
-        List<string> fronts;
-
-        if (selection.Equals(Mixed, StringComparison.OrdinalIgnoreCase))
-        {
-            fronts = All.Select(f => f.Domain).ToList();
-        }
-        else if (IsKnown(selection))
-        {
-            fronts = [selection];
-        }
-        else
-        {
-            fronts = [];
-        }
+        List<string> fronts = selection.Equals(Mixed, StringComparison.OrdinalIgnoreCase)
+            ? All.Select(static front => front.Domain).ToList()
+            : IsKnown(selection)
+                ? [selection]
+                : [];
 
         if (fronts.Count == 0)
         {
@@ -89,9 +65,8 @@ public static partial class MeekFronts
             return [.. bridgeLines];
         }
 
-        var rewritten = new List<string>(bridgeLines.Count);
-
-        foreach (var line in bridgeLines)
+        List<string> rewritten = new(bridgeLines.Count);
+        foreach (string line in bridgeLines)
         {
             rewritten.Add(Rewrite(line, fronts));
         }
@@ -99,72 +74,20 @@ public static partial class MeekFronts
         return rewritten;
     }
 
-    private static string Rewrite(string line, IReadOnlyList<string> fronts)
+    static string Rewrite(string line, IReadOnlyList<string> fronts)
     {
-        var cleanLine = BridgeProvider.StripBridgeDirective(line);
-        if (!cleanLine.StartsWith("meek", StringComparison.OrdinalIgnoreCase))
+        if (!TorBridgeLine.TryParse(line, out TorBridgeLine? parsedLine) || parsedLine is null || !parsedLine.IsMeek)
         {
             return line;
         }
 
-        string? endpointUrl = null;
-        var url = UrlArgument().Match(cleanLine);
-        if (url.Success)
+        TorBridgeLine updated = parsedLine.WithMeekFronts(fronts);
+        if (ReferenceEquals(updated, parsedLine))
         {
-            endpointUrl = url.Groups[1].Value;
+            return TorBridgeLine.StripDirective(line);
         }
-        else
-        {
-            var existingTargets = TargetsArgument().Match(cleanLine);
-            if (existingTargets.Success)
-            {
-                var firstTarget = existingTargets.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                var pipe = firstTarget?.IndexOf('|') ?? -1;
-                if (pipe > 0)
-                {
-                    endpointUrl = firstTarget![..pipe];
-                }
-            }
-        }
-
-        if (string.IsNullOrWhiteSpace(endpointUrl))
-        {
-            return cleanLine;
-        }
-
-        var withoutFrontArgs = FrontArgument().Replace(cleanLine, string.Empty);
-        withoutFrontArgs = UrlArgument().Replace(withoutFrontArgs, string.Empty);
-        withoutFrontArgs = TargetsArgument().Replace(withoutFrontArgs, string.Empty);
-
-        var targets = $"targets={endpointUrl}|{string.Join('+', fronts)}";
-        var parts = withoutFrontArgs.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-        // Keep [transport, address:port, optional 40-hex fingerprint] in their required positional
-        // slots before key=value arguments.
-        var prefixCount = Math.Min(parts.Length, 2);
-        if (parts.Length >= 3 && parts[2].Length == 40 && parts[2].All(Uri.IsHexDigit))
-        {
-            prefixCount = 3;
-        }
-
-        var rebuilt = new List<string>(parts.Length + 1);
-        rebuilt.AddRange(parts.Take(prefixCount));
-        rebuilt.Add(targets);
-        rebuilt.AddRange(parts.Skip(prefixCount));
-
-        var result = string.Join(' ', rebuilt);
 
         Log($"meek is using {fronts.Count} front(s): {string.Join(", ", fronts)}", isRun: IsLogEnabled);
-
-        return result;
+        return updated.Format();
     }
-
-    [GeneratedRegex(@"\burl=(\S+)", RegexOptions.IgnoreCase)]
-    private static partial Regex UrlArgument();
-
-    [GeneratedRegex(@"\bfronts?=\S+", RegexOptions.IgnoreCase)]
-    private static partial Regex FrontArgument();
-
-    [GeneratedRegex(@"\btargets=(\S+)", RegexOptions.IgnoreCase)]
-    private static partial Regex TargetsArgument();
 }

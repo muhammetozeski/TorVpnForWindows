@@ -7,20 +7,29 @@ using TorVpnForWindows.Localization;
 namespace TorVpnForWindows.Ui;
 
 /// <summary>
-/// One pair of program lists in the settings: a white list and a black list, each with its own
-/// switch and its own entries. Turning one switch on turns the other off; both can be off.
+/// Displays and edits a whitelist/blacklist pair of program rules where turning one switch on
+/// disables the other, while both switches may remain off.
 /// </summary>
 public partial class ProgramListsCard : UserControl
 {
-    private ProgramLists? _lists;
-    private CardTexts? _texts;
+    const bool IsLogEnabled = true;
 
+    ProgramLists? Lists;
+    CardTexts? Texts;
+
+    /// <summary>Initializes the card XAML layout.</summary>
     public ProgramListsCard() => InitializeComponent();
 
-    /// <summary>Raised after the mode or the entries changed. The lists object already holds the change.</summary>
+    /// <summary>Raised after the active list mode or stored executable entries change.</summary>
     public event Action<ProgramLists>? ListsChanged;
 
-    /// <summary>The words this card shows. Kept apart from the lists so a language change can reapply them.</summary>
+    /// <summary>Localized display texts bound to this card and its child editor windows.</summary>
+    /// <param name="Title">Card heading text.</param>
+    /// <param name="Hint">Explanatory card subtitle.</param>
+    /// <param name="WhiteWindowTitle">Modal editor title for the whitelist.</param>
+    /// <param name="WhiteWindowHint">Modal editor description for the whitelist.</param>
+    /// <param name="BlackWindowTitle">Modal editor title for the blacklist.</param>
+    /// <param name="BlackWindowHint">Modal editor description for the blacklist.</param>
     public sealed record CardTexts(
         string Title,
         string Hint,
@@ -29,15 +38,21 @@ public partial class ProgramListsCard : UserControl
         string BlackWindowTitle,
         string BlackWindowHint);
 
+    #region Public Operations
+
+    /// <summary>Binds a <see cref="ProgramLists"/> snapshot to the toggle switches and counters.</summary>
+    /// <param name="lists">Program list rules to display.</param>
     public void Bind(ProgramLists lists)
     {
-        _lists = lists;
+        Lists = lists;
         Render();
     }
 
+    /// <summary>Applies localized headings, labels, buttons, and tooltips to the card.</summary>
+    /// <param name="texts">Localized strings for this card instance.</param>
     public void ApplyTexts(CardTexts texts)
     {
-        _texts = texts;
+        Texts = texts;
 
         TitleText.Text = texts.Title;
         HintText.Text = texts.Hint;
@@ -52,119 +67,117 @@ public partial class ProgramListsCard : UserControl
         Render();
     }
 
-    private void Render()
+    #endregion
+
+    #region Event Handlers and Rendering
+
+    void Render()
     {
-        if (_lists is null)
+        if (Lists is null)
         {
             return;
         }
 
-        WhiteToggle.IsChecked = _lists.Mode == ProgramListMode.Whitelist;
-        BlackToggle.IsChecked = _lists.Mode == ProgramListMode.Blacklist;
-        WhiteCount.Text = CountText(_lists.Whitelist.Length);
-        BlackCount.Text = CountText(_lists.Blacklist.Length);
+        WhiteToggle.IsChecked = Lists.Mode == ProgramListMode.Whitelist;
+        BlackToggle.IsChecked = Lists.Mode == ProgramListMode.Blacklist;
+        WhiteCount.Text = FormatCount(Lists.Whitelist.Length);
+        BlackCount.Text = FormatCount(Lists.Blacklist.Length);
     }
 
-    private static string CountText(int count) => count == 0
+    static string FormatCount(int count) => count == 0
         ? Strings.ListCountNone
         : string.Format(CultureInfo.CurrentCulture, Strings.ListCountFormat, count);
 
-    private void OnWhiteToggleClick(object sender, RoutedEventArgs e) =>
+    void OnWhiteToggleClick(object sender, RoutedEventArgs arguments) =>
         SetMode(WhiteToggle.IsChecked == true, ProgramListMode.Whitelist);
 
-    private void OnBlackToggleClick(object sender, RoutedEventArgs e) =>
+    void OnBlackToggleClick(object sender, RoutedEventArgs arguments) =>
         SetMode(BlackToggle.IsChecked == true, ProgramListMode.Blacklist);
 
-    private void SetMode(bool on, ProgramListMode mode)
+    void SetMode(bool enabled, ProgramListMode mode)
     {
-        if (_lists is null)
+        if (Lists is null)
         {
             return;
         }
 
-        var next = on ? mode : _lists.Mode == mode ? ProgramListMode.Off : _lists.Mode;
+        ProgramListMode nextMode = enabled
+            ? mode
+            : Lists.Mode == mode ? ProgramListMode.Off : Lists.Mode;
 
-        if (next == _lists.Mode)
+        if (nextMode == Lists.Mode)
         {
             Render();
             return;
         }
 
-        _lists = _lists with { Mode = next };
+        Lists = Lists with { Mode = nextMode };
+        Log($"UI action: program list mode changed to {nextMode}", isRun: IsLogEnabled);
         Render();
-        ListsChanged?.Invoke(_lists);
+        ListsChanged?.Invoke(Lists);
     }
 
-    private void OnWhiteEditClick(object sender, RoutedEventArgs e)
+    void OnWhiteEditClick(object sender, RoutedEventArgs arguments) => EditList(isWhitelist: true);
+
+    void OnBlackEditClick(object sender, RoutedEventArgs arguments) => EditList(isWhitelist: false);
+
+    void EditList(bool isWhitelist)
     {
-        if (_lists is null || _texts is null)
+        if (Lists is null || Texts is null)
         {
             return;
         }
 
-        var baseline = _lists;
-        var edited = Edit(_texts.WhiteWindowTitle, _texts.WhiteWindowHint, baseline.Whitelist);
-        if (edited is not null && ReferenceEquals(_lists, baseline))
-        {
-            _lists = baseline with { Whitelist = [.. edited] };
-            Render();
-            ListsChanged?.Invoke(_lists);
-        }
-    }
+        ProgramLists baseline = Lists;
+        string title = isWhitelist ? Texts.WhiteWindowTitle : Texts.BlackWindowTitle;
+        string hint = isWhitelist ? Texts.WhiteWindowHint : Texts.BlackWindowHint;
+        IEnumerable<string> currentEntries = isWhitelist ? baseline.Whitelist : baseline.Blacklist;
 
-    private void OnBlackEditClick(object sender, RoutedEventArgs e)
-    {
-        if (_lists is null || _texts is null)
+        List<string>? edited = ShowEditorDialog(title, hint, currentEntries);
+        if (edited is null || !ReferenceEquals(Lists, baseline))
         {
             return;
         }
 
-        var baseline = _lists;
-        var edited = Edit(_texts.BlackWindowTitle, _texts.BlackWindowHint, baseline.Blacklist);
-        if (edited is not null && ReferenceEquals(_lists, baseline))
-        {
-            _lists = baseline with { Blacklist = [.. edited] };
-            Render();
-            ListsChanged?.Invoke(_lists);
-        }
-    }
-
-    /// <summary>Clears only the selected list; the mode and the other list remain unchanged.</summary>
-    void OnResetEntriesClick(object sender, RoutedEventArgs e)
-    {
-        if (_lists is null || !IsEnabled)
-        {
-            return;
-        }
-
-        if (ReferenceEquals(sender, WhiteResetButton))
-        {
-            _lists = _lists with { Whitelist = [] };
-        }
-        else
-        {
-            _lists = _lists with { Blacklist = [] };
-        }
-
+        Lists = isWhitelist
+            ? baseline with { Whitelist = [.. edited] }
+            : baseline with { Blacklist = [.. edited] };
+        Log($"UI action: {(isWhitelist ? "whitelist" : "blacklist")} updated ({edited.Count} entries)", isRun: IsLogEnabled);
         Render();
-        ListsChanged?.Invoke(_lists);
+        ListsChanged?.Invoke(Lists);
     }
 
-    /// <summary>Turns both list switches off without removing any saved program paths.</summary>
-    void OnResetModeClick(object sender, RoutedEventArgs e)
+    void OnResetEntriesClick(object sender, RoutedEventArgs arguments)
     {
-        if (_lists is null || !IsEnabled)
+        if (Lists is null || !IsEnabled)
         {
             return;
         }
 
-        _lists = _lists with { Mode = ProgramListMode.Off };
+        bool isWhitelist = ReferenceEquals(sender, WhiteResetButton);
+        Lists = isWhitelist
+            ? Lists with { Whitelist = [] }
+            : Lists with { Blacklist = [] };
+
+        Log($"UI action: cleared {(isWhitelist ? "whitelist" : "blacklist")} entries", isRun: IsLogEnabled);
         Render();
-        ListsChanged?.Invoke(_lists);
+        ListsChanged?.Invoke(Lists);
     }
 
-    /// <summary>Opens the list editor and returns the new entries, or null when nothing changed.</summary>
-    private List<string>? Edit(string title, string hint, IEnumerable<string> entries)
+    void OnResetModeClick(object sender, RoutedEventArgs arguments)
+    {
+        if (Lists is null || !IsEnabled)
+        {
+            return;
+        }
+
+        Lists = Lists with { Mode = ProgramListMode.Off };
+        Log("UI action: reset program list mode to Off", isRun: IsLogEnabled);
+        Render();
+        ListsChanged?.Invoke(Lists);
+    }
+
+    List<string>? ShowEditorDialog(string title, string hint, IEnumerable<string> entries)
     {
         var window = new ProgramListWindow(title, hint, entries)
         {
@@ -172,7 +185,8 @@ public partial class ProgramListsCard : UserControl
         };
 
         window.ShowDialog();
-
         return window.Changed ? window.Entries.ToList() : null;
     }
+
+    #endregion
 }

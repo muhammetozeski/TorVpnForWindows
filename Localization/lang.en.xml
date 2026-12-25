@@ -3,6 +3,7 @@
   <LanguageName>English</LanguageName>
   <s name="ErrorStartupFailed">The application could not start. Details were recorded in the log file.</s>
   <s name="ErrorActionFailed">The operation could not complete. Details are in the log; existing settings were preserved.</s>
+  <s name="ErrorSettingsCorrupt">The settings file could not be read and was left untouched; the application started with temporary recovery settings.</s>
   <s name="SettingProfile">Settings profile</s>
   <s name="ProfileHeading">{0} Profile</s>
   <s name="ProfileShortcut">Get .lnk</s>
@@ -44,6 +45,20 @@
   <s name="HintReconnectingBlocked">The connection is being set up again. The internet stays blocked until Tor is connected.</s>
   <s name="HintWaitingForNetwork">Tor will connect as soon as a network is up.</s>
   <s name="HintWaitingForNetworkBlocked">Tor will connect as soon as a network is up. Until then the internet is blocked.</s>
+  <s name="HintConnectionFailed">Connection failed. Details are recorded in the log tab.</s>
+
+  <s name="StatusProfileChanged">Profile changed.</s>
+  <s name="StatusRestartingConnection">Restarting the connection.</s>
+  <s name="StatusSettingsChanged">Settings changed.</s>
+  <s name="StatusNetworkChanged">The network changed.</s>
+  <s name="StatusNetworkLost">The network went away.</s>
+  <s name="StatusTunnelUnverified">The tunnel is up, but nothing has been able to reach the internet through it yet.</s>
+  <s name="StatusTunnelBlocked">Tor is working, but traffic sent through the tunnel is being dropped before it leaves the machine. Another security product may be filtering it.</s>
+  <s name="StatusTunnelBlockedByClientsFormat">Traffic is being blocked before it leaves the machine, most likely by a kill switch in {0}. Turn that off or disconnect it and connect again.</s>
+  <s name="StatusConflictConnectedSuffix">(connected)</s>
+  <s name="StatusTunnelBlockedByAdaptersFormat">Traffic is being blocked before it leaves the machine. Another tunnel is active ({0}); if its client has a kill switch, turn that off and connect again.</s>
+  <s name="StatusTorStoppedUnexpectedlyFormat">Tor stopped unexpectedly (exit code {0}).</s>
+  <s name="StatusTunnelStoppedUnexpectedlyFormat">The tunnel stopped unexpectedly (exit code {0}).</s>
 
   <s name="StatusEntryAddress">Entry address</s>
   <s name="StatusExitAddress">Exit address</s>

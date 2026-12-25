@@ -1,96 +1,89 @@
-using System.Net;
-using System.Runtime.InteropServices;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.NetworkManagement.WindowsFilteringPlatform;
+using Windows.Win32.Security;
 
 namespace TorVpnForWindows.Core;
 
 /// <summary>
-/// One dynamic Windows Filtering Platform session with a sublayer of its own, and the few kinds of
-/// filter this application writes into it.
-///
-/// The session is opened as dynamic: if this process dies for any reason, Windows removes every
-/// filter it added. Closing it removes them too, which is how a whole set of filters is replaced
-/// without deleting them one by one.
-///
-/// Shared by the kill switch and the internet lists. The structure layouts below are the part that
-/// is easy to get wrong and fatal when wrong, so they live in one place.
+/// Owns one dynamic Windows Filtering Platform session and sublayer, exposing low-level condition
+/// builders plus shared high-level filter installers used by <see cref="KillSwitchGuard"/> and
+/// <see cref="InternetFirewall"/>. Because the session is dynamic, Windows removes every installed
+/// filter automatically if this process exits or terminates unexpectedly.
 /// </summary>
-internal sealed class WfpSession : IDisposable
+[ShowInUISection(AdvancedSection.TunnelAndDns, Order = 23)]
+internal sealed unsafe class WfpSession : IDisposable
 {
     const bool IsLogEnabled = true;
-    // Layers. Outbound connections are authorised here, before any routing decision is applied.
-    public static readonly Guid LayerAleAuthConnectV4 = new("c38d57d1-05a7-4c33-904f-7fbceee60e82");
-    public static readonly Guid LayerAleAuthConnectV6 = new("4a72393b-319f-44bc-84c3-ba54dcb3b6b4");
+    const uint DynamicSessionFlag = 1U;
+    const ushort MaxSubLayerWeight = 0xFFFF;
+    const int Ipv6AddressByteLength = 16;
+    const double MinTransactionTimeoutMs = 1000;
+    const double MaxTransactionTimeoutMs = 120000;
 
-    // Conditions.
-    private static readonly Guid ConditionFlags = new("632ce23b-5167-435c-86d7-e903684aa80c");
-    private static readonly Guid ConditionAleAppId = new("d78e1e87-8644-4ea5-9437-d809ecefc971");
-    private static readonly Guid ConditionInterfaceIndex = new("667fd755-d695-434a-8af5-d3835a1259bc");
-    private static readonly Guid ConditionIpProtocol = new("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
-    private static readonly Guid ConditionIpRemotePort = new("c35a604d-d22b-4e1a-91b4-68f674ee674b");
-    private static readonly Guid ConditionIpRemoteAddress = new("b235ae9a-1d64-49b8-a44c-5ff3d9095045");
-
-    private const uint ConditionFlagIsLoopback = 0x00000001;
-
+    /// <summary>IP protocol identifier for TCP.</summary>
     public const byte ProtocolTcp = 6;
+
+    /// <summary>IP protocol identifier for UDP.</summary>
     public const byte ProtocolUdp = 17;
+
+    /// <summary>Plaintext DNS UDP/TCP destination port.</summary>
     public const ushort PortDns = 53;
+
+    /// <summary>IPv4 DHCP client-to-server UDP port.</summary>
+    public const ushort PortDhcpV4Server = 67;
+
+    /// <summary>IPv6 DHCPv6 client-to-server UDP port.</summary>
+    public const ushort PortDhcpV6Server = 547;
+
+    /// <summary>NetBIOS Name Service UDP port.</summary>
     public const ushort PortNetBiosNs = 137;
+
+    /// <summary>NetBIOS Datagram Service UDP port.</summary>
     public const ushort PortNetBiosDgm = 138;
+
+    /// <summary>Multicast DNS (mDNS) UDP port.</summary>
     public const ushort PortMdns = 5353;
+
+    /// <summary>Link-Local Multicast Name Resolution (LLMNR) UDP port.</summary>
     public const ushort PortLlmnr = 5355;
 
+    /// <summary>Transaction lock wait timeout passed to <c>FwpmEngineOpen0</c>.</summary>
     [ShowInUI(Min = 1, Max = 120, Order = 1)]
     public static TimeSpan TransactionTimeout = TimeSpan.FromSeconds(15);
 
-    public static string WindowsServiceHost => Path.Combine(Environment.SystemDirectory, "svchost.exe");
+    /// <summary>Canonical path to the Windows service host executable used for DHCP and DNS resolver rules.</summary>
+    public static readonly string WindowsServiceHost = Path.Combine(Environment.SystemDirectory, "svchost.exe");
 
-    /// <summary>Permits lease renewal only from the exact Windows service host, not arbitrary traffic on lease ports.</summary>
-    public void PermitAddressLease(byte weight)
-    {
-        using var client = AppId.For(WindowsServiceHost)
-            ?? throw new IOException("The Windows address-lease client could not be identified.");
-        AddFilter(LayerAleAuthConnectV4, ActionPermit, weight, "permit Windows IPv4 address lease",
-            client.Condition, Protocol(ProtocolUdp), RemotePort(67));
-        AddFilter(LayerAleAuthConnectV6, ActionPermit, weight, "permit Windows IPv6 address lease",
-            client.Condition, Protocol(ProtocolUdp), RemotePort(547));
-    }
+    /// <summary>WFP outbound IPv4 ALE authorization layer GUID.</summary>
+    public static readonly Guid LayerAleAuthConnectV4 = PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V4;
 
-    private const uint SessionFlagDynamic = 0x00000001;
-    public const uint ActionBlock = 0x00001001;
-    public const uint ActionPermit = 0x00001002;
+    /// <summary>WFP outbound IPv6 ALE authorization layer GUID.</summary>
+    public static readonly Guid LayerAleAuthConnectV6 = PInvoke.FWPM_LAYER_ALE_AUTH_CONNECT_V6;
 
-    private const uint MatchEqual = 0;
-    private const uint MatchFlagsAllSet = 6;
+    /// <summary>WFP filter action blocking matching connections.</summary>
+    public static readonly FWP_ACTION_TYPE ActionBlock = FWP_ACTION_TYPE.FWP_ACTION_BLOCK;
 
-    // FWP_DATA_TYPE. These have to be exact: the value is a tagged union, so a wrong tag makes WFP
-    // read the payload as the wrong kind. Tagging a plain number as FWP_UINT64, whose union member
-    // is a pointer, makes it dereference the number itself and take the process down with an access
-    // violation.
-    private const uint TypeUInt8 = 1;
-    private const uint TypeUInt16 = 2;
-    private const uint TypeUInt32 = 3;
-    private const uint TypeByteArray16 = 11;
-    private const uint TypeByteBlob = 12;
+    /// <summary>WFP filter action permitting matching connections.</summary>
+    public static readonly FWP_ACTION_TYPE ActionPermit = FWP_ACTION_TYPE.FWP_ACTION_PERMIT;
 
-    private const uint ErrorSuccess = 0;
+    readonly string DisplayName;
+    readonly Guid SubLayerKey = Guid.NewGuid();
+    FwpmEngineClose0SafeHandle? EngineHandle;
 
-    private readonly string _displayName;
-    private readonly Guid _subLayerKey = Guid.NewGuid();
-    private nint _engine;
-
-    private WfpSession(string displayName) => _displayName = displayName;
+    WfpSession(string displayName) => DisplayName = displayName;
 
     /// <summary>
-    /// Opens a session and adds its sublayer. Every filter added through the session goes into that
-    /// sublayer, and every filter carries <paramref name="displayName"/> as its name, which is what
-    /// shows up in "netsh wfp show filters".
+    /// Opens a dynamic WFP engine handle and installs a dedicated maximum-weight sublayer carrying
+    /// <paramref name="displayName"/>.
     /// </summary>
+    /// <param name="displayName">Display label shown in <c>netsh wfp show filters</c>.</param>
+    /// <param name="sessionDescription">Human-readable description attached to the dynamic session.</param>
+    /// <param name="subLayerDescription">Human-readable description attached to the sublayer.</param>
+    /// <returns>Open <see cref="WfpSession"/> ready for filter installation.</returns>
     public static WfpSession Open(string displayName, string sessionDescription, string subLayerDescription)
     {
-        VerifyStructureSizes();
-
         var session = new WfpSession(displayName);
-
         try
         {
             session.OpenEngine(sessionDescription);
@@ -104,71 +97,230 @@ internal sealed class WfpSession : IDisposable
         }
     }
 
-    /// <summary>Adds a filter to this session's sublayer and returns its identifier.</summary>
-    public ulong AddFilter(Guid layer, uint action, byte weight, string description, params Condition[] conditions)
+    #region High-Level Filter Builders
+
+    /// <summary>Blocks all outbound IPv4 and IPv6 traffic at <paramref name="weight"/>.</summary>
+    /// <param name="weight">Sublayer weight for the catch-all block filters.</param>
+    public void BlockAllOutbound(byte weight)
     {
-        if (_engine == nint.Zero)
+        AddFilter(LayerAleAuthConnectV4, ActionBlock, weight, "block all IPv4");
+        AddFilter(LayerAleAuthConnectV6, ActionBlock, weight, "block all IPv6");
+    }
+
+    /// <summary>Permits IPv4 and IPv6 loopback traffic at <paramref name="weight"/>.</summary>
+    /// <param name="weight">Sublayer weight for the loopback permit filters.</param>
+    public void PermitLoopback(byte weight)
+    {
+        AddFilter(LayerAleAuthConnectV4, ActionPermit, weight, "permit IPv4 loopback", Loopback());
+        AddFilter(LayerAleAuthConnectV6, ActionPermit, weight, "permit IPv6 loopback", Loopback());
+    }
+
+    /// <summary>Permits DHCPv4 (UDP 67) and DHCPv6 (UDP 547) lease renewal exclusively from <see cref="WindowsServiceHost"/>.</summary>
+    /// <param name="weight">Sublayer weight for the address-lease permit filters.</param>
+    public void PermitAddressLease(byte weight)
+    {
+        using AppId client = AppId.For(WindowsServiceHost)
+            ?? throw new IOException("The Windows address-lease client could not be identified.");
+        AddFilter(LayerAleAuthConnectV4, ActionPermit, weight, "permit Windows IPv4 address lease",
+            client.Condition, Protocol(ProtocolUdp), RemotePort(PortDhcpV4Server));
+        AddFilter(LayerAleAuthConnectV6, ActionPermit, weight, "permit Windows IPv6 address lease",
+            client.Condition, Protocol(ProtocolUdp), RemotePort(PortDhcpV6Server));
+    }
+
+    /// <summary>Permits outbound IPv4 and IPv6 connections for <paramref name="executablePath"/>.</summary>
+    /// <param name="executablePath">Full path to an existing executable file.</param>
+    /// <param name="weight">Sublayer weight for the permit filters.</param>
+    /// <param name="reason">Short diagnostic reason embedded in each filter description.</param>
+    /// <param name="logMissingFile">Whether to log when <paramref name="executablePath"/> does not exist on disk.</param>
+    /// <returns><c>true</c> when WFP filters were installed; <c>false</c> when the file was absent or AppId creation failed.</returns>
+    public bool TryPermitExecutable(string executablePath, byte weight, string reason, bool logMissingFile = false)
+    {
+        if (!File.Exists(executablePath))
         {
-            throw new ObjectDisposedException(nameof(WfpSession));
-        }
-
-        var namePtr = Marshal.StringToHGlobalUni(_displayName);
-        var descPtr = Marshal.StringToHGlobalUni(description);
-
-        var conditionSize = Marshal.SizeOf<FwpmFilterCondition0>();
-        var conditionArray = conditions.Length == 0
-            ? nint.Zero
-            : Marshal.AllocHGlobal(conditionSize * conditions.Length);
-
-        try
-        {
-            for (var i = 0; i < conditions.Length; i++)
+            if (logMissingFile)
             {
-                Marshal.StructureToPtr(conditions[i].Native, conditionArray + (i * conditionSize), fDeleteOld: false);
+                Log($"WFP: not permitting {executablePath}, the file does not exist", isRun: IsLogEnabled);
             }
 
-            var filter = new FwpmFilter0
+            return false;
+        }
+
+        using AppId? appId = AppId.For(executablePath);
+        if (appId is null)
+        {
+            return false;
+        }
+
+        string executableName = Path.GetFileName(executablePath);
+        AddFilter(LayerAleAuthConnectV4, ActionPermit, weight, $"permit {executableName}, {reason} (IPv4)", appId.Condition);
+        AddFilter(LayerAleAuthConnectV6, ActionPermit, weight, $"permit {executableName}, {reason} (IPv6)", appId.Condition);
+        return true;
+    }
+
+    /// <summary>Blocks outbound IPv4 and IPv6 connections for <paramref name="executablePath"/>.</summary>
+    /// <param name="executablePath">Full path to an executable file.</param>
+    /// <param name="weight">Sublayer weight for the block filters.</param>
+    /// <param name="actionLabel">Verb phrase prefixed before the executable name in filter descriptions.</param>
+    /// <param name="missingFileReturnsTrue">Whether a nonexistent path counts as satisfied rather than failed.</param>
+    /// <returns><c>true</c> when blocked (or absent while <paramref name="missingFileReturnsTrue"/> is <c>true</c>); otherwise <c>false</c>.</returns>
+    public bool TryBlockExecutable(string executablePath, byte weight, string actionLabel, bool missingFileReturnsTrue = false)
+    {
+        if (!File.Exists(executablePath))
+        {
+            return missingFileReturnsTrue;
+        }
+
+        using AppId? appId = AppId.For(executablePath);
+        if (appId is null)
+        {
+            return false;
+        }
+
+        string executableName = Path.GetFileName(executablePath);
+        AddFilter(LayerAleAuthConnectV4, ActionBlock, weight, $"{actionLabel} {executableName} (IPv4)", appId.Condition);
+        AddFilter(LayerAleAuthConnectV6, ActionBlock, weight, $"{actionLabel} {executableName} (IPv6)", appId.Condition);
+        return true;
+    }
+
+    /// <summary>
+    /// Permits <see cref="WindowsServiceHost"/> to perform DNS (port 53) and encrypted HTTPS DoH queries
+    /// to <paramref name="encryptedDnsResolvers"/>.
+    /// </summary>
+    /// <param name="weight">Sublayer weight for the resolver permit filters.</param>
+    /// <param name="encryptedDnsResolvers">Configured numeric IPv4/IPv6 DoH resolver addresses.</param>
+    public void PermitWindowsResolver(byte weight, IEnumerable<string> encryptedDnsResolvers)
+    {
+        using AppId? resolver = AppId.For(WindowsServiceHost);
+        if (resolver is null)
+        {
+            return;
+        }
+
+        AddFilter(LayerAleAuthConnectV4, ActionPermit, weight,
+            "permit the Windows resolver (IPv4)", resolver.Condition, RemotePort(PortDns));
+        AddFilter(LayerAleAuthConnectV6, ActionPermit, weight,
+            "permit the Windows resolver (IPv6)", resolver.Condition, RemotePort(PortDns));
+
+        PermitEncryptedDnsResolversCore(resolver, encryptedDnsResolvers, weight, "Windows");
+    }
+
+    /// <summary>
+    /// Permits one specific executable to reach the configured numeric encrypted DNS resolvers on TCP/UDP port 443.
+    /// </summary>
+    /// <param name="executablePath">Full path to the authorized executable.</param>
+    /// <param name="resolverAddresses">Configured numeric IPv4/IPv6 resolver addresses.</param>
+    /// <param name="weight">Sublayer weight for the permit filters.</param>
+    /// <param name="subjectLabel">Short label included in filter descriptions.</param>
+    public void PermitEncryptedDnsResolvers(
+        string executablePath,
+        IEnumerable<string> resolverAddresses,
+        byte weight,
+        string subjectLabel = "encrypted DNS")
+    {
+        using AppId? appId = AppId.For(executablePath);
+        if (appId is null)
+        {
+            return;
+        }
+
+        PermitEncryptedDnsResolversCore(appId, resolverAddresses, weight, subjectLabel);
+    }
+
+    /// <summary>
+    /// Blocks plaintext DNS (53), mDNS (5353), LLMNR (5355), and NetBIOS (137/138) outside the tunnel
+    /// across IPv4 and IPv6 and appends every installed filter ID to <paramref name="filterIds"/>.
+    /// </summary>
+    /// <param name="weight">Sublayer weight placed above direct non-tunnel permits and below tunnel/loopback permits.</param>
+    /// <param name="filterIds">List receiving installed filter identifiers for later selective removal.</param>
+    public void BlockPlaintextNameLeaks(byte weight, List<ulong> filterIds)
+    {
+        ReadOnlySpan<Guid> layers = [LayerAleAuthConnectV4, LayerAleAuthConnectV6];
+        foreach (Guid layer in layers)
+        {
+            filterIds.Add(AddFilter(layer, ActionBlock, weight,
+                "block plaintext UDP DNS outside tunnel", Protocol(ProtocolUdp), RemotePort(PortDns)));
+            filterIds.Add(AddFilter(layer, ActionBlock, weight,
+                "block plaintext TCP DNS outside tunnel", Protocol(ProtocolTcp), RemotePort(PortDns)));
+            filterIds.Add(AddFilter(layer, ActionBlock, weight,
+                "block mDNS outside tunnel", Protocol(ProtocolUdp), RemotePort(PortMdns)));
+            filterIds.Add(AddFilter(layer, ActionBlock, weight,
+                "block LLMNR outside tunnel", Protocol(ProtocolUdp), RemotePort(PortLlmnr)));
+            filterIds.Add(AddFilter(layer, ActionBlock, weight,
+                "block NetBIOS-NS outside tunnel", Protocol(ProtocolUdp), RemotePort(PortNetBiosNs)));
+            filterIds.Add(AddFilter(layer, ActionBlock, weight,
+                "block NetBIOS-DGM outside tunnel", Protocol(ProtocolUdp), RemotePort(PortNetBiosDgm)));
+        }
+    }
+
+    #endregion
+
+    #region Filter Operations
+
+    /// <summary>Adds one WFP filter to this session's sublayer using an inline <c>FWP_UINT8</c> weight and returns its ID.</summary>
+    /// <param name="layer">WFP layer GUID (IPv4 or IPv6 ALE connect).</param>
+    /// <param name="action">Permit or block action.</param>
+    /// <param name="weight">Sublayer priority weight (<c>0..255</c>).</param>
+    /// <param name="description">Filter description recorded in Windows WFP state.</param>
+    /// <param name="conditions">Optional match conditions required to trigger the filter.</param>
+    /// <returns>Assigned 64-bit WFP filter identifier.</returns>
+    public ulong AddFilter(Guid layer, FWP_ACTION_TYPE action, byte weight, string description, params Condition[] conditions)
+    {
+        FwpmEngineClose0SafeHandle engineHandle = EngineHandle
+            ?? throw new ObjectDisposedException(nameof(WfpSession));
+
+        FWPM_FILTER_CONDITION0[] nativeConditions = new FWPM_FILTER_CONDITION0[conditions.Length];
+        for (int index = 0; index < conditions.Length; index++)
+        {
+            nativeConditions[index] = conditions[index].Native;
+        }
+
+        // FWP_UINT8 stores the weight directly in the union; FWP_UINT64 would instead require a pointer to a ulong.
+        var filterWeight = new FWP_VALUE0 { type = FWP_DATA_TYPE.FWP_UINT8 };
+        filterWeight.Anonymous.uint8 = weight;
+
+        fixed (char* namePointer = DisplayName)
+        fixed (char* descriptionPointer = description)
+        fixed (FWPM_FILTER_CONDITION0* conditionPointer = nativeConditions)
+        {
+            var filter = new FWPM_FILTER0
             {
-                FilterKey = Guid.NewGuid(),
-                DisplayData = new FwpmDisplayData0 { Name = namePtr, Description = descPtr },
-                LayerKey = layer,
-                SubLayerKey = _subLayerKey,
-                Weight = new FwpValue0 { Type = TypeUInt8, Value = weight },
-                NumFilterConditions = (uint)conditions.Length,
-                FilterCondition = conditionArray,
-                Action = new FwpmAction0 { Type = action }
+                filterKey = Guid.NewGuid(),
+                displayData = new FWPM_DISPLAY_DATA0
+                {
+                    name = new PWSTR(namePointer),
+                    description = new PWSTR(descriptionPointer)
+                },
+                layerKey = layer,
+                subLayerKey = SubLayerKey,
+                weight = filterWeight,
+                numFilterConditions = (uint)nativeConditions.Length,
+                filterCondition = nativeConditions.Length == 0 ? null : conditionPointer,
+                action = new FWPM_ACTION0 { type = action }
             };
 
-            var result = FwpmFilterAdd0(_engine, ref filter, nint.Zero, out var filterId);
-            if (result != ErrorSuccess)
+            uint result = PInvoke.FwpmFilterAdd0(engineHandle, in filter, default(PSECURITY_DESCRIPTOR), out ulong filterId);
+            if (result != (uint)WIN32_ERROR.NO_ERROR)
             {
                 throw new InvalidOperationException($"FwpmFilterAdd0 ({description}) failed with 0x{result:X8}.");
             }
 
             return filterId;
         }
-        finally
-        {
-            if (conditionArray != nint.Zero)
-            {
-                Marshal.FreeHGlobal(conditionArray);
-            }
-
-            Marshal.FreeHGlobal(namePtr);
-            Marshal.FreeHGlobal(descPtr);
-        }
     }
 
-    /// <summary>Removes one filter. Returns false and logs when WFP refuses.</summary>
+    /// <summary>Deletes a single filter from this session by ID, logging and returning <c>false</c> if Windows refuses.</summary>
+    /// <param name="filterId">Identifier returned by <see cref="AddFilter"/>.</param>
+    /// <returns><c>true</c> when WFP removed the filter; otherwise <c>false</c>.</returns>
     public bool DeleteFilter(ulong filterId)
     {
-        if (_engine == nint.Zero)
+        FwpmEngineClose0SafeHandle? engineHandle = EngineHandle;
+        if (engineHandle is null || engineHandle.IsInvalid)
         {
             return false;
         }
 
-        var result = FwpmFilterDeleteById0(_engine, filterId);
-        if (result != ErrorSuccess)
+        uint result = PInvoke.FwpmFilterDeleteById0(engineHandle, filterId);
+        if (result != (uint)WIN32_ERROR.NO_ERROR)
         {
             Log($"Removing WFP filter {filterId} returned 0x{result:X8}", isRun: IsLogEnabled);
             return false;
@@ -177,139 +329,173 @@ internal sealed class WfpSession : IDisposable
         return true;
     }
 
-    /// <summary>Closes the session, which removes every filter and the sublayer with it.</summary>
+    /// <summary>Closes the dynamic WFP session, automatically removing its sublayer and every filter inside it.</summary>
     public void Dispose()
     {
-        var engine = Interlocked.Exchange(ref _engine, nint.Zero);
-
-        if (engine == nint.Zero)
-        {
-            GC.SuppressFinalize(this);
-            return;
-        }
-
-        var result = FwpmEngineClose0(engine);
-        if (result != ErrorSuccess)
-        {
-            Log($"FwpmEngineClose0 returned 0x{result:X8}", isRun: IsLogEnabled);
-        }
-
+        FwpmEngineClose0SafeHandle? engineHandle = Interlocked.Exchange(ref EngineHandle, null);
+        engineHandle?.Dispose();
         GC.SuppressFinalize(this);
     }
 
+    /// <summary>Releases the dynamic WFP engine handle if <see cref="Dispose"/> was not called.</summary>
     ~WfpSession() => Dispose();
 
-    // ------------------------------------------------------------------ conditions
+    #endregion
 
-    /// <summary>One condition of a filter, built by the factory methods below.</summary>
+    #region Conditions
+
+    /// <summary>Immutable wrapper around a single generated <see cref="FWPM_FILTER_CONDITION0"/> value.</summary>
     public readonly struct Condition
     {
-        internal Condition(FwpmFilterCondition0 native) => Native = native;
+        internal readonly FWPM_FILTER_CONDITION0 Native;
 
-        internal FwpmFilterCondition0 Native { get; }
+        internal Condition(FWPM_FILTER_CONDITION0 native) => Native = native;
     }
 
-    /// <summary>Traffic that stays on this machine.</summary>
-    public static Condition Loopback() => new(new FwpmFilterCondition0
+    /// <summary>Creates a condition matching loopback traffic.</summary>
+    /// <returns>Loopback WFP filter condition.</returns>
+    public static Condition Loopback()
     {
-        FieldKey = ConditionFlags,
-        MatchType = MatchFlagsAllSet,
+        var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_UINT32 };
+        value.Anonymous.uint32 = PInvoke.FWP_CONDITION_FLAG_IS_LOOPBACK;
+        return new Condition(new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_FLAGS,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_FLAGS_ALL_SET,
+            conditionValue = value
+        });
+    }
 
-        // A 32 bit condition value lives inside the union, not behind a pointer.
-        ConditionValue = new FwpConditionValue0 { Type = TypeUInt32, Value = ConditionFlagIsLoopback }
-    });
-
-    public static Condition Protocol(byte protocol) => new(new FwpmFilterCondition0
+    /// <summary>Creates a condition matching a specific IP protocol number.</summary>
+    /// <param name="protocol">IP protocol byte (such as <see cref="ProtocolTcp"/> or <see cref="ProtocolUdp"/>).</param>
+    /// <returns>Protocol WFP filter condition.</returns>
+    public static Condition Protocol(byte protocol)
     {
-        FieldKey = ConditionIpProtocol,
-        MatchType = MatchEqual,
-        ConditionValue = new FwpConditionValue0 { Type = TypeUInt8, Value = protocol }
-    });
+        var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_UINT8 };
+        value.Anonymous.uint8 = protocol;
+        return new Condition(new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_IP_PROTOCOL,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = value
+        });
+    }
 
-    public static Condition RemotePort(ushort port) => new(new FwpmFilterCondition0
+    /// <summary>Creates a condition matching a specific remote TCP/UDP port.</summary>
+    /// <param name="port">Remote port number.</param>
+    /// <returns>Remote-port WFP filter condition.</returns>
+    public static Condition RemotePort(ushort port)
     {
-        FieldKey = ConditionIpRemotePort,
-        MatchType = MatchEqual,
-        ConditionValue = new FwpConditionValue0 { Type = TypeUInt16, Value = port }
-    });
+        var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_UINT16 };
+        value.Anonymous.uint16 = port;
+        return new Condition(new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_PORT,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = value
+        });
+    }
 
-    public static Condition InterfaceIndex(int interfaceIndex) => new(new FwpmFilterCondition0
+    /// <summary>Creates a condition matching traffic bound for a specific network interface index.</summary>
+    /// <param name="interfaceIndex">Windows network interface index.</param>
+    /// <returns>Interface-index WFP filter condition.</returns>
+    public static Condition InterfaceIndex(int interfaceIndex)
     {
-        FieldKey = ConditionInterfaceIndex,
-        MatchType = MatchEqual,
-        ConditionValue = new FwpConditionValue0 { Type = TypeUInt32, Value = (uint)interfaceIndex }
-    });
+        var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_UINT32 };
+        value.Anonymous.uint32 = (uint)interfaceIndex;
+        return new Condition(new FWPM_FILTER_CONDITION0
+        {
+            fieldKey = PInvoke.FWPM_CONDITION_INTERFACE_INDEX,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = value
+        });
+    }
 
-    /// <summary>An IPv4 address. Throws for anything else.</summary>
+    /// <summary>Creates a condition matching one host-order IPv4 remote address.</summary>
+    /// <param name="address">IPv4 address to match.</param>
+    /// <returns>Remote IPv4 WFP filter condition.</returns>
     public static Condition RemoteAddressV4(IPAddress address)
     {
-        if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        if (address.AddressFamily != AddressFamily.InterNetwork)
         {
             throw new ArgumentException($"{address} is not an IPv4 address.", nameof(address));
         }
 
-        // WFP takes an IPv4 address as a number in host order, not in the order it travels on the
-        // wire, so the octets are assembled rather than copied.
-        var octets = address.GetAddressBytes();
-        var value = ((uint)octets[0] << 24) | ((uint)octets[1] << 16) | ((uint)octets[2] << 8) | octets[3];
+        byte[] octets = address.GetAddressBytes();
+        uint hostOrderAddress = ((uint)octets[0] << 24) | ((uint)octets[1] << 16) | ((uint)octets[2] << 8) | octets[3];
+        var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_UINT32 };
+        value.Anonymous.uint32 = hostOrderAddress;
 
-        return new Condition(new FwpmFilterCondition0
+        return new Condition(new FWPM_FILTER_CONDITION0
         {
-            FieldKey = ConditionIpRemoteAddress,
-            MatchType = MatchEqual,
-            ConditionValue = new FwpConditionValue0 { Type = TypeUInt32, Value = value }
+            fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+            conditionValue = value
         });
     }
 
     /// <summary>
-    /// Holds a 16-byte network-order IPv6 address buffer in unmanaged memory until the WFP filter
-    /// referencing it via <c>FWP_BYTE_ARRAY16_TYPE</c> has been installed.
+    /// Pins a 16-byte network-order IPv6 address buffer in unmanaged memory for the lifetime of the
+    /// filter installation referencing it via <c>FWP_BYTE_ARRAY16_TYPE</c>.
     /// </summary>
     public sealed class AddressV6 : IDisposable
     {
-        private nint _buffer;
+        FWP_BYTE_ARRAY16* NativeBuffer;
 
+        /// <summary>Allocates an unmanaged <see cref="FWP_BYTE_ARRAY16"/> copy of <paramref name="address"/>.</summary>
+        /// <param name="address">IPv6 remote address.</param>
         public AddressV6(IPAddress address)
         {
-            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+            if (address.AddressFamily != AddressFamily.InterNetworkV6)
             {
                 throw new ArgumentException($"{address} is not an IPv6 address.", nameof(address));
             }
 
-            var octets = address.GetAddressBytes();
-            _buffer = Marshal.AllocHGlobal(16);
-            Marshal.Copy(octets, 0, _buffer, 16);
+            NativeBuffer = (FWP_BYTE_ARRAY16*)NativeMemory.Alloc((nuint)sizeof(FWP_BYTE_ARRAY16));
+            address.GetAddressBytes().CopyTo(new Span<byte>(NativeBuffer, Ipv6AddressByteLength));
         }
 
-        public Condition Condition => new(new FwpmFilterCondition0
+        /// <summary>WFP condition pointing at the allocated 16-byte IPv6 address.</summary>
+        public Condition Condition
         {
-            FieldKey = ConditionIpRemoteAddress,
-            MatchType = MatchEqual,
-            ConditionValue = new FwpConditionValue0 { Type = TypeByteArray16, Value = (ulong)_buffer }
-        });
+            get
+            {
+                var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_BYTE_ARRAY16_TYPE };
+                value.Anonymous.byteArray16 = NativeBuffer;
+                return new Condition(new FWPM_FILTER_CONDITION0
+                {
+                    fieldKey = PInvoke.FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+                    conditionValue = value
+                });
+            }
+        }
 
+        /// <summary>Frees the unmanaged 16-byte IPv6 address buffer.</summary>
         public void Dispose()
         {
-            if (_buffer != nint.Zero)
+            if (NativeBuffer is not null)
             {
-                Marshal.FreeHGlobal(_buffer);
-                _buffer = nint.Zero;
+                NativeMemory.Free(NativeBuffer);
+                NativeBuffer = null;
             }
         }
     }
 
     /// <summary>
-    /// The identifier WFP gives an executable, which a filter condition refers to by pointer. It has
-    /// to stay alive until the filters using it have been added, and is freed on dispose.
+    /// Owns the unmanaged <see cref="FWP_BYTE_BLOB"/> returned by <c>FwpmGetAppIdFromFileName0</c>
+    /// until filters referencing it have been added, then releases it via <c>FwpmFreeMemory0</c>.
     /// </summary>
     public sealed class AppId : IDisposable
     {
         const bool IsLogEnabled = true;
-        private nint _blob;
+        FWP_BYTE_BLOB* Blob;
 
-        private AppId(nint blob) => _blob = blob;
+        AppId(FWP_BYTE_BLOB* blob) => Blob = blob;
 
-        /// <summary>Null when the file does not exist or WFP cannot build an identifier for it.</summary>
+        /// <summary>Builds a WFP application identifier for an existing executable file.</summary>
+        /// <param name="executablePath">Full path to the executable.</param>
+        /// <returns>Disposable <see cref="AppId"/> handle, or <c>null</c> when missing or rejected by Windows.</returns>
         public static AppId? For(string executablePath)
         {
             if (!File.Exists(executablePath))
@@ -317,8 +503,8 @@ internal sealed class WfpSession : IDisposable
                 return null;
             }
 
-            var result = FwpmGetAppIdFromFileName0(executablePath, out var blob);
-            if (result != ErrorSuccess || blob == nint.Zero)
+            uint result = PInvoke.FwpmGetAppIdFromFileName0(executablePath, out FWP_BYTE_BLOB* blob);
+            if (result != (uint)WIN32_ERROR.NO_ERROR || blob is null)
             {
                 Log($"Could not build a WFP application identifier for {executablePath} (0x{result:X8})", isRun: IsLogEnabled);
                 return null;
@@ -327,244 +513,145 @@ internal sealed class WfpSession : IDisposable
             return new AppId(blob);
         }
 
-        /// <summary>Traffic from this executable.</summary>
-        public Condition Condition => new(new FwpmFilterCondition0
+        /// <summary>WFP condition matching outbound connections originating from this executable.</summary>
+        public Condition Condition
         {
-            FieldKey = ConditionAleAppId,
-            MatchType = MatchEqual,
+            get
+            {
+                var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_BYTE_BLOB_TYPE };
+                value.Anonymous.byteBlob = Blob;
+                return new Condition(new FWPM_FILTER_CONDITION0
+                {
+                    fieldKey = PInvoke.FWPM_CONDITION_ALE_APP_ID,
+                    matchType = FWP_MATCH_TYPE.FWP_MATCH_EQUAL,
+                    conditionValue = value
+                });
+            }
+        }
 
-            // A byte blob, unlike a 32 bit number, is referenced by pointer.
-            ConditionValue = new FwpConditionValue0 { Type = TypeByteBlob, Value = (ulong)_blob }
-        });
-
+        /// <summary>Frees the unmanaged WFP application-ID blob.</summary>
         public void Dispose()
         {
-            if (_blob != nint.Zero)
+            if (Blob is not null)
             {
-                FwpmFreeMemory0(ref _blob);
-                _blob = nint.Zero;
+                void* pointer = Blob;
+                PInvoke.FwpmFreeMemory0(ref pointer);
+                Blob = null;
             }
         }
     }
 
-    // ------------------------------------------------------------------ internals
+    #endregion
 
-    /// <summary>
-    /// Compares the marshalled sizes against the layout the 64-bit headers describe.
-    ///
-    /// A field of the wrong width here does not fail cleanly; it shifts everything after it and
-    /// hands WFP a pointer built from the wrong bytes, which ends the process with an access
-    /// violation and no managed stack. Checking first turns that into a readable message.
-    /// </summary>
-    private static void VerifyStructureSizes()
+    #region Internal Engine Setup
+
+    void PermitEncryptedDnsResolversCore(
+        AppId appId,
+        IEnumerable<string> resolverAddresses,
+        byte weight,
+        string subjectLabel)
     {
-        (string Name, int Actual, int Expected)[] sizes =
-        [
-            (nameof(FwpmDisplayData0), Marshal.SizeOf<FwpmDisplayData0>(), 16),
-            (nameof(FwpByteBlob), Marshal.SizeOf<FwpByteBlob>(), 16),
-            (nameof(FwpValue0), Marshal.SizeOf<FwpValue0>(), 16),
-            (nameof(FwpConditionValue0), Marshal.SizeOf<FwpConditionValue0>(), 16),
-            (nameof(FwpmFilterCondition0), Marshal.SizeOf<FwpmFilterCondition0>(), 40),
-            (nameof(FwpmAction0), Marshal.SizeOf<FwpmAction0>(), 20),
-            // 66 bytes of fields, rounded up to 72 by the eight byte alignment the pointers impose.
-            (nameof(FwpmSubLayer0), Marshal.SizeOf<FwpmSubLayer0>(), 72),
-            (nameof(FwpmFilter0), Marshal.SizeOf<FwpmFilter0>(), 200)
-        ];
-
-        var wrong = sizes.Where(s => s.Actual != s.Expected).ToArray();
-
-        if (wrong.Length > 0)
+        foreach (string resolverAddress in resolverAddresses)
         {
-            var detail = string.Join(", ", wrong.Select(w => $"{w.Name} is {w.Actual}, expected {w.Expected}"));
-            throw new InvalidOperationException($"The WFP structure layout is wrong: {detail}.");
+            if (!IPAddress.TryParse(resolverAddress, out IPAddress? parsedAddress))
+            {
+                Log($"WFP: '{resolverAddress}' is not a valid IP address, no DoH permit added", isRun: IsLogEnabled);
+                continue;
+            }
+
+            if (parsedAddress.AddressFamily == AddressFamily.InterNetwork)
+            {
+                AddFilter(
+                    LayerAleAuthConnectV4,
+                    ActionPermit,
+                    weight,
+                    $"permit {subjectLabel} DoH to {resolverAddress}",
+                    appId.Condition,
+                    RemoteAddressV4(parsedAddress),
+                    RemotePort(EncryptedDns.DefaultHttpsPort));
+            }
+            else if (parsedAddress.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                using var remoteV6 = new AddressV6(parsedAddress);
+                AddFilter(
+                    LayerAleAuthConnectV6,
+                    ActionPermit,
+                    weight,
+                    $"permit {subjectLabel} IPv6 DoH to {resolverAddress}",
+                    appId.Condition,
+                    remoteV6.Condition,
+                    RemotePort(EncryptedDns.DefaultHttpsPort));
+            }
         }
     }
 
-    private void OpenEngine(string description)
+    void OpenEngine(string description)
     {
-        var session = new FwpmSession0
-        {
-            Flags = SessionFlagDynamic,
-            TxnWaitTimeoutInMSec = (uint)Math.Clamp(TransactionTimeout.TotalMilliseconds, 1000, 120000),
-            DisplayData = new FwpmDisplayData0
-            {
-                Name = Marshal.StringToHGlobalUni(_displayName),
-                Description = Marshal.StringToHGlobalUni(description)
-            }
-        };
+        uint timeoutMilliseconds = (uint)Math.Clamp(
+            TransactionTimeout.TotalMilliseconds,
+            MinTransactionTimeoutMs,
+            MaxTransactionTimeoutMs);
 
-        try
+        ExecuteResiliently(() =>
         {
-            ExecuteResiliently(() =>
+            fixed (char* namePointer = DisplayName)
+            fixed (char* descriptionPointer = description)
             {
-                var result = FwpmEngineOpen0(null, 10 /* RPC_C_AUTHN_WINNT */, nint.Zero, ref session, out _engine);
-                if (result != ErrorSuccess)
+                var session = new FWPM_SESSION0
                 {
+                    flags = DynamicSessionFlag,
+                    txnWaitTimeoutInMSec = timeoutMilliseconds,
+                    displayData = new FWPM_DISPLAY_DATA0
+                    {
+                        name = new PWSTR(namePointer),
+                        description = new PWSTR(descriptionPointer)
+                    }
+                };
+
+                uint result = PInvoke.FwpmEngineOpen0(
+                    PInvoke.RPC_C_AUTHN_WINNT,
+                    null,
+                    session,
+                    out FwpmEngineClose0SafeHandle engineHandle);
+
+                if (result != (uint)WIN32_ERROR.NO_ERROR)
+                {
+                    engineHandle.Dispose();
                     throw new InvalidOperationException($"FwpmEngineOpen0 failed with 0x{result:X8}.");
                 }
 
+                EngineHandle = engineHandle;
                 return true;
-            }, static error => error is InvalidOperationException);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(session.DisplayData.Name);
-            Marshal.FreeHGlobal(session.DisplayData.Description);
-        }
+            }
+        }, static error => error is InvalidOperationException);
     }
 
-    private void AddSubLayer(string description)
+    void AddSubLayer(string description)
     {
-        var namePtr = Marshal.StringToHGlobalUni(_displayName);
-        var descPtr = Marshal.StringToHGlobalUni(description);
+        FwpmEngineClose0SafeHandle engineHandle = EngineHandle
+            ?? throw new ObjectDisposedException(nameof(WfpSession));
 
-        try
+        fixed (char* namePointer = DisplayName)
+        fixed (char* descriptionPointer = description)
         {
-            var subLayer = new FwpmSubLayer0
+            var subLayer = new FWPM_SUBLAYER0
             {
-                SubLayerKey = _subLayerKey,
-                DisplayData = new FwpmDisplayData0 { Name = namePtr, Description = descPtr },
-                Weight = 0xFFFF
+                subLayerKey = SubLayerKey,
+                displayData = new FWPM_DISPLAY_DATA0
+                {
+                    name = new PWSTR(namePointer),
+                    description = new PWSTR(descriptionPointer)
+                },
+                weight = MaxSubLayerWeight
             };
 
-            var result = FwpmSubLayerAdd0(_engine, ref subLayer, nint.Zero);
-            if (result != ErrorSuccess)
+            uint result = PInvoke.FwpmSubLayerAdd0(engineHandle, in subLayer, default(PSECURITY_DESCRIPTOR));
+            if (result != (uint)WIN32_ERROR.NO_ERROR)
             {
                 throw new InvalidOperationException($"FwpmSubLayerAdd0 failed with 0x{result:X8}.");
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(namePtr);
-            Marshal.FreeHGlobal(descPtr);
-        }
     }
 
-    // ------------------------------------------------------------------ interop
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FwpmDisplayData0
-    {
-        public nint Name;
-        public nint Description;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FwpmSession0
-    {
-        public Guid SessionKey;
-        public FwpmDisplayData0 DisplayData;
-        public uint Flags;
-        public uint TxnWaitTimeoutInMSec;
-        public uint ProcessId;
-        public nint Sid;
-        public nint Username;
-        public int KernelMode;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FwpByteBlob
-    {
-        public uint Size;
-        public nint Data;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FwpmSubLayer0
-    {
-        public Guid SubLayerKey;
-        public FwpmDisplayData0 DisplayData;
-        public uint Flags;
-        public nint ProviderKey;
-        public FwpByteBlob ProviderData;
-        public ushort Weight;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FwpValue0
-    {
-        public uint Type;
-        private readonly uint _padding;
-        public ulong Value;
-    }
-
-    /// <summary>
-    /// The union is eight bytes wide and holds either an inline number or a pointer, depending on
-    /// <see cref="Type"/>. It is declared as a plain integer so both cases can be written without a
-    /// second overload.
-    /// </summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct FwpConditionValue0
-    {
-        public uint Type;
-        private readonly uint _padding;
-        public ulong Value;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct FwpmFilterCondition0
-    {
-        public Guid FieldKey;
-        public uint MatchType;
-        public FwpConditionValue0 ConditionValue;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FwpmAction0
-    {
-        public uint Type;
-        public Guid FilterOrCalloutKey;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FwpmFilter0
-    {
-        public Guid FilterKey;
-        public FwpmDisplayData0 DisplayData;
-        public uint Flags;
-        public nint ProviderKey;
-        public FwpByteBlob ProviderData;
-        public Guid LayerKey;
-        public Guid SubLayerKey;
-        public FwpValue0 Weight;
-        public uint NumFilterConditions;
-        public nint FilterCondition;
-        public FwpmAction0 Action;
-
-        // A union of UINT64 rawContext and GUID providerContextKey, so it occupies sixteen bytes,
-        // not eight. Declaring it as a single UINT64 shifts every field after it and corrupts the
-        // heap, which shows up as a bare "Fatal error" with no managed stack.
-        public ulong RawContextOrProviderContextKeyLow;
-        public ulong ProviderContextKeyHigh;
-
-        public nint Reserved;
-        public ulong FilterId;
-        public FwpValue0 EffectiveWeight;
-    }
-
-    [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)]
-    private static extern uint FwpmEngineOpen0(
-        string? serverName,
-        uint authnService,
-        nint authIdentity,
-        ref FwpmSession0 session,
-        out nint engineHandle);
-
-    [DllImport("fwpuclnt.dll")]
-    private static extern uint FwpmEngineClose0(nint engineHandle);
-
-    [DllImport("fwpuclnt.dll")]
-    private static extern uint FwpmSubLayerAdd0(nint engineHandle, ref FwpmSubLayer0 subLayer, nint sd);
-
-    [DllImport("fwpuclnt.dll")]
-    private static extern uint FwpmFilterAdd0(nint engineHandle, ref FwpmFilter0 filter, nint sd, out ulong id);
-
-    [DllImport("fwpuclnt.dll")]
-    private static extern uint FwpmFilterDeleteById0(nint engineHandle, ulong id);
-
-    [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)]
-    private static extern uint FwpmGetAppIdFromFileName0(string fileName, out nint appId);
-
-    [DllImport("fwpuclnt.dll")]
-    private static extern void FwpmFreeMemory0(ref nint p);
+    #endregion
 }

@@ -23,9 +23,9 @@
 
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
-    <Version>2.1.3</Version>
-    <AssemblyVersion>2.1.3.0</AssemblyVersion>
-    <FileVersion>2.1.3.0</FileVersion>
+    <Version>2.2.0</Version>
+    <AssemblyVersion>2.2.0.0</AssemblyVersion>
+    <FileVersion>2.2.0.0</FileVersion>
     <Product>Tor VPN for Windows</Product>
     <AssemblyTitle>Tor VPN for Windows</AssemblyTitle>
     <Description>Routes all Windows traffic through the Tor network using a TUN adapter.</Description>
@@ -59,6 +59,10 @@
 
   <ItemGroup>
     <PackageReference Include="Polly.Core" Version="8.7.0" />
+    <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.371">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
     <Compile Remove="Verification\**\*.cs;publish\**\*.cs" />
     <Page Remove="Verification\**\*.xaml;publish\**\*.xaml" />
     <None Remove="Localization\lang.en.xml" />
@@ -88,6 +92,10 @@
     <EmbeddedResource Include="Assets\icon-connected.ico"
                       LogicalName="TorVpnForWindows.icon-connected.ico"
                       WithCulture="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Verification" />
   </ItemGroup>
 
   <ItemGroup>

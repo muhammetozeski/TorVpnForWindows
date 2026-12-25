@@ -2,20 +2,25 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using TorVpnForWindows.Core;
+using DrawingIcon = System.Drawing.Icon;
 
 namespace TorVpnForWindows.Ui;
 
-/// <summary>The icon Windows shows for an executable, cached per path.</summary>
+/// <summary>Extracts and caches frozen WPF executable icons per normalized file path.</summary>
 public static class ProgramIcons
 {
     const bool IsLogEnabled = true;
-    private static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Null when the file is gone or carries no icon. Call on the UI thread.</summary>
-    public static ImageSource? For(string path)
+    /// <summary>
+    /// Returns the shell icon for <paramref name="executablePath"/>, or <c>null</c> when the file is missing
+    /// or carries no icon. Must be called on the UI thread.
+    /// </summary>
+    /// <param name="executablePath">Full filesystem path to the executable.</param>
+    /// <returns>Frozen <see cref="ImageSource"/> if available; otherwise <c>null</c>.</returns>
+    public static ImageSource? For(string executablePath)
     {
-        if (Cache.TryGetValue(path, out var cached))
+        if (Cache.TryGetValue(executablePath, out ImageSource? cached))
         {
             return cached;
         }
@@ -24,24 +29,27 @@ public static class ProgramIcons
 
         try
         {
-            if (File.Exists(path))
+            if (File.Exists(executablePath))
             {
-                using var icon = System.Drawing.Icon.ExtractAssociatedIcon(path);
+                using DrawingIcon? icon = DrawingIcon.ExtractAssociatedIcon(executablePath);
 
                 if (icon is not null)
                 {
-                    var source = Imaging.CreateBitmapSourceFromHIcon(icon.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                    BitmapSource source = Imaging.CreateBitmapSourceFromHIcon(
+                        icon.Handle,
+                        Int32Rect.Empty,
+                        BitmapSizeOptions.FromEmptyOptions());
                     source.Freeze();
                     image = source;
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log($"Could not read the icon of {path}: {ex.GetType().Name}", isRun: IsLogEnabled);
+            Log($"Could not read the icon of {executablePath}: {exception.GetType().Name}", isRun: IsLogEnabled);
         }
 
-        Cache[path] = image;
+        Cache[executablePath] = image;
         return image;
     }
 }

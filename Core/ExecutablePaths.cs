@@ -1,36 +1,44 @@
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.Storage.FileSystem;
+using Windows.Win32.System.Threading;
 
 namespace TorVpnForWindows.Core;
 
 /// <summary>
-/// Resolves an executable's path to the single spelling the file system itself leads to, and lists
-/// the other spellings a running process can still report for that same file.
-///
-/// The program lists match by path, never by name. A name matches every copy of a program anywhere
-/// on the disk, including one put somewhere on purpose to borrow another program's permissions. A
-/// path only helps if it is compared in the form the matching engine sees, so paths are resolved
-/// through the file system rather than compared as typed: letter case, 8.3 short names, junctions
-/// and symbolic links all collapse to the file they actually lead to.
+/// Resolves executable paths to their canonical file-system targets, expands equivalent 8.3 short
+/// names and updated package locations, queries running process images, and formats anchored Go
+/// regular expressions for <c>sing-box</c>.
 /// </summary>
 public static partial class ExecutablePaths
 {
     const bool IsLogEnabled = true;
-    private const uint FileNameNormalized = 0x0;
-    private const uint VolumeNameDos = 0x0;
-    private const uint ProcessQueryLimitedInformation = 0x1000;
-    private const uint FileShareAll = 0x00000001 | 0x00000002 | 0x00000004;
-    private const uint OpenExisting = 3;
-    private const uint FileFlagBackupSemantics = 0x02000000;
-    private const int ErrorInsufficientBuffer = 122;
+    const string CurrentFolderName = "current";
+    const string WindowsAppsFolderName = "WindowsApps";
+    const string ExtendedDosPrefix = @"\\?\";
+    const string ExtendedUncPrefix = @"\\?\UNC\";
+    const string UncPrefix = @"\\";
+    const string GoRegexMetacharacters = @"\.+*?()|[]{}^$";
+    const int LegacyMaxPathLength = 260;
+    const int InitialPathBufferLength = 1024;
+    const int MaxProcessImageBufferLength = 32768;
+
+    const FILE_SHARE_MODE FileShareAll =
+        FILE_SHARE_MODE.FILE_SHARE_READ |
+        FILE_SHARE_MODE.FILE_SHARE_WRITE |
+        FILE_SHARE_MODE.FILE_SHARE_DELETE;
+
+    const GETFINALPATHNAMEBYHANDLE_FLAGS FinalDosPathFlags =
+        GETFINALPATHNAMEBYHANDLE_FLAGS.FILE_NAME_NORMALIZED |
+        GETFINALPATHNAMEBYHANDLE_FLAGS.VOLUME_NAME_DOS;
 
     /// <summary>
-    /// The final path of an existing file, or null when there is no such file. Junctions and
-    /// symbolic links are followed, short names are expanded, and the letter case is the one stored
-    /// on disk.
+    /// Resolves <paramref name="path"/> to the canonical on-disk path of an existing file by following
+    /// junctions and symbolic links, expanding 8.3 short names, and preserving stored file-system case.
     /// </summary>
+    /// <param name="path">Candidate file path, optionally quoted or containing environment variables.</param>
+    /// <returns>Canonical file path, or <c>null</c> when <paramref name="path"/> is invalid or does not exist.</returns>
     public static string? Canonicalize(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -38,18 +46,17 @@ public static partial class ExecutablePaths
             return null;
         }
 
-        string full;
-
+        string fullPath;
         try
         {
-            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
+            fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
         }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return null;
         }
 
-        if (!File.Exists(full))
+        if (!File.Exists(fullPath))
         {
             return null;
         }
@@ -57,11 +64,19 @@ public static partial class ExecutablePaths
         try
         {
             // Open with zero desired data access (metadata only) so ACL-restricted WindowsApps
-            // packages and exclusively locked files still resolve symlinks, junctions and casing.
-            using var metadataHandle = CreateFileW(EnsureWin32LongPathPrefix(full), 0, FileShareAll, nint.Zero, OpenExisting, FileFlagBackupSemantics, nint.Zero);
+            // packages and exclusively locked files still resolve symlinks, junctions, and casing.
+            using SafeFileHandle metadataHandle = PInvoke.CreateFile(
+                EnsureWin32LongPathPrefix(fullPath),
+                0,
+                FileShareAll,
+                null,
+                FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS,
+                null);
+
             if (!metadataHandle.IsInvalid)
             {
-                var finalFromMetadata = FinalPathOf(metadataHandle);
+                string? finalFromMetadata = FinalPathOf(metadataHandle);
                 if (finalFromMetadata is not null)
                 {
                     return finalFromMetadata;
@@ -69,34 +84,37 @@ public static partial class ExecutablePaths
             }
             else
             {
-                using var handle = File.OpenHandle(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                var final = FinalPathOf(handle);
-                if (final is not null)
+                using SafeFileHandle fileHandle = File.OpenHandle(
+                    fullPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                string? finalPath = FinalPathOf(fileHandle);
+                if (finalPath is not null)
                 {
-                    return final;
+                    return finalPath;
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            // Some protected folders refuse even that. The long form below still resolves the case
-            // and the short names; only a link inside such a folder would stay unfollowed.
-            Log($"Could not open {full} to resolve its final path ({ex.GetType().Name}); using its long form", isRun: IsLogEnabled);
+            Log($"Could not open {fullPath} to resolve its final path ({exception.GetType().Name}); using its long form", isRun: IsLogEnabled);
         }
 
-        return LongFormOf(full) ?? full;
+        return LongFormOf(fullPath) ?? fullPath;
     }
 
     /// <summary>
-    /// Every spelling of an executable a process may report: the final path, and its 8.3 short form
-    /// when the volume keeps short names and it differs. Case is not a spelling; every match made
-    /// with these ignores case.
+    /// Returns every path spelling a process can report for <paramref name="canonicalPath"/>: the
+    /// canonical path itself plus its 8.3 short-name spelling when distinct.
     /// </summary>
+    /// <param name="canonicalPath">Canonical file path.</param>
+    /// <returns>Distinct case-insensitive file path spellings.</returns>
     public static IReadOnlyList<string> SpellingsOf(string canonicalPath)
     {
-        var spellings = new List<string> { canonicalPath };
+        List<string> spellings = [canonicalPath];
 
-        var shortForm = ShortFormOf(canonicalPath);
+        string? shortForm = ShortFormOf(canonicalPath);
         if (shortForm is not null && !shortForm.Equals(canonicalPath, StringComparison.OrdinalIgnoreCase))
         {
             spellings.Add(shortForm);
@@ -105,17 +123,19 @@ public static partial class ExecutablePaths
         return spellings;
     }
 
-    /// <summary>Whether two paths lead to the same file.</summary>
+    /// <summary>Determines whether <paramref name="first"/> and <paramref name="second"/> resolve to the same on-disk file.</summary>
+    /// <param name="first">First candidate file path.</param>
+    /// <param name="second">Second candidate file path.</param>
+    /// <returns><c>true</c> when both paths canonicalize to the same path ignoring case.</returns>
     public static bool SameFile(string first, string second) =>
         string.Equals(Canonicalize(first) ?? first, Canonicalize(second) ?? second, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Resolves the currently installed canonical target(s) of a stored program-list entry.
-    ///
-    /// Handles direct paths, links, deleted versioned folders that have a sibling <c>current</c>
-    /// link, and updated Microsoft Store <c>WindowsApps</c> MSIX package directories sharing the
-    /// exact package name, architecture, resource identifier and publisher hash.
+    /// Resolves currently installed canonical target(s) of a stored program-list entry, covering direct
+    /// files, deleted versioned folders with a sibling <c>current</c> link, and upgraded MSIX packages.
     /// </summary>
+    /// <param name="path">Stored executable path from a user program list.</param>
+    /// <returns>Matching installed canonical file paths, or an empty list if none exist.</returns>
     public static IReadOnlyList<string> ResolveInstalledTargets(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -123,91 +143,96 @@ public static partial class ExecutablePaths
             return [];
         }
 
-        if (Canonicalize(path) is string direct)
+        if (Canonicalize(path) is string directTarget)
         {
-            return [direct];
+            return [directTarget];
         }
 
-        string full;
+        string fullPath;
         try
         {
-            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
+            fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
         }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return [];
         }
 
         // Avoid walking ancestor directories on offline UNC shares, which stalls callers on SMB timeouts.
-        if (full.StartsWith(@"\\", StringComparison.Ordinal) && !full.StartsWith(@"\\?\", StringComparison.Ordinal))
+        if (fullPath.StartsWith(UncPrefix, StringComparison.Ordinal) &&
+            !fullPath.StartsWith(ExtendedDosPrefix, StringComparison.Ordinal))
         {
             return [];
         }
 
-        var targets = new List<string>();
+        List<string> targets = [];
 
-        for (var dir = Path.GetDirectoryName(full); !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir))
+        for (string? directory = Path.GetDirectoryName(fullPath);
+             !string.IsNullOrEmpty(directory);
+             directory = Path.GetDirectoryName(directory))
         {
-            var parent = Path.GetDirectoryName(dir);
-            var segment = Path.GetFileName(dir);
+            string? parent = Path.GetDirectoryName(directory);
+            string segment = Path.GetFileName(directory);
             if (string.IsNullOrEmpty(parent) || string.IsNullOrEmpty(segment))
             {
                 continue;
             }
 
-            var relativeTail = Path.GetRelativePath(dir, full);
+            string relativeTail = Path.GetRelativePath(directory, fullPath);
 
             // 1. Deleted versioned package directory whose sibling 'current' link points to the new version.
-            if (!segment.Equals("current", StringComparison.OrdinalIgnoreCase))
+            if (!segment.Equals(CurrentFolderName, StringComparison.OrdinalIgnoreCase))
             {
-                var currentDir = Path.Combine(parent, "current");
+                string currentDirectory = Path.Combine(parent, CurrentFolderName);
                 try
                 {
-                    if (Directory.Exists(currentDir) &&
-                        (File.GetAttributes(currentDir) & FileAttributes.ReparsePoint) != 0 &&
-                        Canonicalize(Path.Combine(currentDir, relativeTail)) is string viaCurrent)
+                    if (Directory.Exists(currentDirectory) &&
+                        (File.GetAttributes(currentDirectory) & FileAttributes.ReparsePoint) != 0 &&
+                        Canonicalize(Path.Combine(currentDirectory, relativeTail)) is string currentTarget)
                     {
-                        AddUnique(targets, viaCurrent);
+                        AddUnique(targets, currentTarget);
                     }
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
+                    // Skip inaccessible directory junctions.
                 }
             }
 
             // 2. Updated MSIX package under WindowsApps (<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>).
-            var expandedParent = LongFormOf(parent) ?? parent;
-            if (Path.GetFileName(expandedParent).Equals("WindowsApps", StringComparison.OrdinalIgnoreCase))
+            string expandedParent = LongFormOf(parent) ?? parent;
+            if (Path.GetFileName(expandedParent).Equals(WindowsAppsFolderName, StringComparison.OrdinalIgnoreCase))
             {
-                var match = MsixPackageDirPattern().Match(segment);
-                if (match.Success)
+                Match packageMatch = MsixPackageDirectoryPattern().Match(segment);
+                if (packageMatch.Success)
                 {
-                    var name = match.Groups["name"].Value;
-                    var rest = match.Groups["rest"].Value;
+                    string packageName = packageMatch.Groups["name"].Value;
+                    string packageSuffix = packageMatch.Groups["rest"].Value;
                     try
                     {
                         if (Directory.Exists(expandedParent))
                         {
-                            foreach (var sibling in Directory.EnumerateDirectories(expandedParent, $"{name}_*_{rest}"))
+                            foreach (string sibling in Directory.EnumerateDirectories(expandedParent, $"{packageName}_*_{packageSuffix}"))
                             {
-                                var siblingName = Path.GetFileName(sibling);
-                                var siblingMatch = MsixPackageDirPattern().Match(siblingName);
+                                string siblingName = Path.GetFileName(sibling);
+                                Match siblingMatch = MsixPackageDirectoryPattern().Match(siblingName);
                                 if (!siblingMatch.Success ||
-                                    !siblingMatch.Groups["name"].Value.Equals(name, StringComparison.OrdinalIgnoreCase) ||
-                                    !siblingMatch.Groups["rest"].Value.Equals(rest, StringComparison.OrdinalIgnoreCase))
+                                    !siblingMatch.Groups["name"].Value.Equals(packageName, StringComparison.OrdinalIgnoreCase) ||
+                                    !siblingMatch.Groups["rest"].Value.Equals(packageSuffix, StringComparison.OrdinalIgnoreCase))
                                 {
                                     continue;
                                 }
 
-                                if (Canonicalize(Path.Combine(sibling, relativeTail)) is string viaMsix)
+                                if (Canonicalize(Path.Combine(sibling, relativeTail)) is string msixTarget)
                                 {
-                                    AddUnique(targets, viaMsix);
+                                    AddUnique(targets, msixTarget);
                                 }
                             }
                         }
                     }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                     {
+                        // Skip restricted WindowsApps folders.
                     }
                 }
             }
@@ -221,23 +246,12 @@ public static partial class ExecutablePaths
         return targets;
     }
 
-    private static void AddUnique(List<string> list, string item)
-    {
-        if (!list.Contains(item, StringComparer.OrdinalIgnoreCase))
-        {
-            list.Add(item);
-        }
-    }
-
-    [GeneratedRegex(@"^(?<name>[^_]+)_(?<ver>\d+(?:\.\d+){1,3})_(?<rest>[^_]+_[^_]*_[A-Za-z0-9]+)$", RegexOptions.CultureInvariant)]
-    private static partial Regex MsixPackageDirPattern();
-
     /// <summary>
-    /// Normalizes a user-chosen or running-process executable path for storage in a program list:
-    /// preserves explicit directory links/junctions (instead of collapsing them to a versioned target)
-    /// and promotes versioned package folders to a sibling <c>current</c> link when both lead to the
-    /// same executable.
+    /// Normalizes a user-selected or running-process executable path for program-list persistence while
+    /// preserving directory junctions and promoting versioned folders to a sibling <c>current</c> link.
     /// </summary>
+    /// <param name="path">Raw executable path.</param>
+    /// <returns>Normalized stored path, or <c>null</c> when the target executable does not exist.</returns>
     public static string? NormalizeForList(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -245,94 +259,60 @@ public static partial class ExecutablePaths
             return null;
         }
 
-        string full;
+        string fullPath;
         try
         {
-            full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
+            fullPath = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim().Trim('"').Trim()));
         }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return null;
         }
 
-        if (Canonicalize(full) is not string canonical)
+        if (Canonicalize(fullPath) is not string canonicalPath)
         {
             return null;
         }
 
-        var stored = LongFormOf(full) ?? full;
-        return PreferCurrentLink(stored, canonical);
-    }
-
-    private static string PreferCurrentLink(string path, string canonical)
-    {
-        for (var dir = Path.GetDirectoryName(path); !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir))
-        {
-            var parent = Path.GetDirectoryName(dir);
-            var segment = Path.GetFileName(dir);
-            if (string.IsNullOrEmpty(parent) ||
-                string.IsNullOrEmpty(segment) ||
-                segment.Equals("current", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var currentDir = Path.Combine(parent, "current");
-            try
-            {
-                if (!Directory.Exists(currentDir) ||
-                    (File.GetAttributes(currentDir) & FileAttributes.ReparsePoint) == 0)
-                {
-                    continue;
-                }
-
-                var relativeTail = Path.GetRelativePath(dir, path);
-                var candidate = Path.Combine(currentDir, relativeTail);
-                if (File.Exists(candidate) &&
-                    string.Equals(Canonicalize(candidate), canonical, StringComparison.OrdinalIgnoreCase))
-                {
-                    return LongFormOf(candidate) ?? candidate;
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-            {
-                // Keep inspecting outer segments or fall back to the existing path.
-            }
-        }
-
-        return path;
+        string storedPath = LongFormOf(fullPath) ?? fullPath;
+        return PreferCurrentLink(storedPath, canonicalPath);
     }
 
     /// <summary>
-    /// The image path of a running process, resolved like any other path, or null when the process
-    /// has exited or does not let its image be read.
-    ///
-    /// Asked through QueryFullProcessImageName rather than the process's main module. Reading the
-    /// module list needs far more access and fails for a process of another bitness, while this
-    /// needs only the limited query right that Windows grants for almost every process.
+    /// Queries the full Win32 image path of a running process using <c>PROCESS_QUERY_LIMITED_INFORMATION</c>
+    /// and canonicalizes the result when the underlying executable is accessible.
     /// </summary>
-    public static string? ImagePathOfProcess(int processId)
+    /// <param name="processId">OS process identifier.</param>
+    /// <returns>Canonical or reported Win32 image path, or <c>null</c> when inaccessible or exited.</returns>
+    public static unsafe string? ImagePathOfProcess(int processId)
     {
-        using var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
+        using SafeFileHandle processHandle = PInvoke.OpenProcess_SafeHandle(
+            PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            (uint)processId);
 
-        if (handle.IsInvalid)
+        if (processHandle.IsInvalid)
         {
             return null;
         }
 
-        var capacity = 1024;
-        while (capacity <= 32768)
+        int capacity = InitialPathBufferLength;
+        while (capacity <= MaxProcessImageBufferLength)
         {
-            var buffer = new char[capacity];
-            var size = (uint)buffer.Length;
+            char[] buffer = new char[capacity];
+            uint size = (uint)buffer.Length;
 
-            if (QueryFullProcessImageNameW(handle, 0, buffer, ref size))
+            if (PInvoke.QueryFullProcessImageName(
+                processHandle,
+                PROCESS_NAME_FORMAT.PROCESS_NAME_WIN32,
+                buffer,
+                ref size))
             {
-                var reported = new string(buffer, 0, (int)size);
-                return Canonicalize(reported) ?? reported;
+                string reportedPath = new(buffer, 0, (int)size);
+                return Canonicalize(reportedPath) ?? reportedPath;
             }
 
-            if (Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
+            if ((uint)Marshal.GetLastWin32Error() != (uint)WIN32_ERROR.ERROR_INSUFFICIENT_BUFFER)
             {
                 return null;
             }
@@ -344,99 +324,34 @@ public static partial class ExecutablePaths
     }
 
     /// <summary>
-    /// A case-insensitive, whole-string regular expression for one path, in the syntax sing-box
-    /// uses. Go's syntax rejects escapes it does not know, so only its own metacharacters are
-    /// escaped: an escaped space, as .NET's Regex.Escape writes it, would make the configuration
-    /// fail to load.
+    /// Builds a case-insensitive whole-string Go regular expression matching <paramref name="path"/>
+    /// without escaping characters Go's RE2 engine rejects (such as spaces).
     /// </summary>
+    /// <param name="path">Literal executable path to match.</param>
+    /// <returns>Anchored Go regular expression.</returns>
     public static string ToGoRegex(string path)
     {
         var builder = new StringBuilder("(?i)^", path.Length + 16);
 
-        foreach (var c in path)
+        foreach (char character in path)
         {
-            if (@"\.+*?()|[]{}^$".Contains(c))
+            if (GoRegexMetacharacters.Contains(character))
             {
                 builder.Append('\\');
             }
 
-            builder.Append(c);
+            builder.Append(character);
         }
 
         builder.Append('$');
         return builder.ToString();
     }
 
-    private static string? FinalPathOf(SafeFileHandle handle)
-    {
-        var buffer = new char[1024];
-        var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, FileNameNormalized | VolumeNameDos);
-
-        if (length >= buffer.Length)
-        {
-            buffer = new char[length + 1];
-            length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, FileNameNormalized | VolumeNameDos);
-        }
-
-        if (length == 0 || length >= buffer.Length)
-        {
-            return null;
-        }
-
-        return StripDevicePrefix(new string(buffer, 0, (int)length));
-    }
-
     /// <summary>
-    /// GetFinalPathNameByHandle answers in the \\?\ form. The prefix is dropped so the result reads
-    /// like the paths processes report and people type.
+    /// Queries the Windows 8.3 short-path form of <paramref name="path"/> when short names are enabled on the volume.
     /// </summary>
-    private static string StripDevicePrefix(string path)
-    {
-        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
-        {
-            var unc = @"\\" + path[8..];
-            return unc.Length >= 260 ? path : unc;
-        }
-
-        if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
-        {
-            var dos = path[4..];
-            return dos.Length >= 260 ? path : dos;
-        }
-
-        return path;
-    }
-
-    private static string EnsureWin32LongPathPrefix(string path)
-    {
-        if (path.Length < 260 || path.StartsWith(@"\\?\", StringComparison.Ordinal))
-        {
-            return path;
-        }
-
-        if (path.StartsWith(@"\\", StringComparison.Ordinal))
-        {
-            return @"\\?\UNC\" + path[2..];
-        }
-
-        return @"\\?\" + path;
-    }
-
-    private static string? LongFormOf(string path)
-    {
-        var target = EnsureWin32LongPathPrefix(path);
-        var buffer = new char[1024];
-        var length = GetLongPathNameW(target, buffer, (uint)buffer.Length);
-
-        if (length >= buffer.Length)
-        {
-            buffer = new char[length + 1];
-            length = GetLongPathNameW(target, buffer, (uint)buffer.Length);
-        }
-
-        return length == 0 || length >= buffer.Length ? null : StripDevicePrefix(new string(buffer, 0, (int)length));
-    }
-
+    /// <param name="path">Existing file or directory path.</param>
+    /// <returns>8.3 short path without a redundant device prefix, or <c>null</c> when unavailable.</returns>
     public static string? ShortFormOf(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -444,42 +359,142 @@ public static partial class ExecutablePaths
             return null;
         }
 
-        var target = EnsureWin32LongPathPrefix(path);
-        var buffer = new char[1024];
-        var length = GetShortPathNameW(target, buffer, (uint)buffer.Length);
+        string targetPath = EnsureWin32LongPathPrefix(path);
+        char[] buffer = new char[InitialPathBufferLength];
+        uint length = PInvoke.GetShortPathName(targetPath, buffer);
 
         if (length >= buffer.Length)
         {
             buffer = new char[length + 1];
-            length = GetShortPathNameW(target, buffer, (uint)buffer.Length);
+            length = PInvoke.GetShortPathName(targetPath, buffer);
         }
 
-        return length == 0 || length >= buffer.Length ? null : StripDevicePrefix(new string(buffer, 0, (int)length));
+        return length == 0 || length >= buffer.Length
+            ? null
+            : StripDevicePrefix(new string(buffer, 0, (int)length));
     }
 
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial SafeFileHandle CreateFileW(
-        string lpFileName,
-        uint dwDesiredAccess,
-        uint dwShareMode,
-        nint lpSecurityAttributes,
-        uint dwCreationDisposition,
-        uint dwFlagsAndAttributes,
-        nint hTemplateFile);
+    /// <summary>
+    /// Unconditionally removes Win32 extended-length prefixes (<c>\\?\UNC\</c> and <c>\\?\</c>) regardless
+    /// of path length so <c>sing-box</c> <c>process_path_regex</c> rules match long executable paths.
+    /// </summary>
+    /// <param name="path">Path that may begin with an extended Win32 device prefix.</param>
+    /// <returns>Unprefixed DOS or UNC path.</returns>
+    public static string StripExtendedDevicePrefixUnconditionally(string path)
+    {
+        if (path.StartsWith(ExtendedUncPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return UncPrefix + path[ExtendedUncPrefix.Length..];
+        }
 
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint GetFinalPathNameByHandleW(SafeFileHandle file, [Out] char[] path, uint length, uint flags);
+        if (path.StartsWith(ExtendedDosPrefix, StringComparison.Ordinal))
+        {
+            return path[ExtendedDosPrefix.Length..];
+        }
 
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint GetLongPathNameW(string shortPath, [Out] char[] longPath, uint length);
+        return path;
+    }
 
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint GetShortPathNameW(string longPath, [Out] char[] shortPath, uint length);
+    static void AddUnique(List<string> list, string item)
+    {
+        if (!list.Contains(item, StringComparer.OrdinalIgnoreCase))
+        {
+            list.Add(item);
+        }
+    }
 
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint processId);
+    static string PreferCurrentLink(string path, string canonicalPath)
+    {
+        for (string? directory = Path.GetDirectoryName(path);
+             !string.IsNullOrEmpty(directory);
+             directory = Path.GetDirectoryName(directory))
+        {
+            string? parent = Path.GetDirectoryName(directory);
+            string segment = Path.GetFileName(directory);
+            if (string.IsNullOrEmpty(parent) ||
+                string.IsNullOrEmpty(segment) ||
+                segment.Equals(CurrentFolderName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
 
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, [Out] char[] name, ref uint size);
+            string currentDirectory = Path.Combine(parent, CurrentFolderName);
+            try
+            {
+                if (!Directory.Exists(currentDirectory) ||
+                    (File.GetAttributes(currentDirectory) & FileAttributes.ReparsePoint) == 0)
+                {
+                    continue;
+                }
+
+                string relativeTail = Path.GetRelativePath(directory, path);
+                string candidatePath = Path.Combine(currentDirectory, relativeTail);
+                if (File.Exists(candidatePath) &&
+                    string.Equals(Canonicalize(candidatePath), canonicalPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return LongFormOf(candidatePath) ?? candidatePath;
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                // Keep inspecting outer segments or fall back to the existing path.
+            }
+        }
+
+        return path;
+    }
+
+    static string? FinalPathOf(SafeFileHandle handle)
+    {
+        char[] buffer = new char[InitialPathBufferLength];
+        uint length = PInvoke.GetFinalPathNameByHandle(handle, buffer, FinalDosPathFlags);
+
+        if (length >= buffer.Length)
+        {
+            buffer = new char[length + 1];
+            length = PInvoke.GetFinalPathNameByHandle(handle, buffer, FinalDosPathFlags);
+        }
+
+        return length == 0 || length >= buffer.Length
+            ? null
+            : StripDevicePrefix(new string(buffer, 0, (int)length));
+    }
+
+    static string StripDevicePrefix(string path)
+    {
+        string stripped = StripExtendedDevicePrefixUnconditionally(path);
+        return stripped.Length >= LegacyMaxPathLength ? path : stripped;
+    }
+
+    static string EnsureWin32LongPathPrefix(string path)
+    {
+        if (path.Length < LegacyMaxPathLength || path.StartsWith(ExtendedDosPrefix, StringComparison.Ordinal))
+        {
+            return path;
+        }
+
+        return path.StartsWith(UncPrefix, StringComparison.Ordinal)
+            ? ExtendedUncPrefix + path[UncPrefix.Length..]
+            : ExtendedDosPrefix + path;
+    }
+
+    static string? LongFormOf(string path)
+    {
+        string targetPath = EnsureWin32LongPathPrefix(path);
+        char[] buffer = new char[InitialPathBufferLength];
+        uint length = PInvoke.GetLongPathName(targetPath, buffer);
+
+        if (length >= buffer.Length)
+        {
+            buffer = new char[length + 1];
+            length = PInvoke.GetLongPathName(targetPath, buffer);
+        }
+
+        return length == 0 || length >= buffer.Length
+            ? null
+            : StripDevicePrefix(new string(buffer, 0, (int)length));
+    }
+
+    [GeneratedRegex(@"^(?<name>[^_]+)_(?<ver>\d+(?:\.\d+){1,3})_(?<rest>[^_]+_[^_]*_[A-Za-z0-9]+)$", RegexOptions.CultureInvariant)]
+    private static partial Regex MsixPackageDirectoryPattern();
 }

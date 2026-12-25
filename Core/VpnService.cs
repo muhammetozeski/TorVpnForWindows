@@ -1,39 +1,48 @@
+using Polly.Timeout;
 using TorVpnForWindows.Config;
+using TorVpnForWindows.Localization;
 
 namespace TorVpnForWindows.Core;
 
+/// <summary>Lifecycle state of the application's Tor VPN session.</summary>
 public enum VpnState
 {
+    /// <summary>No connection is active or requested.</summary>
     Disconnected,
 
-    /// <summary>
-    /// A connection is wanted but no network is up. Tor is not started until one is, and the block
-    /// stays on meanwhile if the kill switch setting asks for it.
-    /// </summary>
+    /// <summary>A connection is wanted, but no physical internet-carrying network adapter is up yet.</summary>
     WaitingForNetwork,
 
-    /// <summary>Unpacking the runtime and starting Tor.</summary>
+    /// <summary>Extracting/resolving binaries, preparing firewall/kill switch, and starting Tor.</summary>
     Preparing,
 
-    /// <summary>Tor is building its first circuits.</summary>
+    /// <summary>Tor is bootstrapping circuits toward 100%.</summary>
     Bootstrapping,
 
-    /// <summary>Tor is ready; the TUN adapter is being created and the routes moved.</summary>
+    /// <summary>Tor is bootstrapped; creating the Wintun adapter and shifting system routes.</summary>
     EstablishingTunnel,
 
+    /// <summary>The Wintun tunnel is active and carrying traffic through Tor.</summary>
     Connected,
 
+    /// <summary>Explicit user disconnect is tearing down the active session.</summary>
     Disconnecting,
 
-    /// <summary>
-    /// The session broke and is being started over. With the kill switch on, traffic stays blocked
-    /// until the new session is up.
-    /// </summary>
+    /// <summary>The active attempt failed or was restarted; the supervisor is starting a fresh attempt.</summary>
     Interrupted,
 
+    /// <summary>A terminal failure prevented completing a user command.</summary>
     Failed
 }
 
+/// <summary>Describes the active bridge fallback stage, step deadline, and scheduled retry countdown.</summary>
+/// <param name="Mode">Effective bridge transport mode for this stage.</param>
+/// <param name="IsFallback">Whether <paramref name="Mode"/> differs from the user's primary selection.</param>
+/// <param name="IsTerminalStay">Whether the fallback chain is pinned to this mode indefinitely.</param>
+/// <param name="StepNumber">One-based stage index.</param>
+/// <param name="TotalSteps">Total stages in the active plan.</param>
+/// <param name="StepDeadlineUtc">UTC deadline for the current stage budget, or <c>null</c> when unbounded.</param>
+/// <param name="NextRetryUtc">UTC timestamp when the next retry attempt will start, or <c>null</c> when running.</param>
 public sealed record VpnStageStatus(
     BridgeMode Mode,
     bool IsFallback,
@@ -43,6 +52,15 @@ public sealed record VpnStageStatus(
     DateTimeOffset? StepDeadlineUtc,
     DateTimeOffset? NextRetryUtc);
 
+/// <summary>Immutable UI-consumable snapshot of the current VPN session state, nodes, notice, and fallback stage.</summary>
+/// <param name="State">Current session lifecycle state.</param>
+/// <param name="BootstrapProgress">Latest Tor bootstrap percentage (<c>0..100</c>).</param>
+/// <param name="BootstrapSummary">Latest Tor bootstrap summary text.</param>
+/// <param name="Exit">Observed Tor exit address and confirmation status, or <c>null</c>.</param>
+/// <param name="Entry">Observed first-hop relay or bridge entry, or <c>null</c>.</param>
+/// <param name="Message">Technical English summary corresponding to <paramref name="Notice"/> for diagnostics.</param>
+/// <param name="Stage">Current bridge fallback stage metadata.</param>
+/// <param name="Notice">Structured localizable status or conflict notice for user display.</param>
 public sealed record VpnStatus(
     VpnState State,
     int BootstrapProgress,
@@ -50,197 +68,253 @@ public sealed record VpnStatus(
     ExitInfo? Exit,
     EntryInfo? Entry,
     string? Message,
-    VpnStageStatus? Stage = null);
+    VpnStageStatus? Stage = null,
+    VpnNotice? Notice = null);
 
-/// <summary>
-/// Traffic Tor has carried this session, and how fast it is moving right now.
-///
-/// The totals come from Tor's own counters, so they include its protocol overhead rather than only
-/// the payload an application sees. The rates are the change between two readings a second apart.
-/// </summary>
+/// <summary>Cumulative Tor byte counters and instantaneous throughput rates measured one second apart.</summary>
+/// <param name="TotalRead">Total bytes read by Tor in this session.</param>
+/// <param name="TotalWritten">Total bytes written by Tor in this session.</param>
+/// <param name="ReadPerSecond">Recent receive rate in bytes per second.</param>
+/// <param name="WritePerSecond">Recent transmit rate in bytes per second.</param>
 public sealed record TrafficSnapshot(
     long TotalRead,
     long TotalWritten,
     double ReadPerSecond,
     double WritePerSecond)
 {
+    /// <summary>Zero-initialized traffic snapshot used when disconnected.</summary>
     public static readonly TrafficSnapshot Empty = new(0, 0, 0, 0);
 }
 
 /// <summary>
-/// Drives the whole session: Tor first, then the tunnel, then the exit check. Everything the user
-/// interface shows comes from here.
-///
-/// A single supervisor loop owns the session for as long as a connection is wanted. It starts an
-/// attempt, and whenever that attempt ends, for whatever reason, it tears it down and starts the
-/// next one. Everything that used to restart the session on its own path now asks the supervisor
-/// instead: the retry button, a child process exiting, the health check.
-///
-/// It is built this way because the separate paths fought each other. A retry pressed while Tor was
-/// still bootstrapping cancelled the connect, and the connect's own cancellation handler took the
-/// kill switch down before the retry put it back up, so for a moment the machine was online without
-/// Tor. A disconnect pressed during the same bootstrap waited for the connect to finish, which with
-/// no network it never did. With one owner, a restart cancels the attempt and the block is left
-/// exactly as it was; only an explicit disconnect removes it.
+/// Orchestrates the entire VPN lifecycle under a single supervisor loop: coordinates WFP kill switch,
+/// internet firewall, Windows connectivity guard, Tor bootstrap, Wintun tunnel startup, health
+/// monitoring, tunnel verification, and traffic statistics.
 /// </summary>
+[ShowInUISection(AdvancedSection.ConnectionAndResilience, Order = 1)]
 public sealed class VpnService : IAsyncDisposable
 {
     const bool IsLogEnabled = true;
-    private readonly JobObject _torJob = new();
-    private readonly JobObject _singBoxJob = new();
-    private readonly KillSwitchGuard _killSwitch = new();
-    private readonly WindowsConnectivityGuard _connectivityGuard = new();
-    private readonly InternetFirewall _firewall = new();
-    private readonly NetworkWatcher _network;
-    private readonly Lock _tunnelNamesGate = new();
-    private readonly HashSet<string> _knownTunnelNames = new(StringComparer.OrdinalIgnoreCase);
+    const int OsSessionLogoffExitCode = 0x40010004;
+    const int OsControlCExitCode = unchecked((int)0xC000013A);
+    const int LocalStartupHeadroomSeconds = 10;
+    const int ConsecutiveBootstrapFailuresCachePurgeThreshold = 3;
+    const int SameStageZeroProgressPurgeThreshold = 2;
+    const double MinStatsElapsedSeconds = 0.1;
+    const double MinShutdownGateMilliseconds = 2000;
+    const double MaxShutdownGateMilliseconds = 60000;
 
-    /// <summary>Serializes connect, disconnect and retry against each other.</summary>
-    private readonly SemaphoreSlim _commandGate = new(1, 1);
+    /// <summary>Exponential retry backoff sequence in seconds between failed attempts.</summary>
+    [ShowInUI(Min = 0.5, Max = 600, UnitKey = nameof(Strings.AdvUnitSeconds), Order = 1)]
+    public static double[] RetryBackoffSeconds = [2, 5, 10, 20, 30];
 
-    private readonly SemaphoreSlim _teardownGate = new(1, 1);
+    /// <summary>Pause between switching from one exhausted fallback stage to the next.</summary>
+    [ShowInUI(Min = 0, Max = 60, Order = 2)]
+    public static TimeSpan StageSwitchDelay = TimeSpan.FromSeconds(1);
 
-    /// <summary>Guards the attempt token and the reason it is being ended.</summary>
-    private readonly Lock _attemptGate = new();
-    private readonly Lock _stateGate = new();
-    private readonly Lock _firewallGate = new();
-    private int _suppressSettingsEffectDepth;
+    /// <summary>Minimum remaining stage time required to launch another retry inside the same stage.</summary>
+    [ShowInUI(Min = 1, Max = 120, Order = 3)]
+    public static TimeSpan MinStageRemainingSlice = TimeSpan.FromSeconds(4);
 
-    private sealed class StageBudgetExpiredException(string message) : TimeoutException(message);
+    /// <summary>Wait duration after <c>SIGNAL NEWNYM</c> before re-querying the external exit IP.</summary>
+    [ShowInUI(Min = 0, Max = 30, Order = 4)]
+    public static TimeSpan NewIdentityDelay = TimeSpan.FromSeconds(3);
 
-    /// <summary>True while the kill switch is holding traffic back after an unplanned drop.</summary>
-    public bool TrafficBlocked => _killSwitch.IsArmed && State != VpnState.Connected;
+    /// <summary>Polling interval for the bootstrap stall watchdog.</summary>
+    [ShowInUI(Min = 1, Max = 60, Order = 5)]
+    public static TimeSpan StallPollInterval = TimeSpan.FromSeconds(5);
 
-    private volatile bool _wantConnected;
-    private Task? _supervisor;
-    private CancellationTokenSource? _attemptCts;
-    private AttemptEnd _pendingEnd;
-    private string? _pendingReason;
+    /// <summary>Minimum byte delta received by Tor to count as bootstrap progress during stall monitoring.</summary>
+    [ShowInUI(Min = 128, Max = 1048576, UnitKey = nameof(Strings.AdvUnitBytes), Order = 6)]
+    public static long StallByteThreshold = 2048;
 
-    /// <summary>Failed attempts in a row, which sets how long the supervisor waits before the next.</summary>
-    private int _consecutiveFailures;
+    /// <summary>Maximum idle bootstrap time for direct relays and <c>obfs4</c> bridges before restarting.</summary>
+    [ShowInUI(Min = 5, Max = 600, Order = 7)]
+    public static TimeSpan DefaultStallAllowance = TimeSpan.FromSeconds(30);
 
-    /// <summary>
-    /// Set once the current attempt has found a usable network and gone on to start Tor, so the
-    /// network watcher reporting that same network's arrival a moment later does not start it over.
-    /// </summary>
-    private volatile bool _attemptHasNetwork;
+    /// <summary>Maximum idle bootstrap time for Meek domain-fronted bridges before restarting.</summary>
+    [ShowInUI(Min = 5, Max = 600, Order = 8)]
+    public static TimeSpan MeekStallAllowance = TimeSpan.FromSeconds(45);
 
-    private TorRunner? _tor;
-    private SingBoxRunner? _singBox;
-    private Task? _statsTask;
-    private Task? _verificationTask;
-    private Task? _bridgeRefreshTask;
-    private Binaries? ActiveBinaries;
-    private CancellationTokenSource? _infrastructureCts;
-    private Task? InfrastructureTask;
-    private int _disposed;
-    private volatile bool _explicitlyDisconnected;
-    private volatile bool _lastKillSwitchPreference;
+    /// <summary>Maximum idle bootstrap time for Snowflake WebRTC bridges before restarting.</summary>
+    [ShowInUI(Min = 10, Max = 600, Order = 9)]
+    public static TimeSpan SnowflakeStallAllowance = TimeSpan.FromSeconds(90);
 
-    private int _bootstrapProgress;
-    private string? _bootstrapSummary;
-    private ExitInfo? _exit;
-    private EntryInfo? _entry;
-    private string? _message;
-    private VpnStageStatus? _stage;
-    private volatile bool _connectedDuringAttempt;
-    private volatile bool _torControlConnectedDuringAttempt;
-    private volatile bool _torBootstrappedDuringAttempt;
+    /// <summary>Backstop polling interval while waiting for a physical network adapter to come up.</summary>
+    [ShowInUI(Min = 1, Max = 60, Order = 10)]
+    public static TimeSpan NetworkWaitPollInterval = TimeSpan.FromSeconds(5);
 
-    public VpnState State { get; private set; } = VpnState.Disconnected;
+    /// <summary>Interval between live Tor circuit health checks while connected.</summary>
+    [ShowInUI(Min = 2, Max = 300, Order = 11)]
+    public static TimeSpan HealthCheckInterval = TimeSpan.FromSeconds(15);
 
-    public AppSettings Settings { get; }
+    /// <summary>Consecutive failed Tor circuit checks required before restarting the session.</summary>
+    [ShowInUI(Min = 1, Max = 50, Order = 12)]
+    public static int HealthFailuresBeforeGivingUp = 3;
 
-    public long BytesRead { get; private set; }
+    /// <summary>Number of <c>sing-box</c> route failures within one health interval triggering a restart.</summary>
+    [ShowInUI(Min = 1, Max = 500, Order = 13)]
+    public static int RouteFailuresBeforeGivingUp = 10;
 
-    public long BytesWritten { get; private set; }
+    /// <summary>Numeric HTTPS endpoints probed directly without proxy to verify TUN reachability.</summary>
+    [ShowInUI(Order = 14)]
+    public static string[] TunnelProbeUrls = ["https://9.9.9.9/", "https://1.1.1.1/"];
 
-    public TrafficSnapshot Traffic { get; private set; } = TrafficSnapshot.Empty;
+    /// <summary>Maximum tunnel verification HTTP attempts before declaring the tunnel unreachable.</summary>
+    [ShowInUI(Min = 1, Max = 10, Order = 15)]
+    public static int TunnelProbeAttempts = 3;
 
-    public SessionEndpoints? Endpoints => _tor?.Endpoints;
+    /// <summary>TCP connect timeout for each tunnel verification probe.</summary>
+    [ShowInUI(Min = 2, Max = 120, Order = 16)]
+    public static TimeSpan TunnelProbeConnectTimeout = TimeSpan.FromSeconds(15);
 
-    public event Action<VpnStatus>? StatusChanged;
+    /// <summary>HTTP request timeout for each tunnel verification probe.</summary>
+    [ShowInUI(Min = 3, Max = 180, Order = 17)]
+    public static TimeSpan TunnelProbeRequestTimeout = TimeSpan.FromSeconds(30);
 
-    public event Action<TrafficSnapshot>? TrafficChanged;
+    /// <summary>Delay between failed tunnel verification probe attempts.</summary>
+    [ShowInUI(Min = 0.5, Max = 60, Order = 18)]
+    public static TimeSpan TunnelProbeRetryDelay = TimeSpan.FromSeconds(4);
 
+    /// <summary>Polling interval for live Tor bandwidth counters.</summary>
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 200, Max = 10000, Order = 19)]
+    public static TimeSpan StatsPollInterval = TimeSpan.FromMilliseconds(1000);
+
+    /// <summary>Pause after a traffic counter query error before polling again.</summary>
+    [ShowInUI(Min = 1, Max = 60, Order = 20)]
+    public static TimeSpan StatsErrorDelay = TimeSpan.FromSeconds(5);
+
+    /// <summary>Maximum local Tor startup failures prior to ControlPort authentication before advancing fallback stages.</summary>
+    [ShowInUI(Min = 1, Max = 10, Order = 21)]
+    public static int MaxConsecutivePreControlFailures = 3;
+
+    /// <summary>Maximum time waited during shutdown for an in-flight command to release the command gate.</summary>
+    [ShowInUI(Min = 2, Max = 60, Order = 22)]
+    public static TimeSpan ShutdownCommandGateTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>Initial high-frequency window for discovering child processes spawned behind helper launchers.</summary>
+    [ShowInUI(Min = 1, Max = 60, Order = 23)]
+    public static TimeSpan DiscoveryFastWindow = TimeSpan.FromSeconds(5);
+
+    /// <summary>Child-process polling interval during <see cref="DiscoveryFastWindow"/>.</summary>
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 50, Max = 5000, Order = 24)]
+    public static TimeSpan DiscoveryFastPollInterval = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>Steady-state child-process polling interval after <see cref="DiscoveryFastWindow"/>.</summary>
+    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 200, Max = 10000, Order = 25)]
+    public static TimeSpan DiscoverySlowPollInterval = TimeSpan.FromMilliseconds(1000);
+
+    readonly JobObject TorJob = new();
+    readonly JobObject SingBoxJob = new();
+    readonly KillSwitchGuard KillSwitch = new();
+    readonly WindowsConnectivityGuard ConnectivityGuard = new();
+    readonly InternetFirewall Firewall = new();
+    readonly NetworkWatcher Network;
+    readonly Lock TunnelNamesGate = new();
+    readonly HashSet<string> KnownTunnelNames = new(StringComparer.OrdinalIgnoreCase);
+    readonly SemaphoreSlim CommandGate = new(1, 1);
+    readonly SemaphoreSlim TeardownGate = new(1, 1);
+    readonly Lock AttemptGate = new();
+    readonly Lock StateGate = new();
+    readonly Lock FirewallGate = new();
+
+    int SuppressSettingsEffectDepth;
+    volatile bool WantConnected;
+    Task? SupervisorTask;
+    CancellationTokenSource? AttemptCancellation;
+    AttemptEnd PendingEnd;
+    VpnNotice? PendingNotice;
+    int ConsecutiveFailures;
+    volatile bool AttemptHasNetwork;
+
+    TorRunner? ActiveTor;
+    SingBoxRunner? ActiveSingBox;
+    Task? StatsTask;
+    Task? VerificationTask;
+    Task? BridgeRefreshTask;
+    Binaries? ActiveBinaries;
+    CancellationTokenSource? InfrastructureCancellation;
+    Task? InfrastructureTask;
+    int Disposed;
+    volatile bool ExplicitlyDisconnected;
+    volatile bool LastKillSwitchPreference;
+
+    int BootstrapProgress;
+    string? BootstrapSummary;
+    ExitInfo? Exit;
+    EntryInfo? Entry;
+    VpnNotice? CurrentNotice;
+    VpnStageStatus? Stage;
+    volatile bool ConnectedDuringAttempt;
+    volatile bool TorControlConnectedDuringAttempt;
+    volatile bool TorBootstrappedDuringAttempt;
+
+    /// <summary>Initializes the VPN service against <paramref name="settings"/> and subscribes to network/profile changes.</summary>
+    /// <param name="settings">Application profile settings owner.</param>
     public VpnService(AppSettings settings)
     {
         Settings = settings;
-        _lastKillSwitchPreference = settings.Values.KillSwitch;
+        LastKillSwitchPreference = settings.Values.KillSwitch;
 
-        _network = new NetworkWatcher(GetActiveTunnelNames);
-        _network.Changed += OnNetworkChanged;
+        Network = new NetworkWatcher(GetActiveTunnelNames);
+        Network.Changed += OnNetworkChanged;
         Settings.Changed += OnSettingsChanged;
     }
 
-    private IReadOnlySet<string> GetActiveTunnelNames()
+    /// <summary>Current session lifecycle state.</summary>
+    public VpnState State { get; private set; } = VpnState.Disconnected;
+
+    /// <summary>Application profile settings owner.</summary>
+    public AppSettings Settings { get; }
+
+    /// <summary>Cumulative Tor bytes read during the current connected session.</summary>
+    public long BytesRead { get; private set; }
+
+    /// <summary>Cumulative Tor bytes written during the current connected session.</summary>
+    public long BytesWritten { get; private set; }
+
+    /// <summary>Most recent Tor throughput and total byte snapshot.</summary>
+    public TrafficSnapshot Traffic { get; private set; } = TrafficSnapshot.Empty;
+
+    /// <summary>Active Tor local loopback endpoints when running, otherwise <c>null</c>.</summary>
+    public SessionEndpoints? Endpoints => ActiveTor?.Endpoints;
+
+    /// <summary>Whether the WFP kill switch is currently blocking traffic while no tunnel is connected.</summary>
+    public bool TrafficBlocked => KillSwitch.IsArmed && State != VpnState.Connected;
+
+    /// <summary>Whether the user currently wants a connection maintained by the supervisor.</summary>
+    public bool WantsConnection => WantConnected;
+
+    /// <summary>Immutable snapshot of the service's current state, nodes, notice, and stage.</summary>
+    public VpnStatus CurrentStatus
     {
-        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        get
         {
-            Settings.Values.TunInterfaceName
-        };
-
-        var singBox = _singBox;
-        if (singBox is not null)
-        {
-            if (!string.IsNullOrWhiteSpace(singBox.ActiveInterfaceName))
+            lock (StateGate)
             {
-                result.Add(singBox.ActiveInterfaceName);
-            }
-
-            foreach (var name in singBox.SessionInterfaceNames)
-            {
-                result.Add(name);
+                return new VpnStatus(
+                    State,
+                    BootstrapProgress,
+                    BootstrapSummary,
+                    Exit,
+                    Entry,
+                    CurrentNotice?.FormatTechnical(),
+                    Stage,
+                    CurrentNotice);
             }
         }
-
-        lock (_tunnelNamesGate)
-        {
-            foreach (var name in _knownTunnelNames)
-            {
-                result.Add(name);
-            }
-        }
-
-        return result;
     }
 
-    public VpnStatus CurrentStatus =>
-        new(State, _bootstrapProgress, _bootstrapSummary, _exit, _entry, _message, _stage);
+    /// <summary>Raised whenever <see cref="CurrentStatus"/> changes.</summary>
+    public event Action<VpnStatus>? StatusChanged;
 
-    /// <summary>
-    /// Whether the user has asked for a connection and not yet asked to disconnect. While this is
-    /// true the supervisor keeps working on a connection, whatever state the current attempt is in.
-    /// </summary>
-    public bool WantsConnection => _wantConnected;
+    /// <summary>Raised whenever live Tor traffic counters refresh.</summary>
+    public event Action<TrafficSnapshot>? TrafficChanged;
 
-    /// <summary>
-    /// How an attempt is being ended. Ordered by precedence: a stop outranks a restart, and a restart
-    /// outranks a failure, because what the user asked for is what counts.
-    /// </summary>
-    private enum AttemptEnd
-    {
-        None,
+    #region Public Session Commands
 
-        /// <summary>Something went wrong on its own. The next attempt waits a little.</summary>
-        Failure,
-
-        /// <summary>Start over now: the retry button, or a change that makes the current attempt stale.</summary>
-        Restart,
-
-        /// <summary>Disconnect or exit. No next attempt.</summary>
-        Stop
-    }
-
-    /// <summary>
-    /// Blocks traffic straight away, before anything is connected, and leaves it blocked.
-    ///
-    /// Called at startup so the intended sequence works: open the application with the network
-    /// down, bring the network up, and nothing reaches it until Tor is carrying the traffic.
-    /// Arming only when connect is pressed left that whole window open, and a machine that joins a
-    /// network before the user presses anything went out in the clear.
-    /// </summary>
+    /// <summary>Arms the standby WFP kill switch at startup before any user connection is initiated.</summary>
+    /// <returns><c>true</c> when the standby block is armed; otherwise <c>false</c>.</returns>
     public bool ArmStandbyBlock()
     {
         if (!Settings.Values.KillSwitch)
@@ -250,10 +324,10 @@ public sealed class VpnService : IAsyncDisposable
 
         try
         {
-            var binaries = ActiveBinaries ??= Binaries.Resolve();
-            var tunnel = TunnelListPaths(Settings.Values, binaries);
+            Binaries binaries = ActiveBinaries ??= Binaries.Resolve();
+            TunnelPaths tunnel = TunnelListPaths(Settings.Values, binaries);
 
-            if (!_killSwitch.Arm(KillSwitchGuard.BuildPermitList(binaries, tunnel.Bypass), tunnel.KeepToTunnel))
+            if (!KillSwitch.Arm(KillSwitchGuard.BuildPermitList(binaries, tunnel.Bypass), tunnel.KeepToTunnel))
             {
                 Log("The kill switch could not be armed at startup; traffic is not being blocked", isRun: IsLogEnabled);
                 return false;
@@ -264,68 +338,61 @@ public sealed class VpnService : IAsyncDisposable
             RaiseStatus();
             return true;
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Arming the kill switch at startup failed", ex, isRun: IsLogEnabled);
+            Log("Arming the kill switch at startup failed", exception, isRun: IsLogEnabled);
             return false;
         }
     }
 
-    /// <summary>
-    /// Puts the internet lists in force as they are in the settings now. Called at startup, whether
-    /// or not a connection is wanted, and whenever the lists change. Takes effect at once for new
-    /// connections; nothing has to reconnect.
-    /// </summary>
+    /// <summary>Applies the active profile's system-wide internet firewall lists immediately.</summary>
     public void ApplyInternetLists()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref Disposed) != 0)
         {
             return;
         }
 
         try
         {
-            lock (_firewallGate)
+            lock (FirewallGate)
             {
-                _firewall.Apply(Settings.Values.InternetLists, ActiveBinaries ??= Binaries.Resolve());
+                Firewall.Apply(Settings.Values.InternetLists, ActiveBinaries ??= Binaries.Resolve());
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Applying the internet lists failed", ex, isRun: IsLogEnabled);
+            Log("Applying the internet lists failed", exception, isRun: IsLogEnabled);
             throw;
         }
     }
 
     /// <summary>
-    /// Asks for a connection. Returns as soon as the supervisor is running; the state changes report
-    /// how it goes from there.
+    /// Atomically applies an optional profile switch and connection request under <see cref="CommandGate"/>
+    /// so CLI activations (<c>--profile X --connect</c>) never trigger duplicate restarts.
     /// </summary>
-    /// <summary>
-    /// Atomically applies an optional profile switch and connection request under <see cref="_commandGate"/>
-    /// so secondary CLI activations (<c>--profile X --connect</c>) never race <see cref="OnSettingsChanged"/>
-    /// against <see cref="ConnectAsync"/> and cause a double restart.
-    /// </summary>
+    /// <param name="profile">Optional target profile name to select.</param>
+    /// <param name="connect">Whether to start or keep a VPN connection active.</param>
     public async Task SelectProfileAndConnectAsync(string? profile, bool connect)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref Disposed) != 0)
         {
             return;
         }
 
-        await _commandGate.WaitAsync().ConfigureAwait(false);
+        await CommandGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref Disposed) != 0)
             {
                 return;
             }
 
-            var profileChanged = false;
+            bool profileChanged = false;
             if (!string.IsNullOrWhiteSpace(profile) &&
                 !string.Equals(Settings.ActiveProfileName, profile.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                Interlocked.Increment(ref _suppressSettingsEffectDepth);
+                Interlocked.Increment(ref SuppressSettingsEffectDepth);
                 try
                 {
                     Settings.SelectProfile(profile);
@@ -333,7 +400,7 @@ public sealed class VpnService : IAsyncDisposable
                 }
                 finally
                 {
-                    Interlocked.Decrement(ref _suppressSettingsEffectDepth);
+                    Interlocked.Decrement(ref SuppressSettingsEffectDepth);
                 }
             }
 
@@ -348,34 +415,16 @@ public sealed class VpnService : IAsyncDisposable
                     // Already logged inside ApplyInternetLists.
                 }
 
-                var options = Settings.Values;
-                _lastKillSwitchPreference = options.KillSwitch;
-                if (_wantConnected || _killSwitch.IsArmed || options.KillSwitch || !_explicitlyDisconnected)
-                {
-                    if (options.KillSwitch)
-                    {
-                        _explicitlyDisconnected = false;
-                    }
-
-                    try
-                    {
-                        var binaries = ActiveBinaries ??= Binaries.Resolve();
-                        ApplyKillSwitchSetting(binaries, TunnelListPaths(options, binaries), options);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log("Applying updated kill switch rules during profile activation failed", ex, isRun: IsLogEnabled);
-                    }
-                }
+                SynchronizeKillSwitchPreference(Settings.Values, forceClearExplicitDisconnectWhenOn: true);
             }
 
             if (connect)
             {
-                if (_supervisor is { IsCompleted: false } && _wantConnected)
+                if (SupervisorTask is { IsCompleted: false } && WantConnected)
                 {
                     if (profileChanged)
                     {
-                        RequestRestart("Profile changed.");
+                        RequestRestart(new VpnNotice(VpnNoticeKind.ProfileChanged));
                     }
                 }
                 else
@@ -385,9 +434,9 @@ public sealed class VpnService : IAsyncDisposable
             }
             else if (profileChanged)
             {
-                if (_wantConnected)
+                if (WantConnected)
                 {
-                    RequestRestart("Profile changed.");
+                    RequestRestart(new VpnNotice(VpnNoticeKind.ProfileChanged));
                 }
                 else
                 {
@@ -397,22 +446,22 @@ public sealed class VpnService : IAsyncDisposable
         }
         finally
         {
-            _commandGate.Release();
+            CommandGate.Release();
         }
     }
 
+    /// <summary>Starts the connection supervisor so Tor and the Wintun tunnel connect and stay connected.</summary>
     public async Task ConnectAsync()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref Disposed) != 0)
         {
             return;
         }
 
-        await _commandGate.WaitAsync().ConfigureAwait(false);
-
+        await CommandGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref Disposed) != 0)
             {
                 return;
             }
@@ -421,34 +470,29 @@ public sealed class VpnService : IAsyncDisposable
         }
         finally
         {
-            _commandGate.Release();
+            CommandGate.Release();
         }
     }
 
-    /// <summary>
-    /// Stops whatever is happening and starts over from nothing: Tor, its bridges and the tunnel.
-    /// Available in every state and as often as it is pressed. With the kill switch on, traffic stays
-    /// blocked the whole time; with it off, nothing is blocked.
-    /// </summary>
+    /// <summary>Cancels any active attempt and starts fresh from the primary bridge mode while preserving the kill switch.</summary>
     public async Task RetryAsync()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref Disposed) != 0)
         {
             return;
         }
 
-        await _commandGate.WaitAsync().ConfigureAwait(false);
-
+        await CommandGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref Disposed) != 0)
             {
                 return;
             }
 
-            if (_supervisor is { IsCompleted: false } && _wantConnected)
+            if (SupervisorTask is { IsCompleted: false } && WantConnected)
             {
-                EndAttempt(AttemptEnd.Restart, "Restarting the connection.");
+                EndAttempt(AttemptEnd.Restart, new VpnNotice(VpnNoticeKind.RestartingConnection));
                 return;
             }
 
@@ -456,67 +500,55 @@ public sealed class VpnService : IAsyncDisposable
         }
         finally
         {
-            _commandGate.Release();
+            CommandGate.Release();
         }
     }
 
-    /// <summary>
-    /// Starts the session over if a connection is wanted. Used when something the running session was
-    /// built from has changed, so that the change takes effect now instead of on the next connect.
-    /// </summary>
-    public void RequestRestart(string reason)
+    /// <summary>Requests a connection restart when a connection is currently wanted.</summary>
+    /// <param name="notice">Structured reason for the restart.</param>
+    public void RequestRestart(VpnNotice notice)
     {
-        if (!_wantConnected)
+        if (!WantConnected)
         {
             return;
         }
 
-        EndAttempt(AttemptEnd.Restart, reason);
+        EndAttempt(AttemptEnd.Restart, notice);
     }
 
-    /// <summary>Applies profile or reset changes to the firewall and restarts a wanted connection.</summary>
-    /// <param name="reason">The setting change recorded with a connection restart.</param>
+    /// <summary>Requests a connection restart using a technical reason label (mapped to <see cref="VpnNoticeKind.SettingsChanged"/>).</summary>
+    /// <param name="reason">Diagnostic reason logged for the restart.</param>
+    public void RequestRestart(string reason)
+    {
+        Log($"Restart requested: {reason}", isRun: IsLogEnabled);
+        RequestRestart(new VpnNotice(VpnNoticeKind.SettingsChanged));
+    }
+
+    /// <summary>Synchronously applies updated kill-switch and connection settings.</summary>
+    /// <param name="reason">Diagnostic label recorded with any connection restart.</param>
     public void ApplySettingsChanges(string reason) =>
         ApplySettingsChangesAsync(reason).GetAwaiter().GetResult();
 
+    /// <summary>Applies updated kill-switch preferences and restarts an active session so changes take effect immediately.</summary>
+    /// <param name="reason">Diagnostic label recorded with any connection restart.</param>
     public async Task ApplySettingsChangesAsync(string reason)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref Disposed) != 0)
         {
             return;
         }
 
-        await _commandGate.WaitAsync().ConfigureAwait(false);
+        await CommandGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref Disposed) != 0)
             {
                 return;
             }
 
-            var options = Settings.Values;
-            var killSwitchTurnedOn = options.KillSwitch && !_lastKillSwitchPreference;
-            _lastKillSwitchPreference = options.KillSwitch;
+            SynchronizeKillSwitchPreference(Settings.Values, forceClearExplicitDisconnectWhenOn: false);
 
-            if (_wantConnected || _killSwitch.IsArmed || killSwitchTurnedOn || !_explicitlyDisconnected)
-            {
-                if (killSwitchTurnedOn)
-                {
-                    _explicitlyDisconnected = false;
-                }
-
-                try
-                {
-                    var binaries = ActiveBinaries ??= Binaries.Resolve();
-                    ApplyKillSwitchSetting(binaries, TunnelListPaths(options, binaries), options);
-                }
-                catch (Exception ex)
-                {
-                    Log("Applying updated kill switch rules failed", ex, isRun: IsLogEnabled);
-                }
-            }
-
-            if (_wantConnected)
+            if (WantConnected)
             {
                 RequestRestart(reason);
             }
@@ -527,78 +559,72 @@ public sealed class VpnService : IAsyncDisposable
         }
         finally
         {
-            _commandGate.Release();
+            CommandGate.Release();
         }
     }
 
+    /// <summary>Stops the connection supervisor, tears down Tor and Wintun, and disarms the kill switch.</summary>
     public async Task DisconnectAsync()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref Disposed) != 0)
         {
             return;
         }
 
-        await _commandGate.WaitAsync().ConfigureAwait(false);
-
+        await CommandGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref Disposed) != 0)
             {
                 return;
             }
 
-            _explicitlyDisconnected = true;
-            if (!_wantConnected && _supervisor is null && State == VpnState.Disconnected && !_killSwitch.IsArmed)
+            ExplicitlyDisconnected = true;
+            if (!WantConnected && SupervisorTask is null && State == VpnState.Disconnected && !KillSwitch.IsArmed)
             {
                 return;
             }
 
             await StopSupervisorAsync().ConfigureAwait(false);
 
-            // An explicit disconnect is the one case where the block comes off.
-            _killSwitch.Disarm();
+            KillSwitch.Disarm();
             SyncConnectivityGuard();
-            _stage = null;
+            Stage = null;
             SetState(VpnState.Disconnected, null);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            _stage = null;
-            Log("Disconnect failed", ex, isRun: IsLogEnabled);
-            SetState(VpnState.Failed, ex.Message);
+            Stage = null;
+            Log("Disconnect failed", exception, isRun: IsLogEnabled);
+            SetState(VpnState.Failed, new VpnNotice(VpnNoticeKind.ConnectionFailed));
         }
         finally
         {
-            _commandGate.Release();
+            CommandGate.Release();
         }
     }
 
-    [ShowInUI(Min = 0, Max = 30, Order = 4)]
-    public static TimeSpan NewIdentityDelay = TimeSpan.FromSeconds(3);
-
-    /// <summary>Asks Tor for fresh circuits, then re-checks the exit address.</summary>
+    /// <summary>Requests a fresh Tor circuit via <c>SIGNAL NEWNYM</c>, then refreshes exit and entry node information.</summary>
+    /// <returns><c>true</c> when Tor accepted the new-identity signal; otherwise <c>false</c>.</returns>
     public async Task<bool> NewIdentityAsync()
     {
-        var control = _tor?.Control;
+        TorControlClient? control = ActiveTor?.Control;
         if (control is not { IsConnected: true })
         {
             return false;
         }
 
-        var token = CurrentAttemptToken();
-        var ok = await control.NewIdentityAsync(token).ConfigureAwait(false);
-        if (!ok)
+        CancellationToken token = CurrentAttemptToken();
+        if (!await control.NewIdentityAsync(token).ConfigureAwait(false))
         {
             return false;
         }
 
         Log("Requested a new circuit", isRun: IsLogEnabled);
 
-        _exit = null;
+        Exit = null;
         RaiseStatus();
 
-        // Existing circuits are kept for connections already open, so the new exit only shows up
-        // once a fresh circuit is built. A short pause avoids reporting the old address again.
         try
         {
             await Task.Delay(NewIdentityDelay, token).ConfigureAwait(false);
@@ -613,34 +639,171 @@ public sealed class VpnService : IAsyncDisposable
         return true;
     }
 
-    // ------------------------------------------------------------------ supervisor
-
-    private void StartSupervisor()
+    /// <summary>Refreshes external exit IP and Tor confirmation metadata through Tor SOCKS5.</summary>
+    /// <param name="cancellationToken">Cancellation token aborting the query.</param>
+    public async Task RefreshExitInfoAsync(CancellationToken cancellationToken)
     {
-        _explicitlyDisconnected = false;
-        _wantConnected = true;
-        SyncConnectivityGuard();
-
-        if (_supervisor is { IsCompleted: false })
+        SessionEndpoints? endpoints = ActiveTor?.Endpoints;
+        if (endpoints is null)
         {
             return;
         }
 
-        lock (_attemptGate)
+        try
         {
-            _pendingEnd = AttemptEnd.None;
-            _pendingReason = null;
-        }
+            ExitInfo? info = await ExitIpChecker
+                .QueryAsync(endpoints.SocksPort, ActiveTor?.Control, cancellationToken)
+                .ConfigureAwait(false);
 
-        _consecutiveFailures = 0;
-        _supervisor = Task.Run(SuperviseAsync);
+            if (info is not null && !cancellationToken.IsCancellationRequested)
+            {
+                Exit = info;
+                RaiseStatus();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Session ended while the exit check was in flight.
+        }
+        catch (Exception exception)
+        {
+            Log("Refreshing the exit address failed", exception, isRun: IsLogEnabled);
+        }
     }
 
-    private async Task StopSupervisorAsync()
+    /// <summary>
+    /// Returns the bootstrap stall allowance for <paramref name="lines"/> based on parsed
+    /// <see cref="TorBridgeLine"/> transports (Snowflake > Meek > obfs4/direct).
+    /// </summary>
+    /// <param name="lines">Active bridge lines for the session.</param>
+    /// <returns>Maximum idle bootstrap duration before restarting.</returns>
+    public static TimeSpan StallAllowance(IReadOnlyList<string> lines)
     {
-        _wantConnected = false;
+        bool hasMeek = false;
+        foreach (string line in lines)
+        {
+            if (TorBridgeLine.TryParse(line, out TorBridgeLine? parsed) && parsed is not null)
+            {
+                if (parsed.IsSnowflake)
+                {
+                    return SnowflakeStallAllowance;
+                }
 
-        var supervisor = _supervisor;
+                if (parsed.IsMeek)
+                {
+                    hasMeek = true;
+                }
+            }
+            else
+            {
+                string stripped = TorBridgeLine.StripDirective(line);
+                if (stripped.StartsWith(TorBridgeLine.TransportSnowflake, StringComparison.OrdinalIgnoreCase))
+                {
+                    return SnowflakeStallAllowance;
+                }
+
+                if (stripped.StartsWith(TorBridgeLine.TransportMeek, StringComparison.OrdinalIgnoreCase))
+                {
+                    hasMeek = true;
+                }
+            }
+        }
+
+        return hasMeek ? MeekStallAllowance : DefaultStallAllowance;
+    }
+
+    /// <summary>Stops the supervisor, tears down helpers, disarms WFP guards, and disposes native handles.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref Disposed, 1) == 1)
+        {
+            return;
+        }
+
+        Settings.Changed -= OnSettingsChanged;
+        Network.Changed -= OnNetworkChanged;
+        Network.Dispose();
+
+        WantConnected = false;
+        EndAttempt(AttemptEnd.Stop, null);
+
+        TimeSpan gateWait = TimeSpan.FromMilliseconds(
+            Math.Clamp(ShutdownCommandGateTimeout.TotalMilliseconds, MinShutdownGateMilliseconds, MaxShutdownGateMilliseconds));
+        bool commandLockTaken = false;
+        try
+        {
+            commandLockTaken = await CommandGate.WaitAsync(gateWait).ConfigureAwait(false);
+            if (commandLockTaken)
+            {
+                await StopSupervisorAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                Log($"Shutdown waited {gateWait.TotalSeconds:0.#}s for an in-flight command; forcing job/guard cleanup without disposing active semaphores", isRun: IsLogEnabled);
+                try { ActiveSingBox?.RequestImmediateStop(); } catch { }
+                try { ActiveTor?.RequestImmediateStop(); } catch { }
+                try { SingBoxJob.TerminateAll(); } catch { }
+                try { TorJob.TerminateAll(); } catch { }
+                try { KillSwitch.Disarm(); } catch { }
+                try { ConnectivityGuard.Release(); } catch { }
+            }
+        }
+        catch (Exception exception)
+        {
+            Log("Stopping the session during shutdown failed", exception, isRun: IsLogEnabled);
+        }
+        finally
+        {
+            BridgeNameResolver.Clear();
+            ChildProcessRegistry.Clear();
+
+            if (commandLockTaken)
+            {
+                try { CommandGate.Release(); } catch { }
+                KillSwitch.Dispose();
+                ConnectivityGuard.Dispose();
+                lock (FirewallGate)
+                {
+                    Firewall.Dispose();
+                }
+
+                SingBoxJob.Dispose();
+                TorJob.Dispose();
+                CommandGate.Dispose();
+                TeardownGate.Dispose();
+            }
+        }
+    }
+
+    #endregion
+
+    #region Supervisor Loop
+
+    void StartSupervisor()
+    {
+        ExplicitlyDisconnected = false;
+        WantConnected = true;
+        SyncConnectivityGuard();
+
+        if (SupervisorTask is { IsCompleted: false })
+        {
+            return;
+        }
+
+        lock (AttemptGate)
+        {
+            PendingEnd = AttemptEnd.None;
+            PendingNotice = null;
+        }
+
+        ConsecutiveFailures = 0;
+        SupervisorTask = Task.Run(SuperviseAsync);
+    }
+
+    async Task StopSupervisorAsync()
+    {
+        WantConnected = false;
+        Task? supervisor = SupervisorTask;
 
         if (supervisor is not null && !supervisor.IsCompleted)
         {
@@ -651,29 +814,26 @@ public sealed class VpnService : IAsyncDisposable
             {
                 await supervisor.ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log("The connection supervisor failed while stopping", ex, isRun: IsLogEnabled);
+                Log("The connection supervisor failed while stopping", exception, isRun: IsLogEnabled);
             }
         }
 
-        _supervisor = null;
-
-        // Nothing should be left, but a supervisor that died on an unexpected exception may not have
-        // reached its own teardown.
+        SupervisorTask = null;
         await TearDownSessionAsync().ConfigureAwait(false);
     }
 
-    private async Task SuperviseAsync()
+    async Task SuperviseAsync()
     {
-        var delay = TimeSpan.Zero;
-        var stageIndex = 0;
-        var inTerminalStay = false;
-        var stageElapsed = TimeSpan.Zero;
-        var stageLogged = false;
-        var stageRetries = 0;
-        var preControlFailuresOnStage = 0;
-        var fullCycles = 0;
+        TimeSpan delay = TimeSpan.Zero;
+        int stageIndex = 0;
+        bool inTerminalStay = false;
+        TimeSpan stageElapsed = TimeSpan.Zero;
+        bool stageLogged = false;
+        int stageRetries = 0;
+        int preControlFailuresOnStage = 0;
+        int fullCycles = 0;
 
         void ResetChainToPrimary()
         {
@@ -684,21 +844,21 @@ public sealed class VpnService : IAsyncDisposable
             stageRetries = 0;
             preControlFailuresOnStage = 0;
             fullCycles = 0;
-            _consecutiveFailures = 0;
+            ConsecutiveFailures = 0;
         }
 
         try
         {
-            while (_wantConnected)
+            while (WantConnected)
             {
-                var token = BeginAttempt();
-                string? message = null;
-                _connectedDuringAttempt = false;
-                _torControlConnectedDuringAttempt = false;
-                _torBootstrappedDuringAttempt = false;
+                CancellationToken token = BeginAttempt();
+                VpnNotice? notice = null;
+                ConnectedDuringAttempt = false;
+                TorControlConnectedDuringAttempt = false;
+                TorBootstrappedDuringAttempt = false;
 
-                var options = Settings.Values;
-                var plan = BridgeProvider.BuildPlan(options);
+                SettingsValues options = Settings.Values;
+                BridgePlan plan = BridgeProvider.BuildPlan(options);
                 BridgeMode activeMode;
                 TimeSpan? stageBudget = null;
                 int stepNumber = 1;
@@ -720,20 +880,20 @@ public sealed class VpnService : IAsyncDisposable
                 {
                     inTerminalStay = false;
                     stageIndex = Math.Clamp(stageIndex, 0, plan.Stages.Count - 1);
-                    var stage = plan.Stages[stageIndex];
-                    activeMode = stage.Mode;
-                    stageBudget = stage.Timeout;
-                    stepNumber = stage.StepNumber;
-                    totalSteps = stage.TotalSteps;
-                    isFallback = !stage.IsPrimary;
+                    BridgeStage currentStage = plan.Stages[stageIndex];
+                    activeMode = currentStage.Mode;
+                    stageBudget = currentStage.Timeout;
+                    stepNumber = currentStage.StepNumber;
+                    totalSteps = currentStage.TotalSteps;
+                    isFallback = !currentStage.IsPrimary;
                 }
 
                 try
                 {
                     if (delay > TimeSpan.Zero)
                     {
-                        var retryAt = DateTimeOffset.UtcNow + delay;
-                        _stage = new VpnStageStatus(activeMode, isFallback, inTerminalStay, stepNumber, totalSteps, null, retryAt);
+                        DateTimeOffset retryAt = DateTimeOffset.UtcNow + delay;
+                        Stage = new VpnStageStatus(activeMode, isFallback, inTerminalStay, stepNumber, totalSteps, null, retryAt);
                         RaiseStatus();
                         Log($"Trying again in {delay.TotalSeconds:0} s (next mode: {activeMode}, step {stepNumber}/{totalSteps}, terminalStay={inTerminalStay})", isRun: IsLogEnabled);
                         await Task.Delay(delay, token).ConfigureAwait(false);
@@ -760,9 +920,9 @@ public sealed class VpnService : IAsyncDisposable
                         consumed => stageElapsed += consumed,
                         token).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch (Exception exception)
                 {
-                    var (end, reason) = TakeAttemptEnd();
+                    (AttemptEnd end, VpnNotice? endNotice) = TakeAttemptEnd();
 
                     switch (end)
                     {
@@ -771,27 +931,25 @@ public sealed class VpnService : IAsyncDisposable
                             break;
 
                         case AttemptEnd.Restart:
-                            Log($"Starting the connection over from primary mode ({Settings.Values.BridgeMode}): {reason}", isRun: IsLogEnabled);
+                            Log($"Starting the connection over from primary mode ({Settings.Values.BridgeMode}): {endNotice?.FormatTechnical()}", isRun: IsLogEnabled);
                             ResetChainToPrimary();
                             delay = TimeSpan.Zero;
-                            message = reason;
+                            notice = endNotice;
                             break;
 
                         default:
-                            message = reason ?? ex.Message;
+                            notice = endNotice;
 
-                            if (reason is not null)
+                            if (endNotice is not null)
                             {
-                                Log($"The session ended: {reason}", isRun: IsLogEnabled);
+                                Log($"The session ended: {endNotice.FormatTechnical()}", isRun: IsLogEnabled);
                             }
                             else
                             {
-                                Log("The connection attempt failed", ex, isRun: IsLogEnabled);
+                                Log("The connection attempt failed", exception, isRun: IsLogEnabled);
                             }
 
-                            // If a previously connected tunnel later broke, always return priority
-                            // to the user's primary selection first.
-                            if (_connectedDuringAttempt)
+                            if (ConnectedDuringAttempt)
                             {
                                 Log($"Active session dropped; returning priority to primary selection ({options.BridgeMode})", isRun: IsLogEnabled);
                                 ResetChainToPrimary();
@@ -799,12 +957,12 @@ public sealed class VpnService : IAsyncDisposable
                                 break;
                             }
 
-                            if (_torControlConnectedDuringAttempt)
+                            if (TorControlConnectedDuringAttempt)
                             {
                                 preControlFailuresOnStage = 0;
                             }
 
-                            if (ex is PluggableTransportFailureException &&
+                            if (exception is PluggableTransportFailureException &&
                                 ActiveBinaries?.Lyrebird.Source == BinarySource.SystemPath &&
                                 File.Exists(AppPaths.BundledLyrebirdExe))
                             {
@@ -813,63 +971,62 @@ public sealed class VpnService : IAsyncDisposable
                                 break;
                             }
 
-                            _consecutiveFailures++;
+                            ConsecutiveFailures++;
 
-                            // Local failures that happen EITHER after Tor reached 100% bootstrap OR
-                            // before tor.exe even opened its local ControlPort (excluding genuine
-                            // bridge/DoH/hosts stage blockers, and capped so persistent malformed-config
-                            // errors still advance the fallback chain) are local host issues.
-                            var isBridgeConfigOrDnsBlocker = ex is EmptyCustomBridgesException or HostsFileLockedException or BridgeDnsResolutionException or StageBudgetExpiredException;
-                            var maxPreControlRetries = Math.Clamp(MaxConsecutivePreControlFailures, 1, 10);
-                            var preControlCapReached = false;
-                            if (!_torBootstrappedDuringAttempt && !_torControlConnectedDuringAttempt && !isBridgeConfigOrDnsBlocker)
+                            bool isBridgeConfigOrDnsBlocker = exception is EmptyCustomBridgesException
+                                or HostsFileLockedException
+                                or BridgeDnsResolutionException
+                                or StageBudgetExpiredException;
+                            int maxPreControlRetries = Math.Clamp(MaxConsecutivePreControlFailures, 1, 10);
+                            bool preControlCapReached = false;
+                            if (!TorBootstrappedDuringAttempt && !TorControlConnectedDuringAttempt && !isBridgeConfigOrDnsBlocker)
                             {
                                 preControlFailuresOnStage++;
                                 preControlCapReached = preControlFailuresOnStage >= maxPreControlRetries;
                             }
 
-                            if (_torBootstrappedDuringAttempt ||
-                                (!_torControlConnectedDuringAttempt && !isBridgeConfigOrDnsBlocker && !preControlCapReached))
+                            if (TorBootstrappedDuringAttempt ||
+                                (!TorControlConnectedDuringAttempt && !isBridgeConfigOrDnsBlocker && !preControlCapReached))
                             {
                                 Log(
-                                    _torBootstrappedDuringAttempt
+                                    TorBootstrappedDuringAttempt
                                         ? $"Tor reached 100% via {activeMode}, so the failure was local to tunnel setup rather than the bridge; resetting transient session state and keeping {activeMode}"
-                                        : $"Tor failed locally before opening its control port ({ex.GetType().Name}, retry {preControlFailuresOnStage}/{maxPreControlRetries}); resetting transient Tor state without penalizing {activeMode} bridge stage",
+                                        : $"Tor failed locally before opening its control port ({exception.GetType().Name}, retry {preControlFailuresOnStage}/{maxPreControlRetries}); resetting transient Tor state without penalizing {activeMode} bridge stage",
                                     isRun: IsLogEnabled);
-                                PurgeTransientSessionState(includeTorCache: !_torBootstrappedDuringAttempt || _consecutiveFailures >= 3);
+                                PurgeTransientSessionState(
+                                    includeTorCache: !TorBootstrappedDuringAttempt || ConsecutiveFailures >= ConsecutiveBootstrapFailuresCachePurgeThreshold);
                                 stageElapsed = TimeSpan.Zero;
-                                delay = BackoffFor(Math.Min(_consecutiveFailures, 3));
+                                delay = BackoffFor(Math.Min(ConsecutiveFailures, ConsecutiveBootstrapFailuresCachePurgeThreshold));
                                 break;
                             }
 
                             stageRetries++;
-                            if (stageRetries >= 2 && _bootstrapProgress == 0)
+                            if (stageRetries >= SameStageZeroProgressPurgeThreshold && BootstrapProgress == 0)
                             {
                                 PurgeTransientSessionState(includeTorCache: true);
                             }
 
-                            var forceImmediateStageAdvance = ex is EmptyCustomBridgesException or HostsFileLockedException or StageBudgetExpiredException || preControlCapReached;
+                            bool forceImmediateStageAdvance = exception is EmptyCustomBridgesException
+                                or HostsFileLockedException
+                                or StageBudgetExpiredException || preControlCapReached;
                             if (forceImmediateStageAdvance)
                             {
                                 preControlFailuresOnStage = 0;
                             }
-                            var nextBackoff = BackoffFor(stageRetries);
 
+                            TimeSpan nextBackoff = BackoffFor(stageRetries);
                             if (inTerminalStay)
                             {
                                 delay = nextBackoff;
                                 break;
                             }
 
-                            if (forceImmediateStageAdvance || stageBudget is { })
+                            if (forceImmediateStageAdvance || stageBudget is not null)
                             {
-                                var budget = stageBudget ?? TimeSpan.Zero;
-                                var remaining = forceImmediateStageAdvance
-                                    ? TimeSpan.Zero
-                                    : budget - stageElapsed;
+                                TimeSpan budget = stageBudget ?? TimeSpan.Zero;
+                                TimeSpan remaining = forceImmediateStageAdvance ? TimeSpan.Zero : budget - stageElapsed;
                                 if (forceImmediateStageAdvance || remaining <= nextBackoff + MinStageRemainingSlice)
                                 {
-                                    // Current step's active bridge time budget is exhausted — advance the conditional chain.
                                     stageElapsed = TimeSpan.Zero;
                                     stageLogged = false;
                                     preControlFailuresOnStage = 0;
@@ -878,7 +1035,7 @@ public sealed class VpnService : IAsyncDisposable
                                     if (stageIndex + 1 < plan.Stages.Count)
                                     {
                                         stageIndex++;
-                                        var nextStage = plan.Stages[stageIndex];
+                                        BridgeStage nextStage = plan.Stages[stageIndex];
                                         delay = StageSwitchDelay;
                                         Log(
                                             $"Fallback rule: {activeMode} did not connect within {budget.TotalSeconds:0}s; " +
@@ -915,31 +1072,29 @@ public sealed class VpnService : IAsyncDisposable
                     }
                 }
 
-                // Whatever ended the attempt, everything it started goes now: the statistics loop,
-                // the tunnel verification and the bridge refresh all hang off this token.
                 CancelCurrentAttempt();
                 try
                 {
                     await TearDownSessionAsync().ConfigureAwait(false);
                 }
-                catch (Exception teardownEx)
+                catch (Exception teardownException)
                 {
-                    Log("Session teardown encountered an error; continuing supervisor recovery", teardownEx, isRun: IsLogEnabled);
+                    Log("Session teardown encountered an error; continuing supervisor recovery", teardownException, isRun: IsLogEnabled);
                 }
 
                 ClearStaleFailureEnd();
 
-                if (_wantConnected)
+                if (WantConnected)
                 {
-                    var nextPlan = BridgeProvider.BuildPlan(Settings.Values);
-                    var previewMode = Settings.Values.BridgeMode == BridgeMode.None
+                    BridgePlan nextPlan = BridgeProvider.BuildPlan(Settings.Values);
+                    BridgeMode previewMode = Settings.Values.BridgeMode == BridgeMode.None
                         ? BridgeMode.None
-                        : inTerminalStay && nextPlan.TerminalStayMode is { } s
-                            ? s
+                        : inTerminalStay && nextPlan.TerminalStayMode is { } pinnedMode
+                            ? pinnedMode
                             : nextPlan.Stages[Math.Clamp(stageIndex, 0, nextPlan.Stages.Count - 1)].Mode;
-                    var previewStep = inTerminalStay ? nextPlan.Stages.Count : Math.Clamp(stageIndex + 1, 1, nextPlan.Stages.Count);
-                    var nextRetryUtc = delay > TimeSpan.Zero ? DateTimeOffset.UtcNow + delay : (DateTimeOffset?)null;
-                    _stage = new VpnStageStatus(
+                    int previewStep = inTerminalStay ? nextPlan.Stages.Count : Math.Clamp(stageIndex + 1, 1, nextPlan.Stages.Count);
+                    DateTimeOffset? nextRetryUtc = delay > TimeSpan.Zero ? DateTimeOffset.UtcNow + delay : null;
+                    Stage = new VpnStageStatus(
                         previewMode,
                         previewMode != Settings.Values.BridgeMode,
                         inTerminalStay,
@@ -947,182 +1102,29 @@ public sealed class VpnService : IAsyncDisposable
                         nextPlan.Stages.Count,
                         null,
                         nextRetryUtc);
-                    SetState(VpnState.Interrupted, message);
+                    SetState(VpnState.Interrupted, notice);
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("The connection supervisor stopped", ex, isRun: IsLogEnabled);
+            Log("The connection supervisor stopped", exception, isRun: IsLogEnabled);
         }
         finally
         {
-            lock (_attemptGate)
+            lock (AttemptGate)
             {
-                _attemptCts?.Dispose();
-                _attemptCts = null;
+                AttemptCancellation?.Dispose();
+                AttemptCancellation = null;
             }
         }
     }
 
-    private static void LogStageStart(BridgeMode mode, int stepNumber, int totalSteps, TimeSpan? budget)
-    {
-        Log(
-            budget is { } b
-                ? $"Fallback chain step {stepNumber}/{totalSteps}: trying {mode} (time budget {b.TotalSeconds:0}s)"
-                : $"Connection step {stepNumber}/{totalSteps}: trying {mode}",
-            isRun: IsLogEnabled);
-    }
+    #endregion
 
-    private void ClearStaleFailureEnd()
-    {
-        lock (_attemptGate)
-        {
-            if (_pendingEnd == AttemptEnd.Failure)
-            {
-                _pendingEnd = AttemptEnd.None;
-                _pendingReason = null;
-            }
-        }
-    }
+    #region Single Connection Attempt
 
-    private void PermitInfrastructurePath(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        _killSwitch.PermitProgram(path);
-        _firewall.PermitProgram(path);
-    }
-
-    private void PermitAllInfrastructure(Binaries binaries)
-    {
-        foreach (var path in binaries.InfrastructurePaths)
-        {
-            PermitInfrastructurePath(path);
-        }
-    }
-
-    [ShowInUI(Min = 0.5, Max = 600, UnitKey = nameof(Localization.Strings.AdvUnitSeconds), Order = 1)]
-    public static double[] RetryBackoffSeconds = [2, 5, 10, 20, 30];
-
-    [ShowInUI(Min = 0, Max = 60, Order = 2)]
-    public static TimeSpan StageSwitchDelay = TimeSpan.FromSeconds(1);
-
-    [ShowInUI(Min = 1, Max = 120, Order = 3)]
-    public static TimeSpan MinStageRemainingSlice = TimeSpan.FromSeconds(4);
-
-    /// <summary>Standard resilience backoff between retries of the same stage or full chain cycles.</summary>
-    private static TimeSpan BackoffFor(int failures)
-    {
-        var steps = RetryBackoffSeconds;
-        if (steps is not { Length: > 0 })
-        {
-            return TimeSpan.FromSeconds(2);
-        }
-
-        var index = Math.Clamp(failures - 1, 0, steps.Length - 1);
-        return TimeSpan.FromSeconds(Math.Max(0, steps[index]));
-    }
-
-    private CancellationToken BeginAttempt()
-    {
-        lock (_attemptGate)
-        {
-            _attemptHasNetwork = false;
-            _attemptCts?.Dispose();
-            _attemptCts = new CancellationTokenSource();
-
-            // A restart asked for while the previous attempt was being torn down cancelled a token
-            // nobody was listening to any more. Honouring it here keeps it from being lost.
-            if (_pendingEnd != AttemptEnd.None)
-            {
-                _attemptCts.Cancel();
-            }
-
-            return _attemptCts.Token;
-        }
-    }
-
-    private void EndAttempt(AttemptEnd end, string? reason)
-    {
-        CancellationTokenSource? attempt;
-
-        lock (_attemptGate)
-        {
-            if (end >= _pendingEnd)
-            {
-                _pendingEnd = end;
-                _pendingReason = reason;
-            }
-
-            attempt = _attemptCts;
-        }
-
-        try
-        {
-            attempt?.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // The attempt ended in between; BeginAttempt picks the pending end up instead.
-        }
-    }
-
-    private (AttemptEnd End, string? Reason) TakeAttemptEnd()
-    {
-        lock (_attemptGate)
-        {
-            var result = (_pendingEnd, _pendingReason);
-            _pendingEnd = AttemptEnd.None;
-            _pendingReason = null;
-            return result;
-        }
-    }
-
-    private void CancelCurrentAttempt()
-    {
-        CancellationTokenSource? attempt;
-
-        lock (_attemptGate)
-        {
-            attempt = _attemptCts;
-        }
-
-        try
-        {
-            attempt?.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Already gone, which is what was wanted.
-        }
-    }
-
-    private CancellationToken CurrentAttemptToken()
-    {
-        lock (_attemptGate)
-        {
-            try
-            {
-                return _attemptCts?.Token ?? CancellationToken.None;
-            }
-            catch (ObjectDisposedException)
-            {
-                return CancellationToken.None;
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ one attempt
-
-    /// <summary>
-    /// Brings a session up and keeps it running until it stops carrying traffic, in which case it
-    /// throws, or until the attempt is cancelled.
-    /// </summary>
-    private async Task RunSessionAsync(
+    async Task RunSessionAsync(
         SettingsValues options,
         BridgeMode activeMode,
         bool isFallback,
@@ -1136,30 +1138,29 @@ public sealed class VpnService : IAsyncDisposable
         Action<TimeSpan> recordStageElapsed,
         CancellationToken token)
     {
-        _exit = null;
-        _bootstrapProgress = 0;
-        _bootstrapSummary = null;
-        _stage = new VpnStageStatus(activeMode, isFallback, isTerminalStay, stepNumber, totalSteps, null, null);
+        Exit = null;
+        BootstrapProgress = 0;
+        BootstrapSummary = null;
+        Stage = new VpnStageStatus(activeMode, isFallback, isTerminalStay, stepNumber, totalSteps, null, null);
         SetState(VpnState.Preparing, null);
 
         ChildProcessRegistry.KillLeftovers();
 
-        // Resolved per attempt so a tool installed or updated since the last session is used.
-        var binaries = ActiveBinaries = Binaries.Resolve();
+        Binaries binaries = ActiveBinaries = Binaries.Resolve();
         binaries.InfrastructurePathRegistered = PermitInfrastructurePath;
-        foreach (var line in binaries.Describe())
+        foreach (string description in binaries.Describe())
         {
-            Log(line, isRun: IsLogEnabled);
+            Log(description, isRun: IsLogEnabled);
         }
 
-        lock (_firewallGate)
+        lock (FirewallGate)
         {
-            _firewall.Apply(Settings.Values.InternetLists, binaries);
+            Firewall.Apply(Settings.Values.InternetLists, binaries);
         }
-        var tunnel = TunnelListPaths(options, binaries);
+
+        TunnelPaths tunnel = TunnelListPaths(options, binaries);
         Log(ProgramListRules.Describe("Tunnel lists", options.TunnelLists), isRun: IsLogEnabled);
-
-        foreach (var path in tunnel.Paths)
+        foreach (string path in tunnel.Paths)
         {
             Log($"    {path}", isRun: IsLogEnabled);
         }
@@ -1169,13 +1170,12 @@ public sealed class VpnService : IAsyncDisposable
 
         await WaitForNetworkAsync(token).ConfigureAwait(false);
 
-        // Measure only active bridge/network time (excluding inter-attempt backoff, teardown, and offline waits).
         DateTimeOffset? stepDeadlineUtc = null;
         TimeSpan? remainingBudget = null;
         if (stageBudget is { } budget)
         {
             logStageStartOnce();
-            var remaining = budget - priorStageElapsed;
+            TimeSpan remaining = budget - priorStageElapsed;
             if (remaining <= TimeSpan.FromSeconds(1))
             {
                 throw new StageBudgetExpiredException($"Step time budget ({budget.TotalSeconds:0}s) for {activeMode} expired.");
@@ -1185,84 +1185,83 @@ public sealed class VpnService : IAsyncDisposable
             stepDeadlineUtc = DateTimeOffset.UtcNow + remaining;
         }
 
-        _stage = new VpnStageStatus(activeMode, isFallback, isTerminalStay, stepNumber, totalSteps, stepDeadlineUtc, null);
+        Stage = new VpnStageStatus(activeMode, isFallback, isTerminalStay, stepNumber, totalSteps, stepDeadlineUtc, null);
 
-        var torRunner = new TorRunner(_torJob);
-        _tor = torRunner;
+        var torRunner = new TorRunner(TorJob);
+        ActiveTor = torRunner;
         torRunner.BootstrapChanged += OnBootstrapChanged;
         torRunner.Exited += code => OnTorExited(torRunner, token, code);
-        // Both need the real executables a launcher on PATH starts, not just the launcher itself.
-        torRunner.ProcessStarted = async pid =>
+        torRunner.ProcessStarted = async processId =>
         {
             PermitAllInfrastructure(binaries);
-            var prevCts = Interlocked.Exchange(ref _infrastructureCts, CancellationTokenSource.CreateLinkedTokenSource(token));
-            var prevTask = Interlocked.Exchange(ref InfrastructureTask, null);
-            if (prevCts is not null)
+            CancellationTokenSource? previousCancellation = Interlocked.Exchange(
+                ref InfrastructureCancellation,
+                CancellationTokenSource.CreateLinkedTokenSource(token));
+            Task? previousTask = Interlocked.Exchange(ref InfrastructureTask, null);
+            if (previousCancellation is not null)
             {
-                try { await prevCts.CancelAsync().ConfigureAwait(false); } catch { }
-                if (prevTask is not null)
+                try { await previousCancellation.CancelAsync().ConfigureAwait(false); } catch { }
+                if (previousTask is not null)
                 {
-                    await ObserveAsync(prevTask).ConfigureAwait(false);
+                    await ObserveAsync(previousTask).ConfigureAwait(false);
                 }
-                prevCts.Dispose();
+
+                previousCancellation.Dispose();
             }
 
-            var currentCts = _infrastructureCts;
-            if (currentCts is not null)
+            CancellationTokenSource? currentCancellation = InfrastructureCancellation;
+            if (currentCancellation is not null)
             {
                 InfrastructureTask = RunSafelyAsync(
-                    inner => DiscoverInfrastructureAsync(binaries, pid, inner),
-                    currentCts.Token,
+                    inner => DiscoverInfrastructureAsync(binaries, processId, inner),
+                    currentCancellation.Token,
                     operationName: nameof(DiscoverInfrastructureAsync));
             }
         };
 
-        SessionEndpoints endpoints;
         SetState(VpnState.Bootstrapping, null);
-        var effectiveFallbackAttempt = isFallback ? Math.Max(1, stageRetries) : stageRetries;
+        int effectiveFallbackAttempt = isFallback ? Math.Max(1, stageRetries) : stageRetries;
 
-        // Allow local tor.exe startup + PATH fallback enough headroom to open ControlPort even when
-        // a bridge stage's network budget is tight (e.g. 25s Custom budget vs 30s ControlPortTimeout).
-        using (var localStartupCts = CancellationTokenSource.CreateLinkedTokenSource(token))
+        using (CancellationTokenSource localStartupCancellation = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            if (remainingBudget is { } rw)
+            if (remainingBudget is { } remainingWindow)
             {
-                var startupFloor = TorRunner.ControlPortTimeout + TimeSpan.FromSeconds(10);
-                localStartupCts.CancelAfter(rw > startupFloor ? rw : startupFloor);
+                TimeSpan startupFloor = TorRunner.ControlPortTimeout + TimeSpan.FromSeconds(LocalStartupHeadroomSeconds);
+                localStartupCancellation.CancelAfter(remainingWindow > startupFloor ? remainingWindow : startupFloor);
             }
 
-            var preStartWatch = Stopwatch.StartNew();
+            Stopwatch preStartStopwatch = Stopwatch.StartNew();
             try
             {
                 await torRunner.StartAsync(
                     options,
                     binaries,
-                    localStartupCts.Token,
+                    localStartupCancellation.Token,
                     fallbackAttempt: effectiveFallbackAttempt,
                     explicitMode: activeMode,
                     dohLookupBudget: remainingBudget).ConfigureAwait(false);
             }
             catch (BridgeDnsResolutionException)
             {
-                recordStageElapsed(preStartWatch.Elapsed);
+                recordStageElapsed(preStartStopwatch.Elapsed);
                 throw;
             }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested && localStartupCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && localStartupCancellation.IsCancellationRequested)
             {
                 throw new TimeoutException($"Starting local Tor process for {activeMode} timed out.");
             }
         }
 
-        _torControlConnectedDuringAttempt = torRunner.ControlPortAuthenticated;
+        TorControlConnectedDuringAttempt = torRunner.ControlPortAuthenticated;
         PermitAllInfrastructure(binaries);
 
-        var bootstrapWatch = Stopwatch.StartNew();
-        using (var connectBudgetCts = CancellationTokenSource.CreateLinkedTokenSource(token))
+        Stopwatch bootstrapStopwatch = Stopwatch.StartNew();
+        using (CancellationTokenSource connectBudgetCancellation = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
             if (remainingBudget is { } connectWindow)
             {
-                connectBudgetCts.CancelAfter(connectWindow);
-                _stage = new VpnStageStatus(
+                connectBudgetCancellation.CancelAfter(connectWindow);
+                Stage = new VpnStageStatus(
                     activeMode,
                     isFallback,
                     isTerminalStay,
@@ -1275,44 +1274,42 @@ public sealed class VpnService : IAsyncDisposable
 
             try
             {
-                await WaitForBootstrapAsync(torRunner, connectBudgetCts.Token).ConfigureAwait(false);
+                await WaitForBootstrapAsync(torRunner, connectBudgetCancellation.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested && connectBudgetCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && connectBudgetCancellation.IsCancellationRequested)
             {
                 throw new TimeoutException(
-                    $"Connecting via {activeMode} exceeded its {stageBudget?.TotalSeconds:0}s step time limit (stuck at {_bootstrapProgress}%).");
+                    $"Connecting via {activeMode} exceeded its {stageBudget?.TotalSeconds:0}s step time limit (stuck at {BootstrapProgress}%).");
             }
             finally
             {
-                recordStageElapsed(bootstrapWatch.Elapsed);
+                recordStageElapsed(bootstrapStopwatch.Elapsed);
             }
         }
 
-        _torBootstrappedDuringAttempt = true;
+        TorBootstrappedDuringAttempt = true;
         Log($"Tor finished bootstrapping via {activeMode}", isRun: IsLogEnabled);
 
-        endpoints = torRunner.Endpoints
+        SessionEndpoints endpoints = torRunner.Endpoints
             ?? throw new InvalidOperationException("Tor started without resolving its ports.");
 
-        if (torRunner.ProcessId is int activeTorPid)
+        if (torRunner.ProcessId is int activeTorProcessId)
         {
-            _ = binaries.DiscoverProcessImages(activeTorPid, _torJob);
+            _ = binaries.DiscoverProcessImages(activeTorProcessId, TorJob);
         }
 
         SetState(VpnState.EstablishingTunnel, null);
 
-        // Read the machine's resolvers and physical route before the TUN takes over, otherwise the
-        // answer is the tunnel's own address.
-        var excludedTunnels = GetActiveTunnelNames();
-        var upstreamDns = NetworkProbe.GetUpstreamDnsServers(options.TunInterfaceName, excludedTunnels);
-        var defaultInterface = NetworkProbe.GetDefaultInterfaceName(options.TunInterfaceName, excludedTunnels);
+        IReadOnlySet<string> excludedTunnels = GetActiveTunnelNames();
+        IReadOnlyList<string> upstreamDns = NetworkProbe.GetUpstreamDnsServers(options.TunInterfaceName, excludedTunnels);
+        string? defaultInterface = NetworkProbe.GetDefaultInterfaceName(options.TunInterfaceName, excludedTunnels);
         Log(
             $"Upstream DNS: [{string.Join(", ", upstreamDns)}] -> DoH direct={EncryptedDns.SelectDirectResolver(upstreamDns)}, " +
             $"tor={EncryptedDns.SelectTorResolver(upstreamDns)}",
             isRun: IsLogEnabled);
         Log($"Default interface before the tunnel: {defaultInterface ?? "unknown"}", isRun: IsLogEnabled);
 
-        var singBoxRunner = new SingBoxRunner(_singBoxJob)
+        var singBoxRunner = new SingBoxRunner(SingBoxJob)
         {
             BinariesUpdated = updated =>
             {
@@ -1320,51 +1317,48 @@ public sealed class VpnService : IAsyncDisposable
                 PermitAllInfrastructure(updated);
             }
         };
-        _singBox = singBoxRunner;
+        ActiveSingBox = singBoxRunner;
         singBoxRunner.Exited += code => OnSingBoxExited(singBoxRunner, token, code);
         await singBoxRunner.StartAsync(options, binaries, endpoints, upstreamDns, defaultInterface, token).ConfigureAwait(false);
 
-        var activeTunName = _singBox.ActiveInterfaceName ?? options.TunInterfaceName;
-        lock (_tunnelNamesGate)
+        string activeTunnelName = ActiveSingBox.ActiveInterfaceName ?? options.TunInterfaceName;
+        lock (TunnelNamesGate)
         {
-            _knownTunnelNames.Add(activeTunName);
-            foreach (var n in _singBox.SessionInterfaceNames)
+            KnownTunnelNames.Add(activeTunnelName);
+            foreach (string name in ActiveSingBox.SessionInterfaceNames)
             {
-                _knownTunnelNames.Add(n);
+                KnownTunnelNames.Add(name);
             }
         }
 
-        // Let traffic out again, but only through the tunnel adapter.
-        if (_killSwitch.IsArmed)
+        if (KillSwitch.IsArmed)
         {
-            var index = NetworkProbe.GetInterfaceIndex(activeTunName);
-            if (index is null)
+            int? interfaceIndex = NetworkProbe.GetInterfaceIndex(activeTunnelName);
+            if (interfaceIndex is null)
             {
                 throw new InvalidOperationException(
-                    $"The tunnel adapter {activeTunName} has no interface index, so the kill switch " +
-                    "cannot be opened for it. Traffic would stay blocked.");
+                    $"The tunnel adapter {activeTunnelName} has no interface index, so the kill switch cannot be opened for it.");
             }
 
-            if (!_killSwitch.OpenTunnel(index.Value)) throw new IOException("Opening the tunnel permission failed; traffic remains blocked.");
+            if (!KillSwitch.OpenTunnel(interfaceIndex.Value))
+            {
+                throw new IOException("Opening the tunnel permission failed; traffic remains blocked.");
+            }
         }
 
         token.ThrowIfCancellationRequested();
 
-        _connectedDuringAttempt = true;
-        _consecutiveFailures = 0;
-        _stage = new VpnStageStatus(activeMode, isFallback, isTerminalStay, stepNumber, totalSteps, null, null);
+        ConnectedDuringAttempt = true;
+        ConsecutiveFailures = 0;
+        Stage = new VpnStageStatus(activeMode, isFallback, isTerminalStay, stepNumber, totalSteps, null, null);
         SetState(VpnState.Connected, null);
 
         StartStatsLoop(token);
-        _verificationTask = RunSafelyAsync(
-            inner => VerifyTunnelAsync(endpoints, inner),
+        VerificationTask = RunSafelyAsync(
+            inner => VerifyTunnelAsync(inner),
             token,
             operationName: nameof(VerifyTunnelAsync));
-
-        // Now that there is a connection, the bridge list can be refreshed from inside it. It
-        // is never fetched before this point, because doing so would name the Tor Project on an
-        // unprotected connection, which is what a bridge exists to avoid.
-        _bridgeRefreshTask = RunSafelyAsync(
+        BridgeRefreshTask = RunSafelyAsync(
             inner => BridgeProvider.RefreshThroughTorAsync(options, endpoints.SocksPort, inner),
             token,
             operationName: nameof(BridgeProvider.RefreshThroughTorAsync));
@@ -1372,632 +1366,315 @@ public sealed class VpnService : IAsyncDisposable
         await MonitorHealthAsync(token).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Waits for Tor to finish bootstrapping, and gives up on an attempt that has stopped moving so
-    /// the supervisor can start a fresh one.
-    ///
-    /// A bridge that fails is retried on Tor's own schedule, which is far slower than a person
-    /// waiting at a low percentage. A fresh Tor tries every bridge again straight away.
-    /// </summary>
-    private async Task WaitForBootstrapAsync(TorRunner tor, CancellationToken token)
+    async Task WaitForBootstrapAsync(TorRunner torRunner, CancellationToken token)
     {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
-
-        var bootstrap = tor.WaitForBootstrapAsync(linked.Token);
-        var watchdog = WatchForStallAsync(tor, linked.Token);
-        Task? first = null;
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task bootstrapTask = torRunner.WaitForBootstrapAsync(linked.Token);
+        Task watchdogTask = WatchForStallAsync(torRunner, linked.Token);
+        Task? firstCompleted = null;
 
         try
         {
-            first = await Task.WhenAny(bootstrap, watchdog).ConfigureAwait(false);
-            await first.ConfigureAwait(false);
+            firstCompleted = await Task.WhenAny(bootstrapTask, watchdogTask).ConfigureAwait(false);
+            await firstCompleted.ConfigureAwait(false);
         }
         finally
         {
             await linked.CancelAsync().ConfigureAwait(false);
-
-            // The one that finished first has already been awaited above; the other is only
-            // unwinding from the cancellation and is awaited so its outcome is not left unobserved.
-            await ObserveAsync(first == bootstrap ? watchdog : bootstrap).ConfigureAwait(false);
+            await ObserveAsync(firstCompleted == bootstrapTask ? watchdogTask : bootstrapTask).ConfigureAwait(false);
         }
     }
 
-    /// <summary>
-    /// Throws when, with a network up, Tor has neither advanced its bootstrap nor read any data for
-    /// longer than its transport normally needs.
-    ///
-    /// Both are judged together because either alone misleads. The percentage can stand still for a
-    /// long time while a consensus downloads over a slow bridge, and the byte counter stays at zero
-    /// while snowflake is still finding a peer. Only when both have been still for the whole
-    /// allowance is the attempt really going nowhere.
-    /// </summary>
-    [ShowInUI(Min = 1, Max = 60, Order = 5)]
-    public static TimeSpan StallPollInterval = TimeSpan.FromSeconds(5);
-
-    private async Task WatchForStallAsync(TorRunner tor, CancellationToken token)
+    async Task WatchForStallAsync(TorRunner torRunner, CancellationToken token)
     {
-        var allowance = StallAllowance(tor.BridgeLines);
-        var lastProgress = _bootstrapProgress;
-        var lastRead = -1L;
-        var stillSince = DateTime.UtcNow;
+        TimeSpan allowance = StallAllowance(torRunner.BridgeLines);
+        int lastProgress = BootstrapProgress;
+        long lastReadBytes = -1L;
+        DateTime stillSince = DateTime.UtcNow;
 
         while (true)
         {
             await Task.Delay(StallPollInterval, token).ConfigureAwait(false);
 
-            var progress = _bootstrapProgress;
-            var read = await ReadBytesReceivedAsync(tor, token).ConfigureAwait(false);
+            int currentProgress = BootstrapProgress;
+            long readBytes = await ReadBytesReceivedAsync(torRunner, token).ConfigureAwait(false);
 
-            if (read >= 0 && lastRead < 0)
+            if (readBytes >= 0 && lastReadBytes < 0)
             {
-                // The first reading is only where counting starts from.
-                lastRead = read;
+                lastReadBytes = readBytes;
             }
 
-            var moved = progress != lastProgress ||
-                        (read >= 0 && read - lastRead >= StallByteThreshold);
+            bool moved = currentProgress != lastProgress ||
+                         (readBytes >= 0 && readBytes - lastReadBytes >= StallByteThreshold);
 
             if (moved)
             {
-                lastProgress = progress;
-                lastRead = Math.Max(lastRead, read);
+                lastProgress = currentProgress;
+                lastReadBytes = Math.Max(lastReadBytes, readBytes);
                 stillSince = DateTime.UtcNow;
                 continue;
             }
 
-            // Without a network there is nothing to judge. The network watcher starts the attempt
-            // over when one appears.
-            if (!_network.HasUsableNetwork)
+            if (!Network.HasUsableNetwork)
             {
                 stillSince = DateTime.UtcNow;
                 continue;
             }
 
-            var still = DateTime.UtcNow - stillSince;
-
-            if (still >= allowance)
+            TimeSpan stillDuration = DateTime.UtcNow - stillSince;
+            if (stillDuration >= allowance)
             {
                 throw new TimeoutException(
-                    $"Tor made no progress for {still.TotalSeconds:0} seconds, stuck at {progress}%.");
+                    $"Tor made no progress for {stillDuration.TotalSeconds:0} seconds, stuck at {currentProgress}%.");
             }
         }
     }
 
-    /// <summary>A few kilobytes: less than that can be a handshake that went nowhere.</summary>
-    [ShowInUI(Min = 128, Max = 1048576, UnitKey = nameof(Localization.Strings.AdvUnitBytes), Order = 6)]
-    public static long StallByteThreshold = 2048;
-
-    [ShowInUI(Min = 5, Max = 600, Order = 7)]
-    public static TimeSpan DefaultStallAllowance = TimeSpan.FromSeconds(30);
-
-    [ShowInUI(Min = 5, Max = 600, Order = 8)]
-    public static TimeSpan MeekStallAllowance = TimeSpan.FromSeconds(45);
-
-    [ShowInUI(Min = 10, Max = 600, Order = 9)]
-    public static TimeSpan SnowflakeStallAllowance = TimeSpan.FromSeconds(90);
-
-    /// <summary>
-    /// How long an attempt may stand still before it is started over. Snowflake has to find a
-    /// volunteer peer through its broker before Tor sees any data, which can take a while; meek goes
-    /// through a content delivery network and is quicker; a relay or an obfs4 bridge either answers
-    /// within seconds or not at all.
-    /// </summary>
-    public static TimeSpan StallAllowance(IReadOnlyList<string> lines)
-    {
-        if (lines.Any(static line => BridgeProvider.StripBridgeDirective(line).StartsWith("snowflake", StringComparison.OrdinalIgnoreCase)))
-        {
-            return SnowflakeStallAllowance;
-        }
-
-        if (lines.Any(static line => BridgeProvider.StripBridgeDirective(line).StartsWith("meek", StringComparison.OrdinalIgnoreCase)))
-        {
-            return MeekStallAllowance;
-        }
-
-        return DefaultStallAllowance;
-    }
-
-    /// <summary>Bytes Tor has read so far, or -1 while that cannot be asked yet.</summary>
-    private static async Task<long> ReadBytesReceivedAsync(TorRunner tor, CancellationToken token)
-    {
-        var control = tor.Control;
-        if (control is not { IsConnected: true })
-        {
-            return -1;
-        }
-
-        var value = await control.GetInfoAsync("traffic/read", token).ConfigureAwait(false);
-
-        return long.TryParse(value, System.Globalization.NumberStyles.Integer,
-            System.Globalization.CultureInfo.InvariantCulture, out var bytes)
-            ? bytes
-            : -1;
-    }
-
-    private static async Task ObserveAsync(Task task)
-    {
-        try
-        {
-            await task.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            // Cancelled on purpose.
-        }
-        catch (Exception ex)
-        {
-            Log($"A task that was no longer needed ended with {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
-        }
-    }
-
-    /// <summary>
-    /// Holds the attempt until a network is up.
-    ///
-    /// Starting Tor with no network only produces failures that Tor then takes its time to retry,
-    /// which is how a session started with the Wi-Fi off stayed stuck after the Wi-Fi came up. The
-    /// network watcher starts the attempt over the moment a network settles; the poll here is only a
-    /// backstop in case that event never arrives.
-    /// </summary>
-    [ShowInUI(Min = 1, Max = 60, Order = 10)]
-    public static TimeSpan NetworkWaitPollInterval = TimeSpan.FromSeconds(5);
-
-    private async Task WaitForNetworkAsync(CancellationToken token)
+    async Task WaitForNetworkAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
 
-        if (_network.HasUsableNetwork)
+        if (Network.HasUsableNetwork)
         {
-            _attemptHasNetwork = true;
+            AttemptHasNetwork = true;
             return;
         }
 
         Log("No network is up; waiting for one before starting Tor", isRun: IsLogEnabled);
         SetState(VpnState.WaitingForNetwork, null);
 
-        while (!_network.HasUsableNetwork)
+        while (!Network.HasUsableNetwork)
         {
             await Task.Delay(NetworkWaitPollInterval, token).ConfigureAwait(false);
         }
 
-        _attemptHasNetwork = true;
+        AttemptHasNetwork = true;
         Log("A network is up", isRun: IsLogEnabled);
         SetState(VpnState.Preparing, null);
     }
 
-    /// <summary>
-    /// Starts the session over whenever the real network settles into a different shape: a network
-    /// arriving, leaving, or coming back after a drop. Whatever Tor had open on the old one is gone
-    /// either way, and a fresh start reaches the bridges immediately instead of on Tor's retry
-    /// schedule.
-    /// </summary>
-    private void OnNetworkChanged(bool usable, bool lost)
-    {
-        if (!_wantConnected)
-        {
-            return;
-        }
-
-        // A network that only arrived, while the attempt has already found it and started Tor on
-        // it, needs nothing more. On 14.09.2026 the Wi-Fi reconnected by itself, the attempt saw it
-        // on its next check and started Tor, and five seconds later the watcher's report of that same
-        // arrival killed the new Tor before its control connection existed.
-        if (usable && !lost && _attemptHasNetwork)
-        {
-            Log("The network arrived; the current attempt is already using it", isRun: IsLogEnabled);
-            return;
-        }
-
-        EndAttempt(AttemptEnd.Restart, usable ? "The network changed." : "The network went away.");
-    }
-
-    /// <summary>
-    /// Puts the block on when the setting asks for it, and takes a block that is no longer wanted
-    /// back off. Checked at the start of every attempt, so changing the setting takes effect the next
-    /// time the session starts over.
-    /// </summary>
-    private void ApplyKillSwitchSetting(Binaries binaries, TunnelPaths tunnel, SettingsValues? options = null)
-    {
-        if ((options ?? Settings.Values).KillSwitch)
-        {
-            // The block goes on before Tor even starts. Everything that belongs to Tor is cut off
-            // from here until the tunnel is up, and stays cut off if it later drops: with the black
-            // list that is every program except the listed ones, with the white list only the
-            // listed ones. A block already in place for different lists is rebuilt.
-            if (!_killSwitch.Arm(KillSwitchGuard.BuildPermitList(binaries, tunnel.Bypass), tunnel.KeepToTunnel))
-            {
-                throw new IOException("The requested traffic protection could not be installed.");
-            }
-
-            SyncConnectivityGuard();
-            return;
-        }
-
-        if (_killSwitch.IsArmed)
-        {
-            Log("The kill switch setting is off; removing the block", isRun: IsLogEnabled);
-            _killSwitch.Disarm();
-        }
-
-        SyncConnectivityGuard();
-    }
-
-    private void SyncConnectivityGuard()
-    {
-        if (_wantConnected || _killSwitch.IsArmed)
-        {
-            _connectivityGuard.Engage();
-        }
-        else
-        {
-            _connectivityGuard.Release();
-        }
-    }
-
-    /// <summary>The tunnel list in force, as each enforcing part needs it.</summary>
-    /// <param name="Paths">Every spelling of the listed programs, for the routing rules.</param>
-    /// <param name="Bypass">The programs the kill switch has to let out directly: the black list.</param>
-    /// <param name="KeepToTunnel">
-    /// The programs the kill switch keeps to the tunnel instead of blocking everything: the white
-    /// list. Null when every program belongs to the tunnel.
-    /// </param>
-    private sealed record TunnelPaths(
-        IReadOnlyList<string> Paths,
-        IReadOnlyList<string> Bypass,
-        IReadOnlyList<string>? KeepToTunnel);
-
-    private static TunnelPaths TunnelListPaths(SettingsValues settings, Binaries binaries)
-    {
-        var policy = new NetworkPolicy(settings, binaries);
-        return new(policy.TunnelPaths, policy.DirectPaths, policy.TunnelOnlyPaths);
-    }
-
-    [ShowInUI(Min = 1, Max = 60, Order = 21)]
-    public static TimeSpan DiscoveryFastWindow = TimeSpan.FromSeconds(5);
-
-    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 50, Max = 5000, Order = 22)]
-    public static TimeSpan DiscoveryFastPollInterval = TimeSpan.FromMilliseconds(200);
-
-    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 200, Max = 10000, Order = 23)]
-    public static TimeSpan DiscoverySlowPollInterval = TimeSpan.FromMilliseconds(1000);
-
-    /// <summary>Discovers launcher children once and publishes the same exact images to every consumer.</summary>
-    /// <param name="binaries">The authority associated with this session's verified tools.</param>
-    /// <param name="rootProcessId">The process started in this session's Windows job.</param>
-    /// <param name="cancellationToken">Cancellation of this connection attempt.</param>
-    /// <returns>Completion after launcher children have had time to register.</returns>
     async Task DiscoverInfrastructureAsync(Binaries binaries, int rootProcessId, CancellationToken cancellationToken)
     {
-        var timer = Stopwatch.StartNew();
+        Stopwatch stopwatch = Stopwatch.StartNew();
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            _ = binaries.DiscoverProcessImages(rootProcessId, _torJob);
-            foreach (var path in ProcessTree.GetImagePaths(rootProcessId, _torJob.Contains))
+            IReadOnlyList<string> snapshot = ProcessTree.GetImagePaths(rootProcessId, TorJob.Contains);
+            _ = binaries.DiscoverProcessImages(snapshot);
+            foreach (string imagePath in snapshot)
             {
-                PermitInfrastructurePath(path);
+                PermitInfrastructurePath(imagePath);
             }
-            await Task.Delay(timer.Elapsed < DiscoveryFastWindow ? DiscoveryFastPollInterval : DiscoverySlowPollInterval, cancellationToken).ConfigureAwait(false);
+
+            await Task.Delay(
+                stopwatch.Elapsed < DiscoveryFastWindow ? DiscoveryFastPollInterval : DiscoverySlowPollInterval,
+                cancellationToken).ConfigureAwait(false);
         }
     }
 
-    /// <summary>
-    /// Watches a live session and returns control to the supervisor, by throwing, the moment it
-    /// stops carrying traffic.
-    ///
-    /// Without this the application reported Connected for as long as it was left alone. On one run
-    /// the underlying network went away four minutes after connecting; Tor could no longer reach a
-    /// single relay, and the session sat there showing green for four hours and forty minutes while
-    /// nothing worked. Tor knows whether it has a usable circuit, so it is asked.
-    /// </summary>
-    [ShowInUI(Min = 2, Max = 300, Order = 11)]
-    public static TimeSpan HealthCheckInterval = TimeSpan.FromSeconds(15);
-
-    private async Task MonitorHealthAsync(CancellationToken cancellationToken)
+    async Task MonitorHealthAsync(CancellationToken cancellationToken)
     {
-        var consecutiveFailures = 0;
+        int consecutiveCheckFailures = 0;
 
         while (true)
         {
             await Task.Delay(HealthCheckInterval, cancellationToken).ConfigureAwait(false);
 
-            // Asking Tor is not enough on its own. When the machine loses its address the adapter
-            // stays up, Tor keeps reporting an established circuit from the ones it already had, and
-            // the session sits there green while nothing reaches the network. sing-box notices
-            // immediately, because every connection it tries to open has nowhere to go, so its
-            // complaint is counted and treated as the failure it is.
-            var routeFailures = _singBox?.TakeRouteFailures() ?? 0;
-
+            int routeFailures = ActiveSingBox?.TakeRouteFailures() ?? 0;
             if (routeFailures >= RouteFailuresBeforeGivingUp)
             {
                 throw new InvalidOperationException(
-                    $"The tunnel has no way out to the network ({routeFailures} failed connection(s) " +
-                    "in the last fifteen seconds).");
+                    $"The tunnel has no way out to the network ({routeFailures} failed connection(s) in the last health window).");
             }
 
-            var control = _tor?.Control;
-
-            var healthy = control is { IsConnected: true } &&
-                          await control.GetInfoAsync("status/circuit-established", cancellationToken)
-                              .ConfigureAwait(false) == "1";
+            TorControlClient? control = ActiveTor?.Control;
+            bool healthy = control is { IsConnected: true } &&
+                           await control.IsCircuitEstablishedAsync(cancellationToken).ConfigureAwait(false);
 
             if (healthy)
             {
-                if (consecutiveFailures > 0)
+                if (consecutiveCheckFailures > 0)
                 {
                     Log("Tor has a usable circuit again", isRun: IsLogEnabled);
                 }
 
-                consecutiveFailures = 0;
+                consecutiveCheckFailures = 0;
                 continue;
             }
 
-            consecutiveFailures++;
-            Log($"Tor reports no usable circuit ({consecutiveFailures} check(s) in a row)", isRun: IsLogEnabled);
+            consecutiveCheckFailures++;
+            Log($"Tor reports no usable circuit ({consecutiveCheckFailures} check(s) in a row)", isRun: IsLogEnabled);
 
-            if (consecutiveFailures >= HealthFailuresBeforeGivingUp)
+            if (consecutiveCheckFailures >= HealthFailuresBeforeGivingUp)
             {
                 throw new InvalidOperationException("The connection stopped carrying traffic.");
             }
         }
     }
 
-    /// <summary>Three checks fifteen seconds apart, so a brief hiccup is not treated as a failure.</summary>
-    [ShowInUI(Min = 1, Max = 50, Order = 12)]
-    public static int HealthFailuresBeforeGivingUp = 3;
-
-    /// <summary>
-    /// A single relay that cannot be reached is normal and produces one of these. A machine with no
-    /// route produces hundreds a minute, so the line between the two is not a fine one.
-    /// </summary>
-    [ShowInUI(Min = 1, Max = 500, Order = 13)]
-    public static int RouteFailuresBeforeGivingUp = 10;
-
-    /// <summary>
-    /// Confirms that traffic really is flowing through the tunnel, and explains it when it is not.
-    ///
-    /// Two requests are made. The first goes to Tor's SOCKS port directly, which does not touch the
-    /// tunnel; the second goes out with no proxy at all, so it travels the machine's default route
-    /// and therefore the tunnel. If the first succeeds and the second does not, Tor is fine and
-    /// something below routing is dropping the tunnel's packets, which in practice is another VPN
-    /// client's kill switch.
-    /// </summary>
-    private async Task VerifyTunnelAsync(SessionEndpoints endpoints, CancellationToken cancellationToken)
+    async Task VerifyTunnelAsync(CancellationToken cancellationToken)
     {
+        Stopwatch stopwatch = Stopwatch.StartNew();
         try
         {
             await RefreshExitInfoAsync(cancellationToken).ConfigureAwait(false);
             await RefreshEntryInfoAsync(cancellationToken).ConfigureAwait(false);
 
-            // In Tunnel Whitelist mode, this host process itself routes via direct-out rather than
-            // tor-out, so Tor SOCKS reachability (_exit != null) is the authoritative tunnel check.
             if (Settings.Values.TunnelLists.Mode == ProgramListMode.Whitelist)
             {
-                if (_exit is not null)
+                if (Exit is not null)
                 {
                     Log("Verified: Tor SOCKS exit confirmed for tunnel whitelist session", isRun: IsLogEnabled);
                     return;
                 }
 
-                SetConnectedMessage(TunnelUnverifiedMessage, cancellationToken);
+                SetConnectedNotice(new VpnNotice(VpnNoticeKind.TunnelUnverified), cancellationToken);
                 return;
             }
 
-            var throughTunnel = await ReachableWithoutProxyAsync(cancellationToken).ConfigureAwait(false);
-            if (throughTunnel)
+            bool reachableThroughTunnel = await ReachableWithoutProxyAsync(cancellationToken).ConfigureAwait(false);
+            if (reachableThroughTunnel)
             {
                 Log("Verified: traffic with no proxy configured reaches the internet through the tunnel", isRun: IsLogEnabled);
                 return;
             }
 
-            if (_exit is null)
+            if (Exit is null)
             {
                 Log("Neither the direct path nor Tor's SOCKS port could reach the internet yet", isRun: IsLogEnabled);
-                SetConnectedMessage(TunnelUnverifiedMessage, cancellationToken);
+                SetConnectedNotice(new VpnNotice(VpnNoticeKind.TunnelUnverified), cancellationToken);
                 return;
             }
 
-            // Tor works, the tunnel does not: something is filtering below the routing layer.
-            var cause = ConflictDetector.DescribeLikelyCause(
-                _singBox?.ActiveInterfaceName ?? Settings.Values.TunInterfaceName,
+            VpnNotice? diagnosis = ConflictDetector.Diagnose(
+                ActiveSingBox?.ActiveInterfaceName ?? Settings.Values.TunInterfaceName,
                 GetActiveTunnelNames());
 
             Log("Tor is reachable through its SOCKS port, but traffic sent through the tunnel is not getting out.", isRun: IsLogEnabled);
-            if (cause is not null)
+            if (diagnosis is not null)
             {
-                Log(cause, isRun: IsLogEnabled);
+                Log(diagnosis.FormatTechnical(), isRun: IsLogEnabled);
             }
 
-            SetConnectedMessage(cause ?? TunnelBlockedMessage, cancellationToken);
+            SetConnectedNotice(diagnosis ?? new VpnNotice(VpnNoticeKind.TunnelBlockedUnknown), cancellationToken);
         }
         catch (OperationCanceledException)
         {
-            // The session ended while verifying.
+            // Session ended while verifying.
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Verifying the tunnel failed", ex, isRun: IsLogEnabled);
+            Log("Verifying the tunnel failed", exception, isRun: IsLogEnabled);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            Log($"VpnService.VerifyTunnelAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
         }
     }
 
-    /// <summary>
-    /// Attaches a warning to the Connected state, unless the session has already moved on. The
-    /// verification runs in the background, and reporting Connected over a session that is being
-    /// torn down would put a green light on a tunnel that no longer exists.
-    /// </summary>
-    private void SetConnectedMessage(string message, CancellationToken cancellationToken)
+    static async Task<bool> ReachableWithoutProxyAsync(CancellationToken cancellationToken)
     {
-        if (cancellationToken.IsCancellationRequested)
+        string[] probeUrls = TunnelProbeUrls is { Length: > 0 } configured
+            ? configured
+            : [$"https://{EncryptedDns.PrimaryQuad9Ipv4}/"];
+        int attempts = Math.Max(1, TunnelProbeAttempts);
+        int attemptIndex = 0;
+
+        TimeSpan totalTimeout = TimeSpan.FromMilliseconds(
+            (TunnelProbeRequestTimeout.TotalMilliseconds + TunnelProbeRetryDelay.TotalMilliseconds) * attempts + 5000);
+
+        try
         {
-            return;
-        }
-
-        lock (_stateGate)
-        {
-            if (cancellationToken.IsCancellationRequested || State != VpnState.Connected)
-            {
-                return;
-            }
-
-            State = VpnState.Connected;
-            _message = message;
-        }
-
-        RaiseStatus();
-        Log($"State: Connected ({message})", isRun: IsLogEnabled);
-    }
-
-    private const string TunnelUnverifiedMessage =
-        "The tunnel is up but nothing has been able to reach the internet through it yet.";
-
-    private const string TunnelBlockedMessage =
-        "Tor is working, but traffic sent through the tunnel is being dropped before it leaves the machine. " +
-        "Another security product is filtering it.";
-
-    [ShowInUI(Order = 14)]
-    public static string[] TunnelProbeUrls = ["https://9.9.9.9/", "https://1.1.1.1/"];
-
-    [ShowInUI(Min = 1, Max = 10, Order = 15)]
-    public static int TunnelProbeAttempts = 3;
-
-    [ShowInUI(Min = 2, Max = 120, Order = 16)]
-    public static TimeSpan TunnelProbeConnectTimeout = TimeSpan.FromSeconds(15);
-
-    [ShowInUI(Min = 3, Max = 180, Order = 17)]
-    public static TimeSpan TunnelProbeRequestTimeout = TimeSpan.FromSeconds(30);
-
-    [ShowInUI(Min = 0.5, Max = 60, Order = 18)]
-    public static TimeSpan TunnelProbeRetryDelay = TimeSpan.FromSeconds(4);
-
-    private static async Task<bool> ReachableWithoutProxyAsync(CancellationToken cancellationToken)
-    {
-        // Addressed by IP so a broken resolver cannot be mistaken for a blocked tunnel. Quad9
-        // (9.9.9.9) and Cloudflare (1.1.1.1) both answer TLS by numeric IP from Tor exits.
-        var probeUrls = TunnelProbeUrls is { Length: > 0 } configured ? configured : [$"https://{EncryptedDns.PrimaryQuad9Ipv4}/"];
-        var attempts = Math.Max(1, TunnelProbeAttempts);
-        for (var attempt = 0; attempt < attempts; attempt++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var url = probeUrls[attempt % probeUrls.Length];
-
-            try
-            {
-                using var handler = new SocketsHttpHandler
+            return await ExecuteResilientlyAsync(
+                async token =>
                 {
-                    UseProxy = false,
-                    AllowAutoRedirect = false,
-                    ConnectTimeout = TunnelProbeConnectTimeout
-                };
-                using var http = new HttpClient(handler) { Timeout = TunnelProbeRequestTimeout };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.NeutralHttpUserAgent);
+                    int currentAttempt = Interlocked.Increment(ref attemptIndex) - 1;
+                    string targetUrl = probeUrls[currentAttempt % probeUrls.Length];
 
-                using var response = await http.GetAsync(url, cancellationToken).ConfigureAwait(false);
-                if ((int)response.StatusCode < 500)
-                {
-                    return true;
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                Log($"Tunnel verification attempt {attempt + 1} failed: {ex.GetType().Name}: {ex.Message}", isRun: IsLogEnabled);
-            }
+                    using var handler = new SocketsHttpHandler
+                    {
+                        UseProxy = false,
+                        AllowAutoRedirect = false,
+                        ConnectTimeout = TunnelProbeConnectTimeout
+                    };
+                    using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+                    client.DefaultRequestHeaders.UserAgent.ParseAdd(AppConstants.NeutralHttpUserAgent);
 
-            if (attempt + 1 < attempts)
-            {
-                await Task.Delay(TunnelProbeRetryDelay, cancellationToken).ConfigureAwait(false);
-            }
+                    using HttpResponseMessage response = await client
+                        .GetAsync(targetUrl, token)
+                        .WaitAsync(token)
+                        .ConfigureAwait(false);
+
+                    if ((int)response.StatusCode < 500)
+                    {
+                        return true;
+                    }
+
+                    throw new HttpRequestException($"Tunnel probe to {targetUrl} returned HTTP {(int)response.StatusCode}.");
+                },
+                exception => exception is HttpRequestException or IOException or TimeoutRejectedException ||
+                             (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested),
+                cancellationToken,
+                retryCount: Math.Max(0, attempts - 1),
+                attemptTimeout: TunnelProbeRequestTimeout,
+                totalTimeout: totalTimeout,
+                retryDelay: TunnelProbeRetryDelay,
+                operationName: nameof(ReachableWithoutProxyAsync)).ConfigureAwait(false);
         }
-
-        return false;
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            Log($"Tunnel verification failed across {attempts} attempt(s): {exception.GetType().Name}: {exception.Message}", isRun: IsLogEnabled);
+            return false;
+        }
     }
 
-    public async Task RefreshExitInfoAsync(CancellationToken cancellationToken)
+    async Task RefreshEntryInfoAsync(CancellationToken cancellationToken)
     {
-        var endpoints = _tor?.Endpoints;
-        if (endpoints is null)
+        TorRunner? torRunner = ActiveTor;
+        TorControlClient? control = torRunner?.Control;
+        if (torRunner is null || control is not { IsConnected: true })
         {
             return;
         }
 
         try
         {
-            var info = await ExitIpChecker.QueryAsync(endpoints.SocksPort, _tor?.Control, cancellationToken)
+            EntryInfo? entry = await EntryNodeChecker
+                .QueryAsync(control, torRunner.BridgeLines, cancellationToken)
                 .ConfigureAwait(false);
-
-            if (info is not null && !cancellationToken.IsCancellationRequested)
-            {
-                _exit = info;
-                RaiseStatus();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // The session ended while the check was in flight.
-        }
-        catch (Exception ex)
-        {
-            Log("Refreshing the exit address failed", ex, isRun: IsLogEnabled);
-        }
-    }
-
-    /// <summary>Asks Tor where its circuits enter the network and puts that on the status.</summary>
-    private async Task RefreshEntryInfoAsync(CancellationToken cancellationToken)
-    {
-        var tor = _tor;
-        var control = tor?.Control;
-
-        if (tor is null || control is not { IsConnected: true })
-        {
-            return;
-        }
-
-        try
-        {
-            var entry = await EntryNodeChecker.QueryAsync(control, tor.BridgeLines, cancellationToken).ConfigureAwait(false);
-
             if (entry is null || cancellationToken.IsCancellationRequested)
             {
                 return;
             }
 
-            _entry = entry;
+            Entry = entry;
             Log($"Entry address {entry.Address}{(entry.CountryCode is null ? string.Empty : $" ({entry.CountryCode})")}", isRun: IsLogEnabled);
             RaiseStatus();
         }
         catch (OperationCanceledException)
         {
-            // The session ended while asking.
+            // Session ended while querying entry relay.
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Reading the entry address failed", ex, isRun: IsLogEnabled);
+            Log("Reading the entry address failed", exception, isRun: IsLogEnabled);
         }
     }
 
-    [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 200, Max = 10000, Order = 19)]
-    public static TimeSpan StatsPollInterval = TimeSpan.FromMilliseconds(1000);
-
-    [ShowInUI(Min = 1, Max = 60, Order = 20)]
-    public static TimeSpan StatsErrorDelay = TimeSpan.FromSeconds(5);
-
-    [ShowInUI(Min = 1, Max = 10, Order = 21)]
-    public static int MaxConsecutivePreControlFailures = 3;
-
-    [ShowInUI(Min = 2, Max = 60, Order = 22)]
-    public static TimeSpan ShutdownCommandGateTimeout = TimeSpan.FromSeconds(15);
-
-    private void StartStatsLoop(CancellationToken cancellationToken)
+    void StartStatsLoop(CancellationToken cancellationToken)
     {
-        _statsTask = Task.Run(async () =>
+        StatsTask = Task.Run(async () =>
         {
-            var lastRead = 0L;
-            var lastWritten = 0L;
-            var timer = Stopwatch.StartNew();
-            var lastAt = timer.Elapsed;
-            var haveBaseline = false;
+            long lastRead = 0;
+            long lastWritten = 0;
+            Stopwatch timer = Stopwatch.StartNew();
+            TimeSpan lastSampleTime = timer.Elapsed;
+            bool haveBaseline = false;
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -2005,48 +1682,43 @@ public sealed class VpnService : IAsyncDisposable
                 {
                     await Task.Delay(StatsPollInterval, cancellationToken).ConfigureAwait(false);
 
-                    var control = _tor?.Control;
+                    TorControlClient? control = ActiveTor?.Control;
                     if (control is not { IsConnected: true })
                     {
                         continue;
                     }
 
-                    var read = await control.GetTrafficAsync(read: true, cancellationToken).ConfigureAwait(false);
-                    var written = await control.GetTrafficAsync(read: false, cancellationToken).ConfigureAwait(false);
-                    var now = timer.Elapsed;
+                    long readBytes = await control.GetTrafficAsync(read: true, cancellationToken).ConfigureAwait(false);
+                    long writtenBytes = await control.GetTrafficAsync(read: false, cancellationToken).ConfigureAwait(false);
+                    TimeSpan currentSampleTime = timer.Elapsed;
 
-                    // The rate needs two readings, so the first pass only records where to measure
-                    // from. Reporting a rate against a zero baseline would show the whole session's
-                    // traffic as if it had all arrived in one second.
-                    var elapsed = (now - lastAt).TotalSeconds;
-                    var readRate = 0d;
-                    var writeRate = 0d;
+                    double elapsedSeconds = (currentSampleTime - lastSampleTime).TotalSeconds;
+                    double readRate = 0;
+                    double writeRate = 0;
 
-                    if (haveBaseline && elapsed > 0.1)
+                    if (haveBaseline && elapsedSeconds > MinStatsElapsedSeconds)
                     {
-                        readRate = Math.Max(0, read - lastRead) / elapsed;
-                        writeRate = Math.Max(0, written - lastWritten) / elapsed;
+                        readRate = Math.Max(0, readBytes - lastRead) / elapsedSeconds;
+                        writeRate = Math.Max(0, writtenBytes - lastWritten) / elapsedSeconds;
                     }
 
-                    lastRead = read;
-                    lastWritten = written;
-                    lastAt = now;
+                    lastRead = readBytes;
+                    lastWritten = writtenBytes;
+                    lastSampleTime = currentSampleTime;
                     haveBaseline = true;
 
-                    BytesRead = read;
-                    BytesWritten = written;
-                    Traffic = new TrafficSnapshot(read, written, readRate, writeRate);
-
+                    BytesRead = readBytes;
+                    BytesWritten = writtenBytes;
+                    Traffic = new TrafficSnapshot(readBytes, writtenBytes, readRate, writeRate);
                     TrafficChanged?.Invoke(Traffic);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     return;
                 }
-                catch (Exception ex)
+                catch (Exception exception)
                 {
-                    Log("Reading the traffic counters failed", ex, isRun: IsLogEnabled);
-
+                    Log("Reading the traffic counters failed", exception, isRun: IsLogEnabled);
                     try
                     {
                         await Task.Delay(StatsErrorDelay, cancellationToken).ConfigureAwait(false);
@@ -2060,13 +1732,276 @@ public sealed class VpnService : IAsyncDisposable
         }, CancellationToken.None);
     }
 
-    private void OnBootstrapChanged(BootstrapStatus status)
+    #endregion
+
+    #region Teardown And State Management
+
+    async Task TearDownSessionAsync()
+    {
+        await TeardownGate.WaitAsync().ConfigureAwait(false);
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        try
+        {
+            KillSwitch.CloseTunnel();
+            await TearDownCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            Log($"VpnService.TearDownSessionAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
+            TeardownGate.Release();
+        }
+    }
+
+    async Task TearDownCoreAsync()
+    {
+        SingBoxRunner? singBox = Interlocked.Exchange(ref ActiveSingBox, null);
+        TorRunner? tor = Interlocked.Exchange(ref ActiveTor, null);
+        if (tor is not null)
+        {
+            tor.BootstrapChanged -= OnBootstrapChanged;
+        }
+
+        CancellationTokenSource? infraCancellation = Interlocked.Exchange(ref InfrastructureCancellation, null);
+        if (infraCancellation is not null)
+        {
+            try { await infraCancellation.CancelAsync().ConfigureAwait(false); } catch { }
+        }
+
+        Task?[] sessionTasks =
+        [
+            Interlocked.Exchange(ref StatsTask, null),
+            Interlocked.Exchange(ref VerificationTask, null),
+            Interlocked.Exchange(ref BridgeRefreshTask, null),
+            Interlocked.Exchange(ref InfrastructureTask, null)
+        ];
+
+        foreach (Task? task in sessionTasks)
+        {
+            if (task is not null)
+            {
+                try
+                {
+                    await task.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected on attempt cancellation.
+                }
+                catch (Exception error)
+                {
+                    Log("Finishing canceled session work failed", error, isRun: IsLogEnabled);
+                }
+            }
+        }
+
+        infraCancellation?.Dispose();
+
+        if (singBox is not null)
+        {
+            lock (TunnelNamesGate)
+            {
+                if (!string.IsNullOrWhiteSpace(singBox.ActiveInterfaceName))
+                {
+                    KnownTunnelNames.Add(singBox.ActiveInterfaceName);
+                }
+
+                foreach (string name in singBox.SessionInterfaceNames)
+                {
+                    KnownTunnelNames.Add(name);
+                }
+            }
+
+            try
+            {
+                await singBox.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                Log("Stopping sing-box during session teardown failed", exception, isRun: IsLogEnabled);
+            }
+
+            lock (TunnelNamesGate)
+            {
+                KnownTunnelNames.RemoveWhere(static name => !NetworkProbe.AdapterExists(name));
+            }
+        }
+
+        if (tor is not null)
+        {
+            if (BootstrapProgress < 100)
+            {
+                tor.RequestImmediateStop();
+            }
+
+            try
+            {
+                await tor.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                Log("Stopping Tor during session teardown failed", exception, isRun: IsLogEnabled);
+            }
+        }
+
+        BridgeNameResolver.Clear();
+        ChildProcessRegistry.Clear();
+
+        BytesRead = 0;
+        BytesWritten = 0;
+        Traffic = TrafficSnapshot.Empty;
+        Exit = null;
+        Entry = null;
+        BootstrapProgress = 0;
+        BootstrapSummary = null;
+    }
+
+    void SynchronizeKillSwitchPreference(SettingsValues options, bool forceClearExplicitDisconnectWhenOn)
+    {
+        bool killSwitchTurnedOn = options.KillSwitch && !LastKillSwitchPreference;
+        LastKillSwitchPreference = options.KillSwitch;
+
+        bool shouldApply = WantConnected ||
+                           KillSwitch.IsArmed ||
+                           killSwitchTurnedOn ||
+                           (forceClearExplicitDisconnectWhenOn && options.KillSwitch) ||
+                           !ExplicitlyDisconnected;
+        if (!shouldApply)
+        {
+            return;
+        }
+
+        if (killSwitchTurnedOn || (forceClearExplicitDisconnectWhenOn && options.KillSwitch))
+        {
+            ExplicitlyDisconnected = false;
+        }
+
+        try
+        {
+            Binaries binaries = ActiveBinaries ??= Binaries.Resolve();
+            ApplyKillSwitchSetting(binaries, TunnelListPaths(options, binaries), options);
+        }
+        catch (Exception exception)
+        {
+            Log("Applying updated kill switch rules failed", exception, isRun: IsLogEnabled);
+        }
+    }
+
+    void ApplyKillSwitchSetting(Binaries binaries, TunnelPaths tunnel, SettingsValues? options = null)
+    {
+        if ((options ?? Settings.Values).KillSwitch)
+        {
+            if (!KillSwitch.Arm(KillSwitchGuard.BuildPermitList(binaries, tunnel.Bypass), tunnel.KeepToTunnel))
+            {
+                throw new IOException("The requested traffic protection could not be installed.");
+            }
+
+            SyncConnectivityGuard();
+            return;
+        }
+
+        if (KillSwitch.IsArmed)
+        {
+            Log("The kill switch setting is off; removing the block", isRun: IsLogEnabled);
+            KillSwitch.Disarm();
+        }
+
+        SyncConnectivityGuard();
+    }
+
+    void SyncConnectivityGuard()
+    {
+        if (WantConnected || KillSwitch.IsArmed)
+        {
+            ConnectivityGuard.Engage();
+        }
+        else
+        {
+            ConnectivityGuard.Release();
+        }
+    }
+
+    IReadOnlySet<string> GetActiveTunnelNames()
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            Settings.Values.TunInterfaceName
+        };
+
+        SingBoxRunner? singBox = ActiveSingBox;
+        if (singBox is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(singBox.ActiveInterfaceName))
+            {
+                result.Add(singBox.ActiveInterfaceName);
+            }
+
+            foreach (string name in singBox.SessionInterfaceNames)
+            {
+                result.Add(name);
+            }
+        }
+
+        lock (TunnelNamesGate)
+        {
+            foreach (string name in KnownTunnelNames)
+            {
+                result.Add(name);
+            }
+        }
+
+        return result;
+    }
+
+    void OnNetworkChanged(bool usable, bool lost)
+    {
+        if (!WantConnected)
+        {
+            return;
+        }
+
+        if (usable && !lost && AttemptHasNetwork)
+        {
+            Log("The network arrived; the current attempt is already using it", isRun: IsLogEnabled);
+            return;
+        }
+
+        EndAttempt(AttemptEnd.Restart, new VpnNotice(usable ? VpnNoticeKind.NetworkChanged : VpnNoticeKind.NetworkLost));
+    }
+
+    void OnSettingsChanged(SettingsEffect effect)
+    {
+        if (Volatile.Read(ref SuppressSettingsEffectDepth) > 0)
+        {
+            return;
+        }
+
+        _ = RunSafelyAsync(async token =>
+        {
+            if (Volatile.Read(ref Disposed) != 0)
+            {
+                return;
+            }
+
+            if (effect.HasFlag(SettingsEffect.Internet))
+            {
+                await Task.Run(ApplyInternetLists, token).ConfigureAwait(false);
+            }
+
+            if (effect.HasFlag(SettingsEffect.Connection))
+            {
+                await ApplySettingsChangesAsync("Settings changed.").ConfigureAwait(false);
+            }
+        });
+    }
+
+    void OnBootstrapChanged(BootstrapStatus status)
     {
         bool shouldRaise;
-        lock (_stateGate)
+        lock (StateGate)
         {
-            _bootstrapProgress = status.Progress;
-            _bootstrapSummary = status.Summary;
+            BootstrapProgress = status.Progress;
+            BootstrapSummary = status.Summary;
             shouldRaise = State is VpnState.Preparing or VpnState.Bootstrapping;
         }
 
@@ -2076,12 +2011,9 @@ public sealed class VpnService : IAsyncDisposable
         }
     }
 
-    private static bool IsOsSessionTerminationExitCode(int exitCode) =>
-        exitCode is 0x40010004 or unchecked((int)0xC000013A);
-
-    private void OnTorExited(TorRunner runner, CancellationToken attemptToken, int exitCode)
+    void OnTorExited(TorRunner runner, CancellationToken attemptToken, int exitCode)
     {
-        if (!ReferenceEquals(runner, _tor) || !IsActiveAttemptToken(attemptToken))
+        if (!ReferenceEquals(runner, ActiveTor) || !IsActiveAttemptToken(attemptToken))
         {
             return;
         }
@@ -2093,12 +2025,12 @@ public sealed class VpnService : IAsyncDisposable
         }
 
         Log($"Tor stopped unexpectedly (exit code {exitCode})", isRun: IsLogEnabled);
-        TryEndSpecificAttempt(attemptToken, AttemptEnd.Failure, $"Tor stopped unexpectedly (exit code {exitCode}).");
+        TryEndSpecificAttempt(attemptToken, AttemptEnd.Failure, new VpnNotice(VpnNoticeKind.TorStoppedUnexpectedly, ExitCode: exitCode));
     }
 
-    private void OnSingBoxExited(SingBoxRunner runner, CancellationToken attemptToken, int exitCode)
+    void OnSingBoxExited(SingBoxRunner runner, CancellationToken attemptToken, int exitCode)
     {
-        if (!ReferenceEquals(runner, _singBox) || !IsActiveAttemptToken(attemptToken))
+        if (!ReferenceEquals(runner, ActiveSingBox) || !IsActiveAttemptToken(attemptToken))
         {
             return;
         }
@@ -2110,34 +2042,169 @@ public sealed class VpnService : IAsyncDisposable
         }
 
         Log($"The tunnel stopped unexpectedly (exit code {exitCode})", isRun: IsLogEnabled);
-        TryEndSpecificAttempt(attemptToken, AttemptEnd.Failure, $"The tunnel stopped unexpectedly (exit code {exitCode}).");
+        TryEndSpecificAttempt(attemptToken, AttemptEnd.Failure, new VpnNotice(VpnNoticeKind.TunnelStoppedUnexpectedly, ExitCode: exitCode));
     }
 
-    private bool IsActiveAttemptToken(CancellationToken attemptToken)
+    void SetConnectedNotice(VpnNotice notice, CancellationToken cancellationToken)
     {
-        lock (_attemptGate)
+        if (cancellationToken.IsCancellationRequested)
         {
-            return _attemptCts is not null && _attemptCts.Token == attemptToken;
+            return;
         }
-    }
 
-    private void TryEndSpecificAttempt(CancellationToken attemptToken, AttemptEnd end, string reason)
-    {
-        CancellationTokenSource? target;
-        lock (_attemptGate)
+        lock (StateGate)
         {
-            if (_attemptCts is null || _attemptCts.Token != attemptToken)
+            if (cancellationToken.IsCancellationRequested || State != VpnState.Connected)
             {
                 return;
             }
 
-            if (end >= _pendingEnd)
+            State = VpnState.Connected;
+            CurrentNotice = notice;
+        }
+
+        RaiseStatus();
+        Log($"State: Connected ({notice.FormatTechnical()})", isRun: IsLogEnabled);
+    }
+
+    void SetState(VpnState state, VpnNotice? notice)
+    {
+        lock (StateGate)
+        {
+            State = state;
+            CurrentNotice = notice;
+        }
+
+        RaiseStatus();
+        string stageInfo = Stage is { } currentStage
+            ? $" [mode={currentStage.Mode}, step={currentStage.StepNumber}/{currentStage.TotalSteps}, fallback={currentStage.IsFallback}, stay={currentStage.IsTerminalStay}]"
+            : string.Empty;
+        string? detail = notice?.FormatTechnical();
+        Log($"State: {state}{stageInfo}{(detail is null ? string.Empty : $" ({detail})")}", isRun: IsLogEnabled);
+    }
+
+    void RaiseStatus()
+    {
+        try
+        {
+            StatusChanged?.Invoke(CurrentStatus);
+        }
+        catch (Exception exception)
+        {
+            Log("A StatusChanged handler threw", exception, isRun: IsLogEnabled);
+        }
+    }
+
+    CancellationToken BeginAttempt()
+    {
+        lock (AttemptGate)
+        {
+            AttemptHasNetwork = false;
+            AttemptCancellation?.Dispose();
+            AttemptCancellation = new CancellationTokenSource();
+
+            if (PendingEnd != AttemptEnd.None)
             {
-                _pendingEnd = end;
-                _pendingReason = reason;
+                AttemptCancellation.Cancel();
             }
 
-            target = _attemptCts;
+            return AttemptCancellation.Token;
+        }
+    }
+
+    void EndAttempt(AttemptEnd end, VpnNotice? notice)
+    {
+        CancellationTokenSource? attempt;
+        lock (AttemptGate)
+        {
+            if (end >= PendingEnd)
+            {
+                PendingEnd = end;
+                PendingNotice = notice;
+            }
+
+            attempt = AttemptCancellation;
+        }
+
+        try
+        {
+            attempt?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Attempt finished concurrently; BeginAttempt observes PendingEnd.
+        }
+    }
+
+    (AttemptEnd End, VpnNotice? Notice) TakeAttemptEnd()
+    {
+        lock (AttemptGate)
+        {
+            (AttemptEnd End, VpnNotice? Notice) result = (PendingEnd, PendingNotice);
+            PendingEnd = AttemptEnd.None;
+            PendingNotice = null;
+            return result;
+        }
+    }
+
+    void CancelCurrentAttempt()
+    {
+        CancellationTokenSource? attempt;
+        lock (AttemptGate)
+        {
+            attempt = AttemptCancellation;
+        }
+
+        try
+        {
+            attempt?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+    }
+
+    CancellationToken CurrentAttemptToken()
+    {
+        lock (AttemptGate)
+        {
+            try
+            {
+                return AttemptCancellation?.Token ?? CancellationToken.None;
+            }
+            catch (ObjectDisposedException)
+            {
+                return CancellationToken.None;
+            }
+        }
+    }
+
+    bool IsActiveAttemptToken(CancellationToken attemptToken)
+    {
+        lock (AttemptGate)
+        {
+            return AttemptCancellation is not null && AttemptCancellation.Token == attemptToken;
+        }
+    }
+
+    void TryEndSpecificAttempt(CancellationToken attemptToken, AttemptEnd end, VpnNotice notice)
+    {
+        CancellationTokenSource? target;
+        lock (AttemptGate)
+        {
+            if (AttemptCancellation is null || AttemptCancellation.Token != attemptToken)
+            {
+                return;
+            }
+
+            if (end >= PendingEnd)
+            {
+                PendingEnd = end;
+                PendingNotice = notice;
+            }
+
+            target = AttemptCancellation;
         }
 
         try
@@ -2146,136 +2213,109 @@ public sealed class VpnService : IAsyncDisposable
         }
         catch (ObjectDisposedException)
         {
-            // Attempt already finished.
+            // Attempt already ended.
         }
     }
 
-    // ------------------------------------------------------------------ teardown
-
-    /// <summary>
-    /// Brings the session down and leaves the kill switch exactly as it is. Serialized because it
-    /// can be reached from the supervisor and from stopping at the same time, and two teardowns
-    /// racing each other used to trip over the half-disposed control connection.
-    /// </summary>
-    private async Task TearDownSessionAsync()
+    void ClearStaleFailureEnd()
     {
-        await _teardownGate.WaitAsync().ConfigureAwait(false);
-
-        try
+        lock (AttemptGate)
         {
-            // Revoked first: the moment the tunnel is going away, nothing should be allowed out
-            // through it any more.
-            _killSwitch.CloseTunnel();
-
-            await TearDownCoreAsync().ConfigureAwait(false);
-        }
-        finally
-        {
-            _teardownGate.Release();
+            if (PendingEnd == AttemptEnd.Failure)
+            {
+                PendingEnd = AttemptEnd.None;
+                PendingNotice = null;
+            }
         }
     }
 
-    private async Task TearDownCoreAsync()
+    void PermitInfrastructurePath(string? path)
     {
-        // Detach active runner references before awaiting background tasks so late Process.Exited
-        // callbacks during teardown can never match _tor or _singBox.
-        var singBox = Interlocked.Exchange(ref _singBox, null);
-        var tor = Interlocked.Exchange(ref _tor, null);
-        if (tor is not null)
+        if (string.IsNullOrWhiteSpace(path))
         {
-            tor.BootstrapChanged -= OnBootstrapChanged;
+            return;
         }
 
-        var infraCts = Interlocked.Exchange(ref _infrastructureCts, null);
-        if (infraCts is not null)
-        {
-            try { await infraCts.CancelAsync().ConfigureAwait(false); } catch { }
-        }
-
-        var tasks = new[] { Interlocked.Exchange(ref _statsTask, null),
-            Interlocked.Exchange(ref _verificationTask, null), Interlocked.Exchange(ref _bridgeRefreshTask, null),
-            Interlocked.Exchange(ref InfrastructureTask, null) };
-        foreach (var task in tasks)
-            if (task is not null)
-                try { await task.ConfigureAwait(false); }
-                catch (OperationCanceledException) { }
-                catch (Exception error) { Log("Finishing canceled session work failed", error, isRun: IsLogEnabled); }
-        infraCts?.Dispose();
-
-        // Keep the active tunnel interface names registered in _knownTunnelNames while Wintun
-        // finishes removing them, so NetworkWatcher never mistakes tunnel removal for a physical network drop.
-        if (singBox is not null)
-        {
-            lock (_tunnelNamesGate)
-            {
-                if (!string.IsNullOrWhiteSpace(singBox.ActiveInterfaceName))
-                {
-                    _knownTunnelNames.Add(singBox.ActiveInterfaceName);
-                }
-
-                foreach (var n in singBox.SessionInterfaceNames)
-                {
-                    _knownTunnelNames.Add(n);
-                }
-            }
-
-            try
-            {
-                await singBox.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Log("Stopping sing-box during session teardown failed", ex, isRun: IsLogEnabled);
-            }
-
-            lock (_tunnelNamesGate)
-            {
-                _knownTunnelNames.RemoveWhere(static name => !NetworkProbe.AdapterExists(name));
-            }
-        }
-
-        if (tor is not null)
-        {
-            if (_bootstrapProgress < 100)
-            {
-                tor.RequestImmediateStop();
-            }
-
-            try
-            {
-                await tor.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Log("Stopping Tor during session teardown failed", ex, isRun: IsLogEnabled);
-            }
-        }
-
-        // The bridge names were only put in the hosts file so the transports could start without
-        // asking the network. Nothing needs them once the session is over.
-        BridgeNameResolver.Clear();
-
-        ChildProcessRegistry.Clear();
-
-        BytesRead = 0;
-        BytesWritten = 0;
-        Traffic = TrafficSnapshot.Empty;
-        _exit = null;
-        _entry = null;
-        _bootstrapProgress = 0;
-        _bootstrapSummary = null;
+        KillSwitch.PermitProgram(path);
+        Firewall.PermitProgram(path);
     }
 
-    /// <summary>
-    /// Removes transient session files (generated sing-box.json, torrc, stale cookies/locks) and
-    /// optionally disposable Tor directory caches after repeated local startup failures, without
-    /// ever touching user settings, custom bridges, or the Moat bridge cache.
-    /// </summary>
-    private static void PurgeTransientSessionState(bool includeTorCache)
+    void PermitAllInfrastructure(Binaries binaries)
+    {
+        foreach (string path in binaries.InfrastructurePaths)
+        {
+            PermitInfrastructurePath(path);
+        }
+    }
+
+    static void LogStageStart(BridgeMode mode, int stepNumber, int totalSteps, TimeSpan? budget) =>
+        Log(
+            budget is { } duration
+                ? $"Fallback chain step {stepNumber}/{totalSteps}: trying {mode} (time budget {duration.TotalSeconds:0}s)"
+                : $"Connection step {stepNumber}/{totalSteps}: trying {mode}",
+            isRun: IsLogEnabled);
+
+    static TimeSpan BackoffFor(int failures)
+    {
+        double[] steps = RetryBackoffSeconds;
+        if (steps is not { Length: > 0 })
+        {
+            return TimeSpan.FromSeconds(2);
+        }
+
+        int index = Math.Clamp(failures - 1, 0, steps.Length - 1);
+        return TimeSpan.FromSeconds(Math.Max(0, steps[index]));
+    }
+
+    static async Task<long> ReadBytesReceivedAsync(TorRunner torRunner, CancellationToken token)
+    {
+        TorControlClient? control = torRunner.Control;
+        if (control is not { IsConnected: true })
+        {
+            return -1;
+        }
+
+        return await control.TryGetTrafficBytesAsync(read: true, token).ConfigureAwait(false) ?? -1;
+    }
+
+    static async Task ObserveAsync(Task task)
     {
         try
         {
-            foreach (var sessionFile in new[] { AppPaths.SingBoxConfigFile, AppPaths.SingBoxConfigFile + ".tmp", AppPaths.TorRcFile, AppPaths.TorRcFile + ".tmp" })
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Canceled cooperatively.
+        }
+        catch (Exception exception)
+        {
+            Log($"A task that was no longer needed ended with {exception.GetType().Name}: {exception.Message}", isRun: IsLogEnabled);
+        }
+    }
+
+    static bool IsOsSessionTerminationExitCode(int exitCode) =>
+        exitCode is OsSessionLogoffExitCode or OsControlCExitCode;
+
+    static TunnelPaths TunnelListPaths(SettingsValues settings, Binaries binaries)
+    {
+        var policy = new NetworkPolicy(settings, binaries);
+        return new TunnelPaths(policy.TunnelPaths, policy.DirectPaths, policy.TunnelOnlyPaths);
+    }
+
+    static void PurgeTransientSessionState(bool includeTorCache)
+    {
+        try
+        {
+            string[] sessionFiles =
+            [
+                AppPaths.SingBoxConfigFile,
+                AppPaths.SingBoxConfigFile + ".tmp",
+                AppPaths.TorRcFile,
+                AppPaths.TorRcFile + ".tmp"
+            ];
+
+            foreach (string sessionFile in sessionFiles)
             {
                 try
                 {
@@ -2295,115 +2335,26 @@ public sealed class VpnService : IAsyncDisposable
                 TorRunner.PurgeTransientTorCache();
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Purging transient session state failed", ex, isRun: IsLogEnabled);
+            Log("Purging transient session state failed", exception, isRun: IsLogEnabled);
         }
     }
 
-    private void SetState(VpnState state, string? message)
+    enum AttemptEnd
     {
-        lock (_stateGate)
-        {
-            State = state;
-            _message = message;
-        }
-
-        RaiseStatus();
-        var stageInfo = _stage is { } s
-            ? $" [mode={s.Mode}, step={s.StepNumber}/{s.TotalSteps}, fallback={s.IsFallback}, stay={s.IsTerminalStay}]"
-            : string.Empty;
-        Log($"State: {state}{stageInfo}{(message is null ? string.Empty : $" ({message})")}", isRun: IsLogEnabled);
+        None,
+        Failure,
+        Restart,
+        Stop
     }
 
-    private void RaiseStatus()
-    {
-        try
-        {
-            StatusChanged?.Invoke(CurrentStatus);
-        }
-        catch (Exception ex)
-        {
-            Log("A StatusChanged handler threw", ex, isRun: IsLogEnabled);
-        }
-    }
+    sealed class StageBudgetExpiredException(string message) : TimeoutException(message);
 
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) == 1)
-        {
-            return;
-        }
+    sealed record TunnelPaths(
+        IReadOnlyList<string> Paths,
+        IReadOnlyList<string> Bypass,
+        IReadOnlyList<string>? KeepToTunnel);
 
-        Settings.Changed -= OnSettingsChanged;
-        _network.Changed -= OnNetworkChanged;
-        _network.Dispose();
-
-        // Cancel any active connection attempt immediately BEFORE waiting on _commandGate so an
-        // in-flight Connect/ApplySettingsChanges call finishes promptly.
-        _wantConnected = false;
-        EndAttempt(AttemptEnd.Stop, null);
-
-        var gateWait = TimeSpan.FromMilliseconds(Math.Clamp(ShutdownCommandGateTimeout.TotalMilliseconds, 2000, 60000));
-        var commandLockTaken = false;
-        try
-        {
-            commandLockTaken = await _commandGate.WaitAsync(gateWait).ConfigureAwait(false);
-            if (commandLockTaken)
-            {
-                await StopSupervisorAsync().ConfigureAwait(false);
-            }
-            else
-            {
-                Log($"Shutdown waited {gateWait.TotalSeconds:0.#}s for an in-flight command; forcing job/guard cleanup without disposing active semaphores", isRun: IsLogEnabled);
-                try { _singBox?.RequestImmediateStop(); } catch { }
-                try { _tor?.RequestImmediateStop(); } catch { }
-                try { _singBoxJob.TerminateAll(); } catch { }
-                try { _torJob.TerminateAll(); } catch { }
-                try { _killSwitch.Disarm(); } catch { }
-                try { _connectivityGuard.Release(); } catch { }
-            }
-        }
-        catch (Exception ex)
-        {
-            Log("Stopping the session during shutdown failed", ex, isRun: IsLogEnabled);
-        }
-        finally
-        {
-            BridgeNameResolver.Clear();
-            ChildProcessRegistry.Clear();
-
-            if (commandLockTaken)
-            {
-                try { _commandGate.Release(); } catch { }
-                _killSwitch.Dispose();
-                _connectivityGuard.Dispose();
-                lock (_firewallGate)
-                {
-                    _firewall.Dispose();
-                }
-                _singBoxJob.Dispose();
-                _torJob.Dispose();
-                _commandGate.Dispose();
-                _teardownGate.Dispose();
-            }
-        }
-    }
-
-    /// <summary>Applies effects declared by the setting owner, independently of the control that requested them.</summary>
-    /// <param name="effect">Effects of a successfully persisted transaction.</param>
-    void OnSettingsChanged(SettingsEffect effect)
-    {
-        if (Volatile.Read(ref _suppressSettingsEffectDepth) > 0)
-        {
-            return;
-        }
-
-        _ = RunSafelyAsync(async token =>
-        {
-            if (Volatile.Read(ref _disposed) != 0) return;
-            if (effect.HasFlag(SettingsEffect.Internet)) await Task.Run(ApplyInternetLists, token).ConfigureAwait(false);
-            if (effect.HasFlag(SettingsEffect.Connection)) await ApplySettingsChangesAsync("Settings changed.").ConfigureAwait(false);
-        });
-    }
+    #endregion
 }

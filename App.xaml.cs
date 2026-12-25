@@ -1,55 +1,86 @@
+using System.IO.Pipes;
 using System.Security.Principal;
 using System.Windows;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using TorVpnForWindows.Config;
 using TorVpnForWindows.Core;
 using TorVpnForWindows.Localization;
+using TorVpnForWindows.Ui;
 
 namespace TorVpnForWindows;
 
+/// <summary>
+/// WPF application entry point owning single-instance arbitration, named-pipe CLI activation
+/// forwarding, elevation verification, portable migration, standby kill-switch startup, and clean
+/// OS-shutdown teardown.
+/// </summary>
+[ShowInUISection(AdvancedSection.ProcessesAndLogging, Order = 34)]
 public partial class App : Application
 {
     const bool IsLogEnabled = true;
+    const int PipeClientConnectTimeoutMs = 1500;
+    const int PipeRetryDelayMs = 500;
+    const int ShutdownEventWaitPaddingSeconds = 2;
+    const int MutexClaimTimeoutMs = 250;
+    const int PipeReadTimeoutSeconds = 2;
+    const int ListenerStopWaitSeconds = 1;
 
+    /// <summary>Maximum time waited during application exit for the tunnel and kill switch to tear down cleanly.</summary>
     [ShowInUI(Min = 2, Max = 120, Order = 1)]
     public static TimeSpan ExitShutdownTimeout = TimeSpan.FromSeconds(15);
-    private const string ActivationPipeName = AppConstants.ActivationPipeName;
-    private Mutex? _singleInstance;
-    private EventWaitHandle? _shuttingDownEvent;
-    private CancellationTokenSource? _activationListenerCts;
-    private Task? _activationListenerTask;
-    private readonly Lock _activationGate = new();
-    private readonly Queue<string[]> _pendingForwardedArgs = new();
-    private AppSettings? _activeSettings;
-    private MainWindow? _activeWindow;
-    private VpnService? _vpn;
-    private int _dispatcherErrorActive;
-    private int _shutdownCleanupCompleted;
 
-    protected override void OnStartup(StartupEventArgs e)
+    readonly Lock ActivationGate = new();
+    readonly Queue<string[]> PendingForwardedArgs = new();
+
+    Mutex? SingleInstanceMutex;
+    EventWaitHandle? ShuttingDownEvent;
+    CancellationTokenSource? ActivationListenerCancellation;
+    Task? ActivationListenerTask;
+    AppSettings? ActiveSettings;
+    MainWindow? ActiveWindow;
+    VpnService? Vpn;
+    int DispatcherErrorActive;
+    int ShutdownCleanupCompleted;
+
+    /// <summary>Initializes theme resources, global exception hooks, and starts application bootstrap.</summary>
+    /// <param name="eventArgs">Startup command-line arguments passed by Windows.</param>
+    protected override void OnStartup(StartupEventArgs eventArgs)
     {
-        base.OnStartup(e);
+        base.OnStartup(eventArgs);
+        UiTheme.ApplyTo(Resources);
         LocManager.ApplyInMemoryForSystem();
 
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
         SessionEnding += OnSessionEnding;
-        Microsoft.Win32.SystemEvents.SessionEnding += OnSystemSessionEnding;
+        SystemEvents.SessionEnding += OnSystemSessionEnding;
 
         try
         {
-            InitializeApplication(e.Args);
+            InitializeApplication(eventArgs.Args);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Application initialization failed", ex, isRun: IsLogEnabled);
+            Log("Application initialization failed", exception, isRun: IsLogEnabled);
             MessageBox.Show(Strings.ErrorStartupFailed, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
     }
 
-    /// <summary>Loads portable data and settings before starting any network service or showing the window.</summary>
+    /// <summary>Unsubscribes session-ending hooks and runs deterministic tunnel teardown on exit.</summary>
+    /// <param name="eventArgs">Exit event payload.</param>
+    protected override void OnExit(ExitEventArgs eventArgs)
+    {
+        SessionEnding -= OnSessionEnding;
+        SystemEvents.SessionEnding -= OnSystemSessionEnding;
+        PerformShutdownCleanup();
+        base.OnExit(eventArgs);
+    }
+
+    #region Initialization And Single Instance
+
     void InitializeApplication(string[] args)
     {
         if (!IsElevated())
@@ -58,6 +89,7 @@ public partial class App : Application
             Shutdown(1);
             return;
         }
+
         if (!ClaimSingleInstance())
         {
             if (TrySignalExistingInstance(args))
@@ -66,9 +98,6 @@ public partial class App : Application
                 return;
             }
 
-            // If the existing instance is actively inside OnExit (activation pipe closed while
-            // tearing down routes/adapters), wait for its mutex release instead of popping up
-            // ErrorAlreadyRunning and leaving zero instances running.
             if (!WaitForShuttingDownInstanceAndClaim())
             {
                 MessageBox.Show(Strings.ErrorAlreadyRunning, Strings.AppTitle, MessageBoxButton.OK, MessageBoxImage.Information);
@@ -79,8 +108,8 @@ public partial class App : Application
 
         try
         {
-            _shuttingDownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, AppConstants.ShutdownEventName);
-            _shuttingDownEvent.Reset();
+            ShuttingDownEvent = new EventWaitHandle(false, EventResetMode.ManualReset, AppConstants.ShutdownEventName);
+            ShuttingDownEvent.Reset();
         }
         catch
         {
@@ -93,74 +122,65 @@ public partial class App : Application
         ChildProcessRegistry.KillLeftovers();
 
         AppSettings settings;
-        Exception? corruptSettingsError = null;
+        bool loadedRecoveryFallback = false;
         try
         {
             settings = AppSettings.Load();
         }
-        catch (Exception loadEx) when (loadEx is System.Text.Json.JsonException or InvalidDataException)
+        catch (Exception loadException) when (loadException is JsonException or InvalidDataException)
         {
-            corruptSettingsError = loadEx;
-            Log("settings.json could not be parsed; preserving UserData\\settings.json untouched and starting in isolated recovery mode", loadEx, isRun: IsLogEnabled);
+            loadedRecoveryFallback = true;
+            Log("settings.json could not be parsed; preserving UserData\\settings.json untouched and starting in isolated recovery mode", loadException, isRun: IsLogEnabled);
             settings = AppSettings.CreateRecoveryFallback();
         }
 
-        var request = ParseStartup(args);
-        if (request.Profile is string requested)
+        (string? requestedProfile, bool requestedConnect) = ParseStartup(args);
+        if (requestedProfile is not null && !settings.SelectProfile(requestedProfile))
         {
-            if (!settings.SelectProfile(requested))
-            {
-                Log($"Requested startup profile '{requested}' was not found; opening active profile '{settings.ActiveProfileName}' instead", isRun: IsLogEnabled);
-            }
+            Log($"Requested startup profile '{requestedProfile}' was not found; opening active profile '{settings.ActiveProfileName}' instead", isRun: IsLogEnabled);
         }
 
-        // A first run follows the system language without changing the protected defaults.
         LocManager.Init(settings.Values.Language);
-        if (settings.IsFirstRun) settings.Save();
+        if (settings.IsFirstRun)
+        {
+            settings.Save();
+        }
 
         Log($"Tor VPN for Windows {AppPaths.PayloadVersion} starting, language {LocManager.Current}", isRun: IsLogEnabled);
 
-        if (corruptSettingsError is not null && !request.Connect && !settings.Values.StartMinimized)
+        if (loadedRecoveryFallback && !requestedConnect && !settings.Values.StartMinimized)
         {
             MessageBox.Show(
-                $"{AppPaths.SettingsFile}\n\n{corruptSettingsError.Message}",
+                $"{Strings.ErrorSettingsCorrupt}\n\n{AppPaths.SettingsFile}",
                 Strings.ErrorTitle,
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
 
-        // A run that was killed rather than closed leaves its bridge names behind in the hosts
-        // file and its connectivity overrides in the registry. Restore both before anything else.
         BridgeNameResolver.Clear();
         WindowsConnectivityGuard.RestoreLeftovers();
 
-        _vpn = new VpnService(settings);
+        Vpn = new VpnService(settings);
 
-        // The internet lists hold for as long as the application runs, connected or not.
         try
         {
-            _vpn.ApplyInternetLists();
+            Vpn.ApplyInternetLists();
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Applying internet lists during startup failed; opening UI so lists can be adjusted", ex, isRun: IsLogEnabled);
+            Log("Applying internet lists during startup failed; opening UI so lists can be adjusted", exception, isRun: IsLogEnabled);
         }
 
-        // Before the window is even shown. The point of the kill switch is that there is no moment
-        // between the application starting and Tor carrying the traffic during which something can
-        // reach the network.
-        if (settings.Values.KillSwitch && !_vpn.ArmStandbyBlock())
+        if (settings.Values.KillSwitch && !Vpn.ArmStandbyBlock())
+        {
             throw new IOException("Traffic protection could not be installed. The VPN was not started.");
+        }
 
-        var window = new MainWindow(settings, _vpn);
+        var window = new MainWindow(settings, Vpn);
         MainWindow = window;
         AttachWindowToActivationListener(settings, window);
 
-        if (settings.Values.StartMinimized && settings.Values.MinimizeToTray)
-        {
-            // Stay hidden in the system tray without flashing a top-level window at startup.
-        }
-        else
+        if (!settings.Values.StartMinimized || !settings.Values.MinimizeToTray)
         {
             if (settings.Values.StartMinimized)
             {
@@ -170,33 +190,30 @@ public partial class App : Application
             window.Show();
         }
 
-        // Trigger initial auto-connect / --connect in one central place so opening a tray-minimized
-        // window later never triggers a second unintended auto-connect via MainWindow.Loaded.
-        if (request.Connect || settings.Values.AutoConnect)
+        if (requestedConnect || settings.Values.AutoConnect)
         {
-            _ = RunSafelyAsync(_ => _vpn.ConnectAsync());
+            _ = RunSafelyAsync(_ => Vpn.ConnectAsync());
         }
     }
 
-    /// <summary>Reads profile identity and explicit connection intent without crashing on unknown flags.</summary>
     static (string? Profile, bool Connect) ParseStartup(string?[] arguments)
     {
         string? profile = null;
         bool connect = false;
         for (int index = 0; index < arguments.Length; index++)
         {
-            var arg = arguments[index];
-            if (string.IsNullOrWhiteSpace(arg))
+            string? argument = arguments[index];
+            if (string.IsNullOrWhiteSpace(argument))
             {
                 continue;
             }
 
-            switch (arg)
+            switch (argument)
             {
-                case "--connect":
+                case AppConstants.ConnectSwitch:
                     connect = true;
                     break;
-                case "--profile":
+                case AppConstants.ProfileSwitch:
                     if (index + 1 < arguments.Length && !string.IsNullOrWhiteSpace(arguments[index + 1]))
                     {
                         profile = arguments[++index];
@@ -205,25 +222,28 @@ public partial class App : Application
                     {
                         Log("Startup flag '--profile' was supplied without a profile name; ignoring flag", isRun: IsLogEnabled);
                     }
+
                     break;
                 default:
-                    if (arg.StartsWith("--", StringComparison.Ordinal) || profile is not null)
+                    if (argument.StartsWith("--", StringComparison.Ordinal) || profile is not null)
                     {
-                        Log($"Ignoring unrecognised startup argument: {arg}", isRun: IsLogEnabled);
+                        Log($"Ignoring unrecognised startup argument: {argument}", isRun: IsLogEnabled);
                         break;
                     }
-                    profile = arg;
+
+                    profile = argument;
                     break;
             }
         }
+
         return (profile, connect);
     }
 
-    private bool WaitForShuttingDownInstanceAndClaim()
+    bool WaitForShuttingDownInstanceAndClaim()
     {
         try
         {
-            using var existingShutdown = EventWaitHandle.OpenExisting(AppConstants.ShutdownEventName);
+            using EventWaitHandle existingShutdown = EventWaitHandle.OpenExisting(AppConstants.ShutdownEventName);
             if (!existingShutdown.WaitOne(0))
             {
                 return false;
@@ -234,34 +254,34 @@ public partial class App : Application
             return false;
         }
 
-        var waitWindow = ExitShutdownTimeout + TimeSpan.FromSeconds(2);
+        TimeSpan waitWindow = ExitShutdownTimeout + TimeSpan.FromSeconds(ShutdownEventWaitPaddingSeconds);
         return ClaimSingleInstance(waitWindow);
     }
 
-    private bool ClaimSingleInstance(TimeSpan? waitTimeout = null)
+    bool ClaimSingleInstance(TimeSpan? waitTimeout = null)
     {
         Mutex? candidate = null;
         try
         {
-            candidate = new Mutex(initiallyOwned: true, AppConstants.InstanceMutex, out var created);
+            candidate = new Mutex(initiallyOwned: true, AppConstants.InstanceMutex, out bool created);
             if (created)
             {
-                _singleInstance = candidate;
+                SingleInstanceMutex = candidate;
                 return true;
             }
 
             try
             {
-                if (candidate.WaitOne(waitTimeout ?? TimeSpan.FromMilliseconds(250)))
+                if (candidate.WaitOne(waitTimeout ?? TimeSpan.FromMilliseconds(MutexClaimTimeoutMs)))
                 {
-                    _singleInstance = candidate;
+                    SingleInstanceMutex = candidate;
                     return true;
                 }
             }
             catch (AbandonedMutexException)
             {
                 Log("Reclaimed single-instance mutex abandoned by an earlier terminated run", isRun: IsLogEnabled);
-                _singleInstance = candidate;
+                SingleInstanceMutex = candidate;
                 return true;
             }
 
@@ -270,53 +290,52 @@ public partial class App : Application
         }
         catch (UnauthorizedAccessException)
         {
-            // Another Windows session holds the global mutex; treat as already running.
             candidate?.Dispose();
             return false;
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
             candidate?.Dispose();
-            Log("Could not claim the single instance mutex", ex, isRun: IsLogEnabled);
+            Log("Could not claim the single instance mutex", exception, isRun: IsLogEnabled);
             throw;
         }
     }
 
-    private void StartActivationListener()
+    void StartActivationListener()
     {
-        _activationListenerCts = new CancellationTokenSource();
-        var token = _activationListenerCts.Token;
-        _activationListenerTask = Task.Run(async () =>
+        ActivationListenerCancellation = new CancellationTokenSource();
+        CancellationToken token = ActivationListenerCancellation.Token;
+        ActivationListenerTask = Task.Run(async () =>
         {
             while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    using var server = new System.IO.Pipes.NamedPipeServerStream(
-                        ActivationPipeName,
-                        System.IO.Pipes.PipeDirection.In,
+                    using var server = new NamedPipeServerStream(
+                        AppConstants.ActivationPipeName,
+                        PipeDirection.In,
                         1,
-                        System.IO.Pipes.PipeTransmissionMode.Byte,
-                        System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await server.WaitForConnectionAsync(token).ConfigureAwait(false);
-                    using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    readTimeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
-                    using var reader = new StreamReader(server, System.Text.Encoding.UTF8);
-                    var payload = await reader.ReadToEndAsync(readTimeoutCts.Token).ConfigureAwait(false);
-                    var rawArgs = string.IsNullOrWhiteSpace(payload)
+                    using CancellationTokenSource readTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    readTimeout.CancelAfter(TimeSpan.FromSeconds(PipeReadTimeoutSeconds));
+                    using var reader = new StreamReader(server, Encoding.UTF8);
+                    string payload = await reader.ReadToEndAsync(readTimeout.Token).ConfigureAwait(false);
+                    string?[] rawArgs = string.IsNullOrWhiteSpace(payload)
                         ? []
-                        : System.Text.Json.JsonSerializer.Deserialize<string?[]>(payload) ?? [];
-                    var forwardedArgs = rawArgs.Where(static a => a is not null).Select(static a => a!).ToArray();
+                        : JsonSerializer.Deserialize<string?[]>(payload) ?? [];
+                    string[] forwardedArgs = rawArgs.Where(static item => item is not null).Select(static item => item!).ToArray();
 
                     AppSettings? settings;
                     MainWindow? window;
-                    lock (_activationGate)
+                    lock (ActivationGate)
                     {
-                        settings = _activeSettings;
-                        window = _activeWindow;
+                        settings = ActiveSettings;
+                        window = ActiveWindow;
                         if (settings is null || window is null)
                         {
-                            _pendingForwardedArgs.Enqueue(forwardedArgs);
+                            PendingForwardedArgs.Enqueue(forwardedArgs);
                             continue;
                         }
                     }
@@ -327,85 +346,83 @@ public partial class App : Application
                 {
                     break;
                 }
-                catch (Exception ex)
+                catch (Exception exception)
                 {
-                    Log("Activation pipe listener encountered an error", ex, isRun: IsLogEnabled);
-                    try { await Task.Delay(500, token).ConfigureAwait(false); } catch { break; }
+                    Log("Activation pipe listener encountered an error", exception, isRun: IsLogEnabled);
+                    try { await Task.Delay(PipeRetryDelayMs, token).ConfigureAwait(false); } catch { break; }
                 }
             }
         }, CancellationToken.None);
     }
 
-    private void AttachWindowToActivationListener(AppSettings settings, MainWindow window)
+    void AttachWindowToActivationListener(AppSettings settings, MainWindow window)
     {
         List<string[]>? pending = null;
-        lock (_activationGate)
+        lock (ActivationGate)
         {
-            _activeSettings = settings;
-            _activeWindow = window;
-            if (_pendingForwardedArgs.Count > 0)
+            ActiveSettings = settings;
+            ActiveWindow = window;
+            if (PendingForwardedArgs.Count > 0)
             {
-                pending = [.. _pendingForwardedArgs];
-                _pendingForwardedArgs.Clear();
+                pending = [.. PendingForwardedArgs];
+                PendingForwardedArgs.Clear();
             }
         }
 
         if (pending is not null)
         {
-            foreach (var args in pending)
+            foreach (string[] args in pending)
             {
                 DispatchForwardedActivation(settings, window, args);
             }
         }
     }
 
-    private void DispatchForwardedActivation(AppSettings settings, MainWindow window, string[] forwardedArgs)
+    void DispatchForwardedActivation(AppSettings settings, MainWindow window, string[] forwardedArgs)
     {
-        var forwarded = ParseStartup(forwardedArgs);
+        (string? forwardedProfile, bool forwardedConnect) = ParseStartup(forwardedArgs);
         _ = Dispatcher.BeginInvoke(() =>
         {
-            try
+            _ = RunSafely(() =>
             {
                 window.Show();
                 if (window.WindowState == WindowState.Minimized)
                 {
                     window.WindowState = WindowState.Normal;
                 }
+
                 window.Activate();
 
-                var hasProfileRequest = !string.IsNullOrWhiteSpace(forwarded.Profile);
+                bool hasProfileRequest = !string.IsNullOrWhiteSpace(forwardedProfile);
                 if (hasProfileRequest &&
-                    !settings.Profiles.Any(p => string.Equals(p.Name, forwarded.Profile!.Trim(), StringComparison.OrdinalIgnoreCase)))
+                    !settings.Profiles.Any(profile =>
+                        string.Equals(profile.Name, forwardedProfile!.Trim(), StringComparison.OrdinalIgnoreCase)))
                 {
-                    Log($"Forwarded profile '{forwarded.Profile}' was not found; keeping active profile '{settings.ActiveProfileName}'", isRun: IsLogEnabled);
+                    Log($"Forwarded profile '{forwardedProfile}' was not found; keeping active profile '{settings.ActiveProfileName}'", isRun: IsLogEnabled);
                     hasProfileRequest = false;
                 }
 
-                if ((hasProfileRequest || forwarded.Connect) && _vpn is not null)
+                if ((hasProfileRequest || forwardedConnect) && Vpn is not null)
                 {
-                    var profileToSelect = hasProfileRequest ? forwarded.Profile : null;
-                    _ = RunSafelyAsync(_ => _vpn.SelectProfileAndConnectAsync(profileToSelect, forwarded.Connect));
+                    string? profileToSelect = hasProfileRequest ? forwardedProfile : null;
+                    _ = RunSafelyAsync(_ => Vpn.SelectProfileAndConnectAsync(profileToSelect, forwardedConnect));
                 }
-            }
-            catch (Exception ex)
-            {
-                Log("Handling secondary instance activation failed", ex, isRun: IsLogEnabled);
-            }
+            }, operationName: nameof(DispatchForwardedActivation));
         });
     }
 
-    private static bool TrySignalExistingInstance(string[] args)
+    static bool TrySignalExistingInstance(string[] args)
     {
         try
         {
-            using var client = new System.IO.Pipes.NamedPipeClientStream(
+            using var client = new NamedPipeClientStream(
                 ".",
-                ActivationPipeName,
-                System.IO.Pipes.PipeDirection.Out,
-                System.IO.Pipes.PipeOptions.CurrentUserOnly);
-            client.Connect(1500);
-            var payload = System.Text.Json.JsonSerializer.Serialize(args);
-            using var writer = new StreamWriter(client, new System.Text.UTF8Encoding(false));
+                AppConstants.ActivationPipeName,
+                PipeDirection.Out,
+                PipeOptions.CurrentUserOnly);
+            client.Connect(PipeClientConnectTimeoutMs);
+            string payload = JsonSerializer.Serialize(args);
+            using var writer = new StreamWriter(client, new UTF8Encoding(false));
             writer.Write(payload);
             writer.Flush();
             return true;
@@ -416,148 +433,150 @@ public partial class App : Application
         }
     }
 
-    private static bool IsElevated()
+    static bool IsElevated()
     {
         try
         {
-            using var identity = WindowsIdentity.GetCurrent();
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
             return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not determine the privilege level", ex, isRun: IsLogEnabled);
+            Log("Could not determine the privilege level", exception, isRun: IsLogEnabled);
             return false;
         }
     }
 
-    private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
+    #endregion
+
+    #region Shutdown And Unhandled Exceptions
+
+    void OnSessionEnding(object sender, SessionEndingCancelEventArgs eventArgs)
     {
-        Log($"Windows session ending ({e.ReasonSessionEnding}); tearing down tunnel and restoring system state cleanly", isRun: IsLogEnabled);
-        _activeWindow?.PrepareForSystemShutdown();
+        Log($"Windows session ending ({eventArgs.ReasonSessionEnding}); tearing down tunnel and restoring system state cleanly", isRun: IsLogEnabled);
+        ActiveWindow?.PrepareForSystemShutdown();
         PerformShutdownCleanup();
     }
 
-    private void OnSystemSessionEnding(object sender, Microsoft.Win32.SessionEndingEventArgs e)
+    void OnSystemSessionEnding(object sender, SessionEndingEventArgs eventArgs)
     {
-        Log($"SystemEvents session ending ({e.Reason}); tearing down tunnel and restoring system state cleanly", isRun: IsLogEnabled);
-        _activeWindow?.PrepareForSystemShutdown();
+        Log($"SystemEvents session ending ({eventArgs.Reason}); tearing down tunnel and restoring system state cleanly", isRun: IsLogEnabled);
+        ActiveWindow?.PrepareForSystemShutdown();
         PerformShutdownCleanup();
     }
 
-    protected override void OnExit(ExitEventArgs e)
+    void PerformShutdownCleanup()
     {
-        SessionEnding -= OnSessionEnding;
-        Microsoft.Win32.SystemEvents.SessionEnding -= OnSystemSessionEnding;
-        PerformShutdownCleanup();
-        base.OnExit(e);
-    }
-
-    private void PerformShutdownCleanup()
-    {
-        if (Interlocked.Exchange(ref _shutdownCleanupCompleted, 1) == 1)
+        if (Interlocked.Exchange(ref ShutdownCleanupCompleted, 1) == 1)
         {
             return;
         }
 
-        try { _shuttingDownEvent?.Set(); } catch { }
+        try { ShuttingDownEvent?.Set(); } catch { }
 
         try
         {
-            _activationListenerCts?.Cancel();
-            try { _activationListenerTask?.Wait(TimeSpan.FromSeconds(1)); } catch { }
-            _activationListenerCts?.Dispose();
-            _activationListenerCts = null;
-            _activationListenerTask = null;
+            ActivationListenerCancellation?.Cancel();
+            try { ActivationListenerTask?.Wait(TimeSpan.FromSeconds(ListenerStopWaitSeconds)); } catch { }
+            ActivationListenerCancellation?.Dispose();
+            ActivationListenerCancellation = null;
+            ActivationListenerTask = null;
         }
-        catch { }
+        catch
+        {
+            // Continue cleanup below.
+        }
 
         try
         {
-            // Tearing the session down here is what removes the routes and the adapter.
-            if (_vpn is not null && !_vpn.DisposeAsync().AsTask().Wait(ExitShutdownTimeout))
+            if (Vpn is not null && !Vpn.DisposeAsync().AsTask().Wait(ExitShutdownTimeout))
             {
                 Log("Shutdown exceeded ExitShutdownTimeout; forcing hosts and connectivity-guard cleanup", isRun: IsLogEnabled);
                 BridgeNameResolver.Clear();
                 WindowsConnectivityGuard.RestoreLeftovers();
             }
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Shutting the session down failed", ex, isRun: IsLogEnabled);
+            Log("Shutting the session down failed", exception, isRun: IsLogEnabled);
             BridgeNameResolver.Clear();
             WindowsConnectivityGuard.RestoreLeftovers();
         }
 
         try
         {
-            _shuttingDownEvent?.Reset();
-            _shuttingDownEvent?.Dispose();
-            _shuttingDownEvent = null;
+            ShuttingDownEvent?.Reset();
+            ShuttingDownEvent?.Dispose();
+            ShuttingDownEvent = null;
         }
-        catch { }
+        catch
+        {
+            // Non-critical shutdown handle cleanup.
+        }
 
         try
         {
-            _singleInstance?.ReleaseMutex();
-            _singleInstance?.Dispose();
-            _singleInstance = null;
+            SingleInstanceMutex?.ReleaseMutex();
+            SingleInstanceMutex?.Dispose();
+            SingleInstanceMutex = null;
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Releasing the single instance mutex failed", ex, isRun: IsLogEnabled);
+            Log("Releasing the single instance mutex failed", exception, isRun: IsLogEnabled);
         }
 
         Log("Tor VPN for Windows stopped", isRun: IsLogEnabled);
-        Logger.Flush();
+        Flush();
     }
 
-    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs eventArgs)
     {
-        Log("Unhandled exception on the UI thread", e.Exception, isRun: IsLogEnabled);
+        Log("Unhandled exception on the UI thread", eventArgs.Exception, isRun: IsLogEnabled);
 
         if (MainWindow is not { IsLoaded: true })
         {
-            e.Handled = true;
-            MessageBox.Show(e.Exception.Message, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
+            eventArgs.Handled = true;
+            MessageBox.Show(Strings.ErrorStartupFailed, Strings.ErrorTitle, MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
             return;
         }
 
-        if (Interlocked.Exchange(ref _dispatcherErrorActive, 1) == 0)
+        if (Interlocked.Exchange(ref DispatcherErrorActive, 1) == 0)
         {
             try
             {
                 MessageBox.Show(
-                    e.Exception.Message,
+                    Strings.ErrorActionFailed,
                     Strings.ErrorTitle,
                     MessageBoxButton.OK,
                     MessageBoxImage.Error);
             }
             finally
             {
-                Interlocked.Exchange(ref _dispatcherErrorActive, 0);
+                Interlocked.Exchange(ref DispatcherErrorActive, 0);
             }
         }
 
-        // The window stays usable: a failed action should not take the whole tunnel down with it.
-        e.Handled = true;
+        eventArgs.Handled = true;
     }
 
-    private static void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    static void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs eventArgs)
     {
-        if (e.ExceptionObject is Exception exception)
+        if (eventArgs.ExceptionObject is Exception exception)
         {
             Log("Unhandled exception", exception, isRun: IsLogEnabled);
         }
         else
         {
-            Log($"Unhandled non-exception error: {e.ExceptionObject}", isRun: IsLogEnabled);
+            Log($"Unhandled non-exception error: {eventArgs.ExceptionObject}", isRun: IsLogEnabled);
         }
     }
 
-    private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs eventArgs)
     {
-        Log("Unobserved task exception", e.Exception, isRun: IsLogEnabled);
-        e.SetObserved();
+        Log("Unobserved task exception", eventArgs.Exception, isRun: IsLogEnabled);
+        eventArgs.SetObserved();
     }
+
+    #endregion
 }

@@ -28,7 +28,7 @@
 
                 <Border x:Name="ModifiedBadge"
                         Grid.Column="2"
-                        Background="#228B5CF6"
+                        Background="{StaticResource AccentSoftTintBrush}"
                         BorderBrush="{StaticResource AccentBrush}"
                         BorderThickness="1"
                         CornerRadius="9"

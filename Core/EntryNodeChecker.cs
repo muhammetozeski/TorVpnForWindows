@@ -1,59 +1,58 @@
-using System.Net;
-
 namespace TorVpnForWindows.Core;
 
-/// <summary>
-/// Where the connection enters the Tor network.
-/// </summary>
+/// <summary>Identifies the first Tor entry relay or pluggable-transport bridge carrying active circuits.</summary>
 /// <param name="Address">
-/// The first hop's address and port. For a transport whose bridge address is only a placeholder,
-/// such as snowflake or meek, the transport's name, since no single address stands for it.
+/// First-hop <c>IP:port</c> address, or the canonical transport name (<c>meek</c>, <c>snowflake</c>)
+/// when the bridge line uses a placeholder address.
 /// </param>
-/// <param name="CountryCode">The first hop's country from Tor's own GeoIP data, when it has an address.</param>
+/// <param name="CountryCode">Two-letter uppercase GeoIP country code from Tor when resolvable, otherwise <c>null</c>.</param>
 public sealed record EntryInfo(string Address, string? CountryCode);
 
 /// <summary>
-/// Asks Tor which relay or bridge its circuits start at.
-///
-/// This is the address the local network sees the connection going to. With bridges it is one of
-/// the bridges from the settings; without them it is Tor's guard relay. It is never the address a
-/// website sees, which is the exit's.
+/// Queries Tor's active circuits through <see cref="TorControlClient"/> and maps the first-hop
+/// fingerprint back to configured <see cref="TorBridgeLine"/> entries, consensus network status, or
+/// cached descriptors.
 /// </summary>
 public static class EntryNodeChecker
 {
     const bool IsLogEnabled = true;
-    /// <summary>
-    /// Transports whose bridge line carries a documentation address instead of a real one. The
-    /// traffic goes to a front, a broker or a volunteer, not to that address.
-    /// </summary>
-    private static readonly string[] PlaceholderTransports = ["meek", "meek_lite", "snowflake", "webtunnel", "conjure"];
+    const string BuiltCircuitState = "BUILT";
+    const string PurposePrefix = "PURPOSE=";
+    const string PurposeGeneral = "PURPOSE=GENERAL";
+    const string PurposeConfluxLinked = "PURPOSE=CONFLUX_LINKED";
 
+    /// <summary>Queries the first hop of an established general-purpose circuit and resolves its GeoIP country.</summary>
+    /// <param name="control">Authenticated Tor control client.</param>
+    /// <param name="bridgeLines">Active bridge lines configured for this session.</param>
+    /// <param name="cancellationToken">Cancellation token aborting control queries.</param>
+    /// <returns>Resolved <see cref="EntryInfo"/>, or <c>null</c> when no built circuit or address is available.</returns>
     public static async Task<EntryInfo?> QueryAsync(
         TorControlClient control,
         IReadOnlyList<string> bridgeLines,
         CancellationToken cancellationToken)
     {
-        var circuits = await control.GetInfoLinesAsync("circuit-status", cancellationToken).ConfigureAwait(false);
-        var fingerprint = FirstHopOf(circuits);
-
+        IReadOnlyList<string> circuits = await control.GetCircuitStatusLinesAsync(cancellationToken).ConfigureAwait(false);
+        string? fingerprint = FirstHopOf(circuits);
         if (fingerprint is null)
         {
             return null;
         }
 
-        var address = FromBridgeLines(fingerprint, bridgeLines);
-
+        string? address = FromBridgeLines(fingerprint, bridgeLines);
         if (address is null)
         {
-            var status = await control.GetInfoLinesAsync($"ns/id/{fingerprint}", cancellationToken).ConfigureAwait(false);
-            address = FromNetworkStatus(status);
+            IReadOnlyList<string> statusLines = await control
+                .GetNetworkStatusLinesAsync(fingerprint, cancellationToken)
+                .ConfigureAwait(false);
+            address = FromNetworkStatus(statusLines);
         }
 
         if (address is null)
         {
-            // A bridge is not in the consensus, but Tor keeps the descriptor it fetched from it.
-            var descriptor = await control.GetInfoLinesAsync($"desc/id/{fingerprint}", cancellationToken).ConfigureAwait(false);
-            address = FromDescriptor(descriptor);
+            IReadOnlyList<string> descriptorLines = await control
+                .GetDescriptorLinesAsync(fingerprint, cancellationToken)
+                .ConfigureAwait(false);
+            address = FromDescriptor(descriptorLines);
         }
 
         if (address is null)
@@ -63,7 +62,7 @@ public static class EntryNodeChecker
         }
 
         string? country = null;
-        if (TryHostOf(address, out var host))
+        if (TryHostOf(address, out string host))
         {
             country = await control.LookupCountryAsync(host, cancellationToken).ConfigureAwait(false);
         }
@@ -71,34 +70,30 @@ public static class EntryNodeChecker
         return new EntryInfo(address, country?.ToUpperInvariant());
     }
 
-    /// <summary>
-    /// The identity fingerprint of the first hop of a built general-purpose circuit, from the lines of
-    /// "GETINFO circuit-status". A conflux leg counts, since it carries ordinary traffic too.
-    /// </summary>
+    /// <summary>Extracts the 40-hex identity fingerprint of the first hop from <c>GETINFO circuit-status</c> lines.</summary>
+    /// <param name="circuitLines">Raw circuit status lines.</param>
+    /// <returns>Uppercase 40-hex fingerprint, or <c>null</c> if no built general circuit is present.</returns>
     public static string? FirstHopOf(IEnumerable<string> circuitLines)
     {
-        foreach (var line in circuitLines)
+        foreach (string line in circuitLines)
         {
-            var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
-            // <id> BUILT <path> [KEY=VALUE ...]
-            if (fields.Length < 3 || fields[1] != "BUILT" || (!fields[2].StartsWith('$') && fields[2].Contains('=')))
+            string[] fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length < 3 || fields[1] != BuiltCircuitState || (!fields[2].StartsWith('$') && fields[2].Contains('=')))
             {
                 continue;
             }
 
-            var purpose = fields.FirstOrDefault(f => f.StartsWith("PURPOSE=", StringComparison.Ordinal));
-            if (purpose is not null && purpose != "PURPOSE=GENERAL" && purpose != "PURPOSE=CONFLUX_LINKED")
+            string? purpose = fields.FirstOrDefault(static field => field.StartsWith(PurposePrefix, StringComparison.Ordinal));
+            if (purpose is not null && purpose != PurposeGeneral && purpose != PurposeConfluxLinked)
             {
                 continue;
             }
 
-            // $FINGERPRINT~nickname or $FINGERPRINT=nickname
-            var first = fields[2].Split(',')[0].TrimStart('$');
-            var end = first.IndexOfAny(['~', '=']);
-            var fingerprint = end < 0 ? first : first[..end];
+            string firstHop = fields[2].Split(',')[0].TrimStart('$');
+            int separatorIndex = firstHop.IndexOfAny(['~', '=']);
+            string fingerprint = separatorIndex < 0 ? firstHop : firstHop[..separatorIndex];
 
-            if (fingerprint.Length == 40 && fingerprint.All(Uri.IsHexDigit))
+            if (TorBridgeLine.IsRelayFingerprint(fingerprint))
             {
                 return fingerprint.ToUpperInvariant();
             }
@@ -108,58 +103,52 @@ public static class EntryNodeChecker
     }
 
     /// <summary>
-    /// The address of the configured bridge line carrying this fingerprint: "IP:port", or the
-    /// transport's name when the line's address is only a placeholder.
+    /// Matches <paramref name="fingerprint"/> against parsed <see cref="TorBridgeLine"/> entries,
+    /// returning the bridge's <c>IP:port</c> or its canonical transport name for placeholder transports.
     /// </summary>
+    /// <param name="fingerprint">40-character hexadecimal relay fingerprint.</param>
+    /// <param name="bridgeLines">Configured bridge lines.</param>
+    /// <returns>Matched endpoint or canonical transport name, or <c>null</c> when unmatched.</returns>
     public static string? FromBridgeLines(string fingerprint, IEnumerable<string> bridgeLines)
     {
         string? unkeyedPlaceholder = null;
 
-        foreach (var rawLine in bridgeLines)
+        foreach (string rawLine in bridgeLines)
         {
-            var cleanLine = TorVpnForWindows.Config.BridgeProvider.StripBridgeDirective(rawLine);
-            var fields = cleanLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (fields.Length == 0)
+            if (!TorBridgeLine.TryParse(rawLine, out TorBridgeLine? parsedLine) || parsedLine is null)
             {
                 continue;
             }
 
-            // [transport] address:port [fingerprint] [arguments]
-            var hasTransport = fields.Length > 1 && !fields[0].Contains(':');
-            var transport = hasTransport ? fields[0] : null;
-            var address = hasTransport ? fields[1] : fields[0];
+            bool matchesFingerprint =
+                string.Equals(parsedLine.Fingerprint, fingerprint, StringComparison.OrdinalIgnoreCase);
 
-            if (!fields.Any(f => f.Equals(fingerprint, StringComparison.OrdinalIgnoreCase)))
+            if (!matchesFingerprint)
             {
-                var hasAnyFingerprint = fields.Any(f => f.Length == 40 && f.All(Uri.IsHexDigit));
-                if (!hasAnyFingerprint && transport is not null &&
-                    PlaceholderTransports.Contains(transport, StringComparer.OrdinalIgnoreCase))
+                if (parsedLine.Fingerprint is null && parsedLine.UsesPlaceholderAddress)
                 {
-                    unkeyedPlaceholder ??= transport.Replace("_lite", string.Empty, StringComparison.OrdinalIgnoreCase);
+                    unkeyedPlaceholder ??= parsedLine.CanonicalTransport;
                 }
 
                 continue;
             }
 
-            if (transport is not null && PlaceholderTransports.Contains(transport, StringComparer.OrdinalIgnoreCase))
-            {
-                return transport.Replace("_lite", string.Empty, StringComparison.OrdinalIgnoreCase);
-            }
-
-            return address;
+            return parsedLine.UsesPlaceholderAddress
+                ? parsedLine.CanonicalTransport
+                : parsedLine.Endpoint;
         }
 
         return unkeyedPlaceholder;
     }
 
-    /// <summary>"IP:ORPort" from the "r" line of a network status entry.</summary>
+    /// <summary>Extracts <c>IP:ORPort</c> from the <c>r</c> line of a Tor network-status block.</summary>
+    /// <param name="lines">Network-status lines returned by <c>GETINFO ns/id/...</c>.</param>
+    /// <returns>Formatted <c>IP:port</c>, or <c>null</c> if absent.</returns>
     public static string? FromNetworkStatus(IEnumerable<string> lines)
     {
-        foreach (var line in lines)
+        foreach (string line in lines)
         {
-            // r nickname identity digest date time IP ORPort DirPort
-            var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
+            string[] fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length >= 8 && fields[0] == "r" && IPAddress.TryParse(fields[6], out _))
             {
                 return $"{fields[6]}:{fields[7]}";
@@ -169,14 +158,14 @@ public static class EntryNodeChecker
         return null;
     }
 
-    /// <summary>"IP:ORPort" from the "router" line of a server descriptor.</summary>
+    /// <summary>Extracts <c>IP:ORPort</c> from the <c>router</c> line of a Tor server descriptor.</summary>
+    /// <param name="lines">Descriptor lines returned by <c>GETINFO desc/id/...</c>.</param>
+    /// <returns>Formatted <c>IP:port</c>, or <c>null</c> if absent.</returns>
     public static string? FromDescriptor(IEnumerable<string> lines)
     {
-        foreach (var line in lines)
+        foreach (string line in lines)
         {
-            // router nickname IP ORPort SOCKSPort DirPort
-            var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
+            string[] fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length >= 4 && fields[0] == "router" && IPAddress.TryParse(fields[2], out _))
             {
                 return $"{fields[2]}:{fields[3]}";
@@ -186,7 +175,7 @@ public static class EntryNodeChecker
         return null;
     }
 
-    private static bool TryHostOf(string address, out string host)
+    static bool TryHostOf(string address, out string host)
     {
         if (NetworkProbe.TrySplitHostPort(address, out host, out _))
         {

@@ -1,15 +1,17 @@
 namespace TorVpnForWindows.Config;
 
 /// <summary>
-/// Approximate centre of each country, used to place the marker on the status map.
-///
-/// These are rough interior points rather than true centroids: for a marker a few pixels across on
-/// a map 720 units wide, a country's rough middle is indistinguishable from its exact one, and a
-/// true centroid can fall outside a country with an awkward shape.
+/// Maps ISO 3166-1 alpha-2 country codes to interior latitude/longitude coordinates and projects them
+/// onto the equirectangular world map canvas displayed on the main window.
 /// </summary>
 public static class CountryLocations
 {
-    private static readonly Dictionary<string, (double Latitude, double Longitude)> Centres =
+    const double HalfLongitudeRange = 180.0;
+    const double FullLongitudeRange = 360.0;
+    const double MaxLatitudeDegrees = 90.0;
+    const double FullLatitudeRange = 180.0;
+
+    static readonly Dictionary<string, (double Latitude, double Longitude)> Centres =
         new(StringComparer.OrdinalIgnoreCase)
         {
             ["ad"] = (42.5, 1.5),
@@ -101,20 +103,23 @@ public static class CountryLocations
         };
 
     /// <summary>
-    /// Position of a country on the status map, in the map's own coordinates, or null when the
-    /// country is not in the table.
+    /// Projects <paramref name="countryCode"/> into equirectangular canvas coordinates matching
+    /// <c>Assets\Build-WorldMap.ps1</c>.
     /// </summary>
+    /// <param name="countryCode">Two-letter ISO country code.</param>
+    /// <param name="mapWidth">Width of the target map canvas in device-independent pixels.</param>
+    /// <param name="mapHeight">Height of the target map canvas in device-independent pixels.</param>
+    /// <returns>Projected <c>(X, Y)</c> coordinates, or <c>null</c> when the country code is unknown.</returns>
     public static (double X, double Y)? Project(string? countryCode, double mapWidth, double mapHeight)
     {
-        if (string.IsNullOrWhiteSpace(countryCode) || !Centres.TryGetValue(countryCode.Trim(), out var centre))
+        if (string.IsNullOrWhiteSpace(countryCode) ||
+            !Centres.TryGetValue(countryCode.Trim(), out (double Latitude, double Longitude) centre))
         {
             return null;
         }
 
-        // Equirectangular, matching how Assets\Build-WorldMap.ps1 projected the outlines.
-        var x = (centre.Longitude + 180.0) / 360.0 * mapWidth;
-        var y = (90.0 - centre.Latitude) / 180.0 * mapHeight;
-
-        return (x, y);
+        double xCoordinate = (centre.Longitude + HalfLongitudeRange) / FullLongitudeRange * mapWidth;
+        double yCoordinate = (MaxLatitudeDegrees - centre.Latitude) / FullLatitudeRange * mapHeight;
+        return (xCoordinate, yCoordinate);
     }
 }

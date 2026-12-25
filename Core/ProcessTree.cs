@@ -1,170 +1,132 @@
-using System.Diagnostics;
-using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using Windows.Win32;
+using Windows.Win32.System.Diagnostics.ToolHelp;
 
 namespace TorVpnForWindows.Core;
 
 /// <summary>
-/// Walks a process and everything it started.
-///
-/// Needed because a launcher on PATH is often not the program itself. A scoop shim, for example, is
-/// a small executable that starts the real tool as a separate process, so permitting the shim in
-/// the kill switch permits nothing that actually talks to the network.
+/// Walks a helper process and all of its descendants via ToolHelp32 snapshots so real binaries spawned
+/// behind launchers or pluggable-transport sub-processes receive exact-path permissions.
 /// </summary>
-public static partial class ProcessTree
+public static class ProcessTree
 {
     const bool IsLogEnabled = true;
-    private const uint Th32csSnapProcess = 0x00000002;
-    private const int MaxExeFile = 260;
 
     /// <summary>
-    /// Image paths of a process and all of its descendants. Paths that cannot be read, which
-    /// happens for processes that exit while being enumerated, are skipped.
+    /// Collects unique canonical executable image paths for <paramref name="rootProcessId"/> and all
+    /// live descendants accepted by <paramref name="includeProcess"/>.
     /// </summary>
+    /// <param name="rootProcessId">Root process identifier to traverse from.</param>
+    /// <param name="includeProcess">Optional predicate (such as job membership) gating which PIDs are inspected.</param>
+    /// <returns>Deduplicated list of readable executable image paths.</returns>
     public static IReadOnlyList<string> GetImagePaths(int rootProcessId, Func<int, bool>? includeProcess = null)
     {
-        var paths = new List<string>();
-        var pids = CollectTree(rootProcessId);
+        List<string> paths = [];
+        List<int> processIds = CollectTree(rootProcessId);
 
-        foreach (var pid in pids)
+        foreach (int processId in processIds)
         {
-            if (includeProcess is not null && !includeProcess(pid)) continue;
+            if (includeProcess is not null && !includeProcess(processId))
+            {
+                continue;
+            }
+
             try
             {
-                var path = ExecutablePaths.ImagePathOfProcess(pid);
-
-                if (path is not null && !paths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                string? imagePath = ExecutablePaths.ImagePathOfProcess(processId);
+                if (imagePath is not null && !paths.Contains(imagePath, StringComparer.OrdinalIgnoreCase))
                 {
-                    paths.Add(path);
+                    paths.Add(imagePath);
                 }
             }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
             {
-                // Already gone.
+                // Process exited during traversal.
             }
-            catch (Exception ex)
+            catch (Exception exception)
             {
-                Log($"Could not read the image path of PID {pid}: {ex.GetType().Name}", isRun: IsLogEnabled);
+                Log($"Could not read the image path of PID {processId}: {exception.GetType().Name}", isRun: IsLogEnabled);
             }
         }
 
         return paths;
     }
 
-    private static List<int> CollectTree(int rootProcessId)
+    static List<int> CollectTree(int rootProcessId)
     {
-        var result = new List<int> { rootProcessId };
-
+        List<int> result = [rootProcessId];
         Dictionary<int, List<int>> childrenByParent;
 
         try
         {
             childrenByParent = BuildParentMap();
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Could not enumerate the process table", ex, isRun: IsLogEnabled);
+            Log("Could not enumerate the process table", exception, isRun: IsLogEnabled);
             return result;
         }
 
-        var queue = new Queue<int>();
-        queue.Enqueue(rootProcessId);
+        var pending = new Queue<int>();
+        pending.Enqueue(rootProcessId);
 
-        while (queue.Count > 0)
+        while (pending.Count > 0)
         {
-            var pid = queue.Dequeue();
-
-            if (!childrenByParent.TryGetValue(pid, out var children))
+            int currentProcessId = pending.Dequeue();
+            if (!childrenByParent.TryGetValue(currentProcessId, out List<int>? children))
             {
                 continue;
             }
 
-            foreach (var child in children)
+            foreach (int childProcessId in children)
             {
-                if (result.Contains(child))
+                if (result.Contains(childProcessId))
                 {
-                    continue; // Guard against a cycle from a reused identifier.
+                    continue; // Guard against PID-reuse cycles.
                 }
 
-                result.Add(child);
-                queue.Enqueue(child);
+                result.Add(childProcessId);
+                pending.Enqueue(childProcessId);
             }
         }
 
         return result;
     }
 
-    private static Dictionary<int, List<int>> BuildParentMap()
+    static Dictionary<int, List<int>> BuildParentMap()
     {
-        var map = new Dictionary<int, List<int>>();
-        var snapshot = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
+        var childrenByParent = new Dictionary<int, List<int>>();
+        using SafeFileHandle snapshot = PInvoke.CreateToolhelp32Snapshot_SafeHandle(
+            CREATE_TOOLHELP_SNAPSHOT_FLAGS.TH32CS_SNAPPROCESS,
+            0);
 
-        if (snapshot == nint.Zero || snapshot == -1)
+        if (snapshot.IsInvalid)
         {
             throw new InvalidOperationException(
                 $"CreateToolhelp32Snapshot failed (Win32 error {Marshal.GetLastWin32Error()}).");
         }
 
-        try
+        var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>() };
+        if (!PInvoke.Process32FirstW(snapshot, ref entry))
         {
-            var entry = new ProcessEntry32 { Size = (uint)Marshal.SizeOf<ProcessEntry32>() };
-
-            if (!Process32FirstW(snapshot, ref entry))
-            {
-                return map;
-            }
-
-            do
-            {
-                var parent = (int)entry.ParentProcessId;
-                var pid = (int)entry.ProcessId;
-
-                if (!map.TryGetValue(parent, out var list))
-                {
-                    list = [];
-                    map[parent] = list;
-                }
-
-                list.Add(pid);
-            }
-            while (Process32NextW(snapshot, ref entry));
-        }
-        finally
-        {
-            CloseHandle(snapshot);
+            return childrenByParent;
         }
 
-        return map;
+        do
+        {
+            int parentProcessId = (int)entry.th32ParentProcessID;
+            int processId = (int)entry.th32ProcessID;
+
+            if (!childrenByParent.TryGetValue(parentProcessId, out List<int>? children))
+            {
+                children = [];
+                childrenByParent[parentProcessId] = children;
+            }
+
+            children.Add(processId);
+        }
+        while (PInvoke.Process32NextW(snapshot, ref entry));
+
+        return childrenByParent;
     }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct ProcessEntry32
-    {
-        public uint Size;
-        public uint Usage;
-        public uint ProcessId;
-        public nint DefaultHeapId;
-        public uint ModuleId;
-        public uint Threads;
-        public uint ParentProcessId;
-        public int PriorityClassBase;
-        public uint Flags;
-
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = MaxExeFile)]
-        public string ExeFile;
-    }
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial nint CreateToolhelp32Snapshot(uint flags, uint processId);
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool Process32FirstW(nint snapshot, ref ProcessEntry32 entry);
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool Process32NextW(nint snapshot, ref ProcessEntry32 entry);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool CloseHandle(nint handle);
 }

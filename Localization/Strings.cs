@@ -27,6 +27,7 @@ internal static class Strings
     public static string AppTitle = AppConstants.DisplayName;
     public static string ErrorStartupFailed = "Uygulama başlatılamadı. Ayrıntılar log dosyasına kaydedildi.";
     public static string ErrorActionFailed = "İşlem tamamlanamadı. Ayrıntılar günlükte; mevcut ayarlar korundu.";
+    public static string ErrorSettingsCorrupt = "Ayar dosyası okunamadı ve değiştirilmeden bırakıldı; uygulama geçici kurtarma ayarlarıyla açıldı.";
     public static string AppSubtitle = "Tüm trafik Tor üzerinden";
 
     // ---- tabs ----
@@ -62,6 +63,24 @@ internal static class Strings
     public static string HintWaitingForNetwork = "Bir ağa bağlanınca Tor'a bağlanılacak.";
     public static string HintWaitingForNetworkBlocked =
         "Bir ağa bağlanınca Tor'a bağlanılacak. O zamana kadar internet engelli.";
+    public static string HintConnectionFailed = "Bağlantı kurulamadı. Ayrıntılar günlük sekmesinde.";
+
+    // ---- status notices ----
+    public static string StatusProfileChanged = "Profil değiştirildi.";
+    public static string StatusRestartingConnection = "Bağlantı yeniden başlatılıyor.";
+    public static string StatusSettingsChanged = "Ayarlar değiştirildi.";
+    public static string StatusNetworkChanged = "Ağ değişti.";
+    public static string StatusNetworkLost = "Ağ bağlantısı kesildi.";
+    public static string StatusTunnelUnverified = "Tünel açık ancak üzerinden henüz internete ulaşılamadı.";
+    public static string StatusTunnelBlocked =
+        "Tor çalışıyor ancak tünelden gönderilen trafik bilgisayardan çıkmadan engelleniyor. Başka bir güvenlik yazılımı filtreliyor olabilir.";
+    public static string StatusTunnelBlockedByClientsFormat =
+        "Trafik bilgisayardan çıkmadan engelleniyor; büyük olasılıkla {0} içindeki bir kill switch engelliyor. Kapatıp ya da bağlantısını kesip yeniden bağlanın.";
+    public static string StatusConflictConnectedSuffix = "(bağlı)";
+    public static string StatusTunnelBlockedByAdaptersFormat =
+        "Trafik bilgisayardan çıkmadan engelleniyor. Başka bir tünel etkin ({0}); istemcisinde kill switch varsa kapatıp yeniden bağlanın.";
+    public static string StatusTorStoppedUnexpectedlyFormat = "Tor beklenmedik biçimde durdu (çıkış kodu {0}).";
+    public static string StatusTunnelStoppedUnexpectedlyFormat = "Tünel beklenmedik biçimde durdu (çıkış kodu {0}).";
 
     // ---- status card ----
     public static string StatusEntryAddress = "Giriş adresi";

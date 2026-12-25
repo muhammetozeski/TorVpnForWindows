@@ -8,29 +8,66 @@
 
             <ui:LogSourceToBrushConverter x:Key="LogSourceToBrush" />
 
-            <!-- Palette -->
+            <!-- Palette synchronized with Ui/UiTheme.cs -->
             <Color x:Key="BackgroundColor">#FF13151A</Color>
             <Color x:Key="SurfaceColor">#FF1B1E26</Color>
             <Color x:Key="SurfaceRaisedColor">#FF232733</Color>
+            <Color x:Key="SurfaceHoverColor">#FF2C3140</Color>
+            <Color x:Key="SurfacePressedColor">#FF373D4E</Color>
+            <Color x:Key="SwitchTrackOffColor">#FF343A49</Color>
+            <Color x:Key="ComboHighlightColor">#FF343B4C</Color>
+            <Color x:Key="InputBackgroundColor">#FF14171E</Color>
+            <Color x:Key="ProgressTrackColor">#FF262B37</Color>
+            <Color x:Key="ScrollBarThumbColor">#FF3A4152</Color>
+            <Color x:Key="ScrollBarThumbHoverColor">#FF556180</Color>
             <Color x:Key="BorderColor">#FF2E3342</Color>
             <Color x:Key="TextColor">#FFE7EAF2</Color>
             <Color x:Key="MutedColor">#FF8D96AC</Color>
             <Color x:Key="AccentColor">#FF8B5CF6</Color>
             <Color x:Key="AccentDeepColor">#FF6D28D9</Color>
+            <Color x:Key="AccentSoftTintColor">#228B5CF6</Color>
+            <Color x:Key="ModifiedRowTintColor">#1E8B5CF6</Color>
+            <Color x:Key="ModifiedRowBorderColor">#668B5CF6</Color>
             <Color x:Key="SuccessColor">#FF3FB950</Color>
             <Color x:Key="DangerColor">#FFF85149</Color>
             <Color x:Key="WarningColor">#FFD9A441</Color>
+            <Color x:Key="MapLandFillColor">#FF2B3141</Color>
+            <Color x:Key="MapLandStrokeColor">#FF3A4256</Color>
+            <Color x:Key="LogSurfaceColor">#FF101319</Color>
+            <Color x:Key="ToastBackdropColor">#CC000000</Color>
+            <Color x:Key="LogAppColor">#FFD7DCE8</Color>
+            <Color x:Key="LogTorColor">#FFB794F6</Color>
+            <Color x:Key="LogSingBoxColor">#FF6FBF8B</Color>
 
             <SolidColorBrush x:Key="BackgroundBrush" Color="{StaticResource BackgroundColor}" />
             <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SurfaceColor}" />
             <SolidColorBrush x:Key="SurfaceRaisedBrush" Color="{StaticResource SurfaceRaisedColor}" />
+            <SolidColorBrush x:Key="SurfaceHoverBrush" Color="{StaticResource SurfaceHoverColor}" />
+            <SolidColorBrush x:Key="SurfacePressedBrush" Color="{StaticResource SurfacePressedColor}" />
+            <SolidColorBrush x:Key="SwitchTrackOffBrush" Color="{StaticResource SwitchTrackOffColor}" />
+            <SolidColorBrush x:Key="ComboHighlightBrush" Color="{StaticResource ComboHighlightColor}" />
+            <SolidColorBrush x:Key="InputBackgroundBrush" Color="{StaticResource InputBackgroundColor}" />
+            <SolidColorBrush x:Key="ProgressTrackBrush" Color="{StaticResource ProgressTrackColor}" />
+            <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="{StaticResource ScrollBarThumbColor}" />
+            <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="{StaticResource ScrollBarThumbHoverColor}" />
             <SolidColorBrush x:Key="BorderBrush" Color="{StaticResource BorderColor}" />
             <SolidColorBrush x:Key="TextBrush" Color="{StaticResource TextColor}" />
             <SolidColorBrush x:Key="MutedBrush" Color="{StaticResource MutedColor}" />
             <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource AccentColor}" />
+            <SolidColorBrush x:Key="AccentDeepBrush" Color="{StaticResource AccentDeepColor}" />
+            <SolidColorBrush x:Key="AccentSoftTintBrush" Color="{StaticResource AccentSoftTintColor}" />
+            <SolidColorBrush x:Key="ModifiedRowTintBrush" Color="{StaticResource ModifiedRowTintColor}" />
+            <SolidColorBrush x:Key="ModifiedRowBorderBrush" Color="{StaticResource ModifiedRowBorderColor}" />
             <SolidColorBrush x:Key="SuccessBrush" Color="{StaticResource SuccessColor}" />
             <SolidColorBrush x:Key="DangerBrush" Color="{StaticResource DangerColor}" />
             <SolidColorBrush x:Key="WarningBrush" Color="{StaticResource WarningColor}" />
+            <SolidColorBrush x:Key="MapLandFillBrush" Color="{StaticResource MapLandFillColor}" />
+            <SolidColorBrush x:Key="MapLandStrokeBrush" Color="{StaticResource MapLandStrokeColor}" />
+            <SolidColorBrush x:Key="LogSurfaceBrush" Color="{StaticResource LogSurfaceColor}" />
+            <SolidColorBrush x:Key="ToastBackdropBrush" Color="{StaticResource ToastBackdropColor}" />
+            <SolidColorBrush x:Key="LogAppBrush" Color="{StaticResource LogAppColor}" />
+            <SolidColorBrush x:Key="LogTorBrush" Color="{StaticResource LogTorColor}" />
+            <SolidColorBrush x:Key="LogSingBoxBrush" Color="{StaticResource LogSingBoxColor}" />
 
             <FontFamily x:Key="UiFont">Segoe UI Variable Text, Segoe UI</FontFamily>
             <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Courier New</FontFamily>
@@ -92,10 +129,10 @@
                             </Border>
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Chrome" Property="Background" Value="#FF2C3140" />
+                                    <Setter TargetName="Chrome" Property="Background" Value="{StaticResource SurfaceHoverBrush}" />
                                 </Trigger>
                                 <Trigger Property="IsPressed" Value="True">
-                                    <Setter TargetName="Chrome" Property="Background" Value="#FF373D4E" />
+                                    <Setter TargetName="Chrome" Property="Background" Value="{StaticResource SurfacePressedBrush}" />
                                 </Trigger>
                                 <Trigger Property="IsEnabled" Value="False">
                                     <Setter Property="Opacity" Value="0.45" />
@@ -118,7 +155,7 @@
                 <Setter Property="FontSize" Value="16" />
             </Style>
 
-            <!-- The big round power button -->
+            <!-- Power button -->
             <Style TargetType="ToggleButton" x:Key="PowerButton">
                 <Setter Property="Width" Value="132" />
                 <Setter Property="Height" Value="132" />
@@ -184,7 +221,7 @@
                             <Border x:Name="Track"
                                     Width="40" Height="22"
                                     CornerRadius="11"
-                                    Background="#FF343A49"
+                                    Background="{StaticResource SwitchTrackOffBrush}"
                                     BorderBrush="{StaticResource BorderBrush}"
                                     BorderThickness="1">
                                 <Ellipse x:Name="Knob"
@@ -209,14 +246,7 @@
                 </Setter>
             </Style>
 
-            <!--
-                ComboBox.
-
-                The stock template keeps its own light chrome, so setting only Background and
-                Foreground leaves light text on a light box and the selection reads as empty. The
-                template below replaces the chrome outright, including the drop-down popup, which
-                also renders light by default.
-            -->
+            <!-- ComboBox -->
             <Style TargetType="ComboBoxItem">
                 <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
                 <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
@@ -234,7 +264,7 @@
                             </Border>
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsHighlighted" Value="True">
-                                    <Setter TargetName="Chrome" Property="Background" Value="#FF343B4C" />
+                                    <Setter TargetName="Chrome" Property="Background" Value="{StaticResource ComboHighlightBrush}" />
                                 </Trigger>
                                 <Trigger Property="IsSelected" Value="True">
                                     <Setter TargetName="Chrome" Property="Background" Value="{StaticResource AccentBrush}" />
@@ -341,7 +371,7 @@
                 <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
                 <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
                 <Setter Property="CaretBrush" Value="{StaticResource TextBrush}" />
-                <Setter Property="Background" Value="#FF14171E" />
+                <Setter Property="Background" Value="{StaticResource InputBackgroundBrush}" />
                 <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
                 <Setter Property="BorderThickness" Value="1" />
                 <Setter Property="Padding" Value="8,6" />
@@ -376,12 +406,6 @@
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="TabItem">
-                            <!--
-                                The hand cursor goes on the header, not on the TabItem. The page a tab
-                                shows is the TabItem's logical child, and WPF routes the cursor query
-                                through logical parents as well as visual ones, so a cursor set on the
-                                TabItem itself turned the whole page into a clickable-looking surface.
-                            -->
                             <Grid Cursor="Hand">
                                 <Border x:Name="Chrome" Background="Transparent" Padding="16,9">
                                     <ContentPresenter ContentSource="Header"
@@ -412,7 +436,7 @@
             <!-- Progress -->
             <Style TargetType="ProgressBar">
                 <Setter Property="Height" Value="4" />
-                <Setter Property="Background" Value="#FF262B37" />
+                <Setter Property="Background" Value="{StaticResource ProgressTrackBrush}" />
                 <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
                 <Setter Property="BorderThickness" Value="0" />
                 <Setter Property="Template">
@@ -429,13 +453,7 @@
                 </Setter>
             </Style>
 
-            <!--
-                ScrollBar.
-
-                Setting Width alone gave the horizontal bar a nine pixel width and its natural
-                height, which rendered as a small block floating under the log. Each orientation
-                gets its own template and its own dimension.
-            -->
+            <!-- ScrollBar -->
             <Style TargetType="RepeatButton" x:Key="ScrollBarTrackButton">
                 <Setter Property="Focusable" Value="False" />
                 <Setter Property="IsTabStop" Value="False" />
@@ -455,12 +473,12 @@
                     <Setter.Value>
                         <ControlTemplate TargetType="Thumb">
                             <Border x:Name="Bar"
-                                    Background="#FF3A4152"
+                                    Background="{StaticResource ScrollBarThumbBrush}"
                                     CornerRadius="4"
                                     Margin="2" />
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Bar" Property="Background" Value="#FF556180" />
+                                    <Setter TargetName="Bar" Property="Background" Value="{StaticResource ScrollBarThumbHoverBrush}" />
                                 </Trigger>
                             </ControlTemplate.Triggers>
                         </ControlTemplate>

@@ -3,34 +3,36 @@ using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using Microsoft.Win32;
 using TorVpnForWindows.Core;
 using TorVpnForWindows.Localization;
 
 namespace TorVpnForWindows.Ui;
 
 /// <summary>
-/// Edits one program list. Programs are added from the ones running now or by choosing an
-/// executable, and every entry is kept as the exact path the file system resolves it to, so the
-/// list holds precisely what the rules will match. Typing a name is deliberately not offered.
-///
-/// The window edits its own copy. <see cref="Changed"/> and <see cref="Entries"/> tell the caller
-/// what to save once it closes, so a list is applied once rather than after every click.
+/// Modal editor for a single program list. Executables are added from currently running processes
+/// or via file selection and persisted as canonical filesystem paths so rules match unambiguously.
 /// </summary>
 public partial class ProgramListWindow : Window
 {
     const bool IsLogEnabled = true;
-    private readonly List<string> _entries;
-    private readonly HashSet<string> _listedIdentities = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ObservableCollection<ProgramRow> _listed = [];
-    private readonly ObservableCollection<ProgramRow> _running = [];
-    private IReadOnlyList<RunningProgram> _allRunning = [];
-    private bool _loadingRunning;
 
+    readonly List<string> EntryPaths;
+    readonly HashSet<string> ListedIdentities = new(StringComparer.OrdinalIgnoreCase);
+    readonly ObservableCollection<ProgramRow> ListedRows = [];
+    readonly ObservableCollection<ProgramRow> RunningRows = [];
+    IReadOnlyList<RunningProgram> AllRunningPrograms = [];
+    bool IsLoadingRunning;
+
+    /// <summary>Initializes the modal window with a working copy of <paramref name="entries"/>.</summary>
+    /// <param name="title">Window and section title.</param>
+    /// <param name="description">Explanatory text describing how this list affects traffic.</param>
+    /// <param name="entries">Initial list of executable paths.</param>
     public ProgramListWindow(string title, string description, IEnumerable<string> entries)
     {
         InitializeComponent();
 
-        _entries = entries.ToList();
+        EntryPaths = entries.ToList();
 
         Title = title;
         TitleText.Text = title;
@@ -44,39 +46,41 @@ public partial class ProgramListWindow : Window
         CloseButton.Content = Strings.ListWindowClose;
         ListedEmpty.Text = Strings.ListWindowEmpty;
 
-        ListedBox.ItemsSource = _listed;
-        RunningBox.ItemsSource = _running;
+        ListedBox.ItemsSource = ListedRows;
+        RunningBox.ItemsSource = RunningRows;
 
         RebuildListed();
 
-        Loaded += async (_, _) => await RefreshRunningAsync();
+        Loaded += OnWindowLoaded;
         SourceInitialized += (_, _) => WindowChromeHelper.UseDarkTitleBar(this);
     }
 
-    /// <summary>Whether the list differs from the one the window was opened with.</summary>
+    /// <summary>Whether the user added or removed at least one entry during this session.</summary>
     public bool Changed { get; private set; }
 
-    /// <summary>The list as it stands, exact paths.</summary>
-    public IReadOnlyList<string> Entries => _entries;
+    /// <summary>Current normalized executable paths stored in this editor.</summary>
+    public IReadOnlyList<string> Entries => EntryPaths;
 
-    private void RebuildListed()
+    #region List Management
+
+    void RebuildListed()
     {
-        _listed.Clear();
-        _listedIdentities.Clear();
+        ListedRows.Clear();
+        ListedIdentities.Clear();
 
-        foreach (var path in _entries)
+        foreach (string path in EntryPaths)
         {
-            _listedIdentities.Add(path);
-            var resolvedTargets = ExecutablePaths.ResolveInstalledTargets(path);
-            foreach (var resolved in resolvedTargets)
+            ListedIdentities.Add(path);
+            IReadOnlyList<string> resolvedTargets = ExecutablePaths.ResolveInstalledTargets(path);
+            foreach (string resolved in resolvedTargets)
             {
-                _listedIdentities.Add(resolved);
+                ListedIdentities.Add(resolved);
             }
 
-            var displayTarget = resolvedTargets.Count > 0 ? resolvedTargets[0] : path;
-            var exists = resolvedTargets.Count > 0 || File.Exists(path);
+            string displayTarget = resolvedTargets.Count > 0 ? resolvedTargets[0] : path;
+            bool exists = resolvedTargets.Count > 0 || File.Exists(path);
 
-            _listed.Add(new ProgramRow(
+            ListedRows.Add(new ProgramRow(
                 path,
                 RunningPrograms.DisplayNameOf(displayTarget),
                 ProgramIcons.For(displayTarget),
@@ -86,59 +90,57 @@ public partial class ProgramListWindow : Window
                 isListed: true));
         }
 
-        ListedCount.Text = _entries.Count == 0
+        ListedCount.Text = EntryPaths.Count == 0
             ? string.Empty
-            : string.Format(CultureInfo.CurrentCulture, Strings.ListCountFormat, _entries.Count);
+            : string.Format(CultureInfo.CurrentCulture, Strings.ListCountFormat, EntryPaths.Count);
 
-        ListedEmpty.Visibility = _entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ListedEmpty.Visibility = EntryPaths.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         ApplySearch();
     }
 
-    private async Task RefreshRunningAsync()
+    async Task RefreshRunningAsync()
     {
-        if (_loadingRunning)
+        if (IsLoadingRunning)
         {
             return;
         }
 
-        _loadingRunning = true;
+        IsLoadingRunning = true;
         RefreshButton.IsEnabled = false;
         RunningEmpty.Text = Strings.ListWindowLoading;
         RunningEmpty.Visibility = Visibility.Visible;
 
         try
         {
-            _allRunning = await Task.Run(RunningPrograms.Enumerate);
+            AllRunningPrograms = await Task.Run(RunningPrograms.Enumerate);
         }
-        catch (Exception ex)
+        catch (Exception exception)
         {
-            Log("Listing the running programs failed", ex, isRun: IsLogEnabled);
-            _allRunning = [];
+            Log("Listing the running programs failed", exception, isRun: IsLogEnabled);
+            AllRunningPrograms = [];
         }
         finally
         {
-            _loadingRunning = false;
+            IsLoadingRunning = false;
             RefreshButton.IsEnabled = true;
         }
 
         ApplySearch();
     }
 
-    private void ApplySearch()
+    void ApplySearch()
     {
-        if (_loadingRunning)
+        if (IsLoadingRunning)
         {
             return;
         }
 
-        var query = SearchBox.Text.Trim();
-        _running.Clear();
+        string query = SearchBox.Text.Trim();
+        RunningRows.Clear();
 
-        foreach (var program in _allRunning)
+        foreach (RunningProgram program in AllRunningPrograms)
         {
-            // Searching the screen by name or folder is only a way to find a row. What gets added is
-            // always that row's exact path.
             if (query.Length > 0 &&
                 !program.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase) &&
                 !program.Path.Contains(query, StringComparison.OrdinalIgnoreCase))
@@ -146,9 +148,9 @@ public partial class ProgramListWindow : Window
                 continue;
             }
 
-            var listed = IsListed(program.Path);
+            bool listed = IsListed(program.Path);
 
-            _running.Add(new ProgramRow(
+            RunningRows.Add(new ProgramRow(
                 program.Path,
                 program.Name,
                 ProgramIcons.For(program.Path),
@@ -159,22 +161,25 @@ public partial class ProgramListWindow : Window
         }
 
         RunningEmpty.Text = Strings.ListWindowNoMatch;
-        RunningEmpty.Visibility = _running.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        RunningEmpty.Visibility = RunningRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private bool IsListed(string path) =>
-        _listedIdentities.Contains(path) ||
-        (ExecutablePaths.Canonicalize(path) is string resolved && _listedIdentities.Contains(resolved));
+    bool IsListed(string path) =>
+        ListedIdentities.Contains(path) ||
+        (ExecutablePaths.Canonicalize(path) is string resolved && ListedIdentities.Contains(resolved));
 
-    private void Add(string path)
+    void Add(string path)
     {
-        var normalized = ExecutablePaths.NormalizeForList(path);
+        string? normalized = ExecutablePaths.NormalizeForList(path);
 
         if (normalized is null)
         {
-            MessageBox.Show(this,
+            MessageBox.Show(
+                this,
                 string.Format(CultureInfo.CurrentCulture, Strings.ListWindowCannotResolve, path),
-                Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                Title,
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
             return;
         }
 
@@ -183,17 +188,17 @@ public partial class ProgramListWindow : Window
             return;
         }
 
-        _entries.Add(normalized);
+        EntryPaths.Add(normalized);
         Changed = true;
         Log($"{Title}: added {normalized}", isRun: IsLogEnabled);
         RebuildListed();
     }
 
-    private void Remove(string path)
+    void Remove(string path)
     {
-        var removed = _entries.RemoveAll(entry => entry.Equals(path, StringComparison.OrdinalIgnoreCase));
+        int removedCount = EntryPaths.RemoveAll(entry => entry.Equals(path, StringComparison.OrdinalIgnoreCase));
 
-        if (removed == 0)
+        if (removedCount == 0)
         {
             return;
         }
@@ -203,7 +208,14 @@ public partial class ProgramListWindow : Window
         RebuildListed();
     }
 
-    private void OnRowActionClick(object sender, RoutedEventArgs e)
+    #endregion
+
+    #region Event Handlers
+
+    async void OnWindowLoaded(object sender, RoutedEventArgs arguments) =>
+        await RunSafelyAsync(_ => RefreshRunningAsync(), operationName: nameof(OnWindowLoaded));
+
+    void OnRowActionClick(object sender, RoutedEventArgs arguments)
     {
         if ((sender as FrameworkElement)?.DataContext is not ProgramRow row)
         {
@@ -220,19 +232,18 @@ public partial class ProgramListWindow : Window
         }
     }
 
-    private void OnSearchChanged(object sender, TextChangedEventArgs e) => ApplySearch();
+    void OnSearchChanged(object sender, TextChangedEventArgs arguments) => ApplySearch();
 
-    private async void OnRefreshClick(object sender, RoutedEventArgs e) => await RefreshRunningAsync();
+    async void OnRefreshClick(object sender, RoutedEventArgs arguments) =>
+        await RunSafelyAsync(_ => RefreshRunningAsync(), operationName: nameof(OnRefreshClick));
 
-    private void OnBrowseClick(object sender, RoutedEventArgs e)
+    void OnBrowseClick(object sender, RoutedEventArgs arguments)
     {
-        var dialog = new Microsoft.Win32.OpenFileDialog
+        var dialog = new OpenFileDialog
         {
             Filter = Strings.ListWindowFileFilter,
             Multiselect = true,
             CheckFileExists = true,
-
-            // A shortcut is followed to the program it starts, which is what would be matched.
             DereferenceLinks = true
         };
 
@@ -241,15 +252,24 @@ public partial class ProgramListWindow : Window
             return;
         }
 
-        foreach (var file in dialog.FileNames)
+        foreach (string filePath in dialog.FileNames)
         {
-            Add(file);
+            Add(filePath);
         }
     }
 
-    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
+    void OnCloseClick(object sender, RoutedEventArgs arguments) => Close();
 
-    /// <summary>One row in either list.</summary>
+    #endregion
+
+    /// <summary>WPF data-bound row model representing one entry in either the saved or running list.</summary>
+    /// <param name="path">Executable path shown and added/removed on action click.</param>
+    /// <param name="name">Friendly program display name.</param>
+    /// <param name="icon">Cached executable icon, or <c>null</c>.</param>
+    /// <param name="note">Optional warning note (for example when the executable file is missing).</param>
+    /// <param name="actionText">Button caption shown on the row.</param>
+    /// <param name="actionEnabled">Whether the row action button is clickable.</param>
+    /// <param name="isListed">Whether this row belongs to the saved list rather than the running list.</param>
     public sealed class ProgramRow(
         string path,
         string name,
@@ -259,20 +279,28 @@ public partial class ProgramListWindow : Window
         bool actionEnabled,
         bool isListed)
     {
+        /// <summary>Executable file path.</summary>
         public string Path { get; } = path;
 
+        /// <summary>Friendly display name for the executable.</summary>
         public string Name { get; } = name;
 
+        /// <summary>Cached shell icon for the executable, if available.</summary>
         public ImageSource? Icon { get; } = icon;
 
+        /// <summary>Optional warning note rendered beneath the path.</summary>
         public string? Note { get; } = note;
 
+        /// <summary>Visibility of <see cref="Note"/> in the row template.</summary>
         public Visibility NoteVisibility => Note is null ? Visibility.Collapsed : Visibility.Visible;
 
+        /// <summary>Localized label of the row action button.</summary>
         public string ActionText { get; } = actionText;
 
+        /// <summary>Whether the row action button is currently enabled.</summary>
         public bool ActionEnabled { get; } = actionEnabled;
 
+        /// <summary><c>true</c> for entries already in the saved list; <c>false</c> for running candidates.</summary>
         public bool IsListed { get; } = isListed;
     }
 }
