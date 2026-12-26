@@ -28,9 +28,7 @@ public static class AppPaths
     public static readonly string UserCache = Path.Combine(Root, "UserCache");
 
     /// <summary>Former per-user <c>%LOCALAPPDATA%\TorVpnForWindows</c> directory inspected once for migration.</summary>
-    public static readonly string LegacyRoot = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        AppConstants.Id);
+    public static readonly string LegacyRoot = ResolveLegacyRoot();
 
     /// <summary>Directory holding transient per-session configuration and crash-recovery files.</summary>
     public static readonly string SessionDir = Path.Combine(AppCache, "session");
@@ -106,12 +104,7 @@ public static class AppPaths
     /// Candidate directories where space-free pluggable-transport aliases may be created when the
     /// installation path contains spaces and NTFS 8.3 short names are disabled on the volume.
     /// </summary>
-    public static readonly IReadOnlyList<string> StagedPtRoots =
-    [
-        PtStagingDir,
-        Path.Combine(Path.GetTempPath(), "NetTransportCache"),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp", "NetTransportCache")
-    ];
+    public static readonly IReadOnlyList<string> StagedPtRoots = BuildStagedPtRoots();
 
     /// <summary>
     /// Computes the portable root directory from an application base directory, stepping up one
@@ -123,10 +116,36 @@ public static class AppPaths
     {
         string directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(applicationDirectory));
         return Path.GetFileName(directory).Equals(AppDataFolderName, StringComparison.OrdinalIgnoreCase)
-            ? Path.GetDirectoryName(directory)!
+            ? Path.GetDirectoryName(directory) ?? directory
             : directory;
     }
 
-    /// <summary>Ensures the persistent <see cref="UserData"/> directory exists before loading settings or languages.</summary>
-    public static void EnsureDirectories() => Directory.CreateDirectory(UserData);
+    /// <summary>Resolves the legacy per-user data directory while guaranteeing a fully qualified path even if <c>LOCALAPPDATA</c> is unset.</summary>
+    /// <returns>Fully qualified legacy directory path.</returns>
+    static string ResolveLegacyRoot()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return string.IsNullOrWhiteSpace(localAppData)
+            ? Path.Combine(Path.GetTempPath(), AppConstants.Id + ".Legacy")
+            : Path.Combine(localAppData, AppConstants.Id);
+    }
+
+    /// <summary>Builds the ordered list of fully qualified candidate roots for space-free pluggable-transport staging.</summary>
+    /// <returns>Distinct fully qualified staging root paths.</returns>
+    static IReadOnlyList<string> BuildStagedPtRoots()
+    {
+        List<string> roots =
+        [
+            PtStagingDir,
+            Path.Combine(Path.GetTempPath(), "NetTransportCache")
+        ];
+
+        string windowsDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (!string.IsNullOrWhiteSpace(windowsDirectory))
+        {
+            roots.Add(Path.Combine(windowsDirectory, "Temp", "NetTransportCache"));
+        }
+
+        return roots;
+    }
 }

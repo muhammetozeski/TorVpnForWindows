@@ -203,15 +203,19 @@ internal static class Resilience
         TimeSpan? attemptTimeout = null,
         TimeSpan? totalTimeout = null,
         TimeSpan? retryDelay = null,
-        [CallerMemberName] string operationName = "") =>
-        ExecuteResilientlyAsync(async token =>
+        [CallerMemberName] string operationName = "")
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        return ExecuteResilientlyAsync(async token =>
         {
-            ArgumentNullException.ThrowIfNull(operation);
             await operation(token).ConfigureAwait(false);
             return true;
         }, shouldRetry, cancellationToken, retryCount, attemptTimeout, totalTimeout, retryDelay, operationName);
+    }
 
     /// <summary>Clamps a timeout value into Polly's legal positive duration range.</summary>
+    /// <param name="value">Requested timeout duration.</param>
+    /// <returns>Clamped positive <see cref="TimeSpan"/> accepted by Polly timeout strategies.</returns>
     static TimeSpan ClampPollyTimeout(TimeSpan value) =>
         TimeSpan.FromMilliseconds(Math.Clamp(
             value.TotalMilliseconds,
@@ -219,6 +223,8 @@ internal static class Resilience
             TimeSpan.FromHours(MaxPollyTimeoutHours).TotalMilliseconds));
 
     /// <summary>Clamps a retry delay into a non-negative bounded interval.</summary>
+    /// <param name="value">Requested base retry delay.</param>
+    /// <returns>Clamped non-negative <see cref="TimeSpan"/> accepted by Polly retry strategies.</returns>
     static TimeSpan ClampPollyDelay(TimeSpan value) =>
         TimeSpan.FromMilliseconds(Math.Clamp(
             value.TotalMilliseconds,
@@ -226,6 +232,9 @@ internal static class Resilience
             TimeSpan.FromHours(MaxPollyDelayHours).TotalMilliseconds));
 
     /// <summary>Observes faulted completion of an abandoned task so it never raises an unobserved task exception.</summary>
+    /// <param name="pendingTask">Background task abandoned after timeout or caller cancellation.</param>
+    /// <param name="operationName">Diagnostic operation name recorded if the task later faults.</param>
+    /// <param name="attempt">1-based attempt number that spawned <paramref name="pendingTask"/>.</param>
     static void ObserveLateCompletion(Task pendingTask, string operationName, int attempt)
     {
         _ = pendingTask.ContinueWith(completed =>
@@ -234,9 +243,9 @@ internal static class Resilience
             if (IsLogEnabled)
             {
                 LogSafely(
-                    $"operation={operationName}; state=abandoned-task-completed; attempt={attempt}; status={completed.Status}; error={exception}",
+                    $"operation={operationName}; state=abandoned-task-faulted; attempt={attempt}; status={completed.Status}; error={exception}",
                     isRun: IsLogEnabled);
             }
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
     }
 }

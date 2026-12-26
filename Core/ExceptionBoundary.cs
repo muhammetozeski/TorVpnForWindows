@@ -31,7 +31,7 @@ internal readonly record struct OperationResult<T>(OperationStatus Status, T? Va
 internal static class ExceptionBoundary
 {
     const bool IsLogEnabled = true;
-    static readonly Lock EmergencyLogLock = new();
+    internal static readonly Lock EmergencyLogLock = new();
 
     /// <summary>Executes a synchronous value-returning operation inside the final failure boundary.</summary>
     /// <typeparam name="T">Return type of <paramref name="operation"/>.</typeparam>

@@ -46,6 +46,11 @@ public static class ConflictDetector
 
         foreach (KnownClient client in KnownClients)
         {
+            if (found.Any(report => report.Product == client.Product))
+            {
+                continue;
+            }
+
             try
             {
                 Process[] processes = Process.GetProcessesByName(client.ProcessName);
@@ -54,13 +59,14 @@ public static class ConflictDetector
                     process.Dispose();
                 }
 
-                if (processes.Length == 0 || found.Any(report => report.Product == client.Product))
+                if (processes.Length == 0)
                 {
                     continue;
                 }
 
                 string compactProduct = client.Product.Replace(" ", string.Empty);
                 bool adapterUp = activeAdapters.Any(name =>
+                    name.Contains(client.Product, StringComparison.OrdinalIgnoreCase) ||
                     name.Contains(compactProduct, StringComparison.OrdinalIgnoreCase));
 
                 found.Add(new ConflictReport(
@@ -153,6 +159,8 @@ public static class ConflictDetector
     public static string? DescribeLikelyCause(string ownAdapterName, IReadOnlySet<string>? additionalOwnNames = null) =>
         Diagnose(ownAdapterName, additionalOwnNames)?.FormatTechnical();
 
+    /// <summary>Returns <c>Name Description</c> strings for all network interfaces currently in the <see cref="OperationalStatus.Up"/> state.</summary>
+    /// <returns>Active adapter name and description strings, or an empty list on enumeration error.</returns>
     static IReadOnlyList<string> ActiveAdapterNames()
     {
         try
@@ -169,5 +177,8 @@ public static class ConflictDetector
         }
     }
 
+    /// <summary>Associates an OS process name with a third-party VPN product display name.</summary>
+    /// <param name="ProcessName">Executable name without <c>.exe</c> passed to <see cref="Process.GetProcessesByName(string)"/>.</param>
+    /// <param name="Product">User-facing product name shown in conflict diagnostics.</param>
     sealed record KnownClient(string ProcessName, string Product);
 }

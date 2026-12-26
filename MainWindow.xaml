@@ -27,7 +27,7 @@
                         Background="{StaticResource AccentBrush}"
                         VerticalAlignment="Center">
                     <Path Data="M 12,2 C 6.5,2 2,6.5 2,12 C 2,17.5 6.5,22 12,22 C 17.5,22 22,17.5 22,12 C 22,6.5 17.5,2 12,2 Z M 12,6 L 12,12 L 16,14"
-                          Stroke="White" StrokeThickness="1.8"
+                          Stroke="{StaticResource ContrastTextBrush}" StrokeThickness="1.8"
                           StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                           Stretch="Uniform" Width="19" Height="19"
                           HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -178,7 +178,7 @@
                                     <Ellipse x:Name="MapMarker"
                                              Width="12" Height="12"
                                              Fill="{StaticResource SuccessBrush}"
-                                             Stroke="White"
+                                             Stroke="{StaticResource ContrastTextBrush}"
                                              StrokeThickness="2"
                                              Visibility="Collapsed" />
                                 </Canvas>
@@ -275,7 +275,7 @@
                                     <TextBlock x:Name="ProfileNameLabel" Style="{StaticResource Muted}" Width="85"
                                                VerticalAlignment="Center" />
                                     <DockPanel Grid.Column="1">
-                                    <Button x:Name="ProfileShortcutButton" DockPanel.Dock="Right" Content=".lnk al" Margin="8,0,0,0" Click="OnProfileShortcutClick" />
+                                    <Button x:Name="ProfileShortcutButton" DockPanel.Dock="Right" Content="Create .lnk" Margin="8,0,0,0" Click="OnProfileShortcutClick" />
                                     <TextBox x:Name="ProfileNameBox" Height="28" Padding="8,3"
                                              LostFocus="OnProfileNameLostFocus" KeyDown="OnProfileNameKeyDown" />
                                     </DockPanel>
@@ -555,7 +555,7 @@
             </TabItem>
         </TabControl>
         <Border x:Name="ShortcutToast" Grid.RowSpan="3" Panel.ZIndex="10" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="16,0,16,24" Padding="18,12" CornerRadius="14" Background="{StaticResource ToastBackdropBrush}" MouseLeftButtonUp="OnShortcutToastClick">
-            <TextBlock x:Name="ShortcutToastText" Foreground="White" TextWrapping="Wrap" />
+            <TextBlock x:Name="ShortcutToastText" Foreground="{StaticResource ContrastTextBrush}" TextWrapping="Wrap" />
         </Border>
     </Grid>
 </Window>

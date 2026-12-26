@@ -71,11 +71,10 @@ public sealed class ShowInUIAttribute(string? timeSpanFactory = null) : Attribut
 public sealed partial class ShowInUIEntry
 {
     const string LocalizedTitlePrefix = "Adv";
-    const string NumberDisplayFormat = "0.###";
+    const string NumberDisplayFormat = "0.######";
     const int RoundingDigits = 6;
     const double FloatingEqualityTolerance = 1e-6;
     const double MaxTimeSpanDays = 365;
-    const double SecondsPerYear = MaxTimeSpanDays * 24 * 3600;
     const BindingFlags StringFieldFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
 
     /// <summary>Unique persistence key in <c>TypeName.MemberName</c> form.</summary>
@@ -105,6 +104,9 @@ public sealed partial class ShowInUIEntry
     /// <summary>Word-separated fallback label derived from <see cref="MemberName"/>.</summary>
     public readonly string FallbackTitle;
 
+    /// <summary>Whether <see cref="ValueType"/> is a one-dimensional array edited as a delimited list.</summary>
+    public readonly bool IsArray;
+
     readonly Func<object> Getter;
     readonly Action<object> Setter;
     readonly Func<double, TimeSpan>? FromTimeUnit;
@@ -113,6 +115,15 @@ public sealed partial class ShowInUIEntry
     readonly FieldInfo? LocalizedUnitField;
 
     /// <summary>Captures the compiled default, unit converters, and localization bindings for one reflected setting.</summary>
+    /// <param name="key">Unique <c>TypeName.MemberName</c> persistence key.</param>
+    /// <param name="typeName">Unqualified name of the declaring class.</param>
+    /// <param name="memberName">Static field or property name.</param>
+    /// <param name="valueType">CLR type of the static member.</param>
+    /// <param name="attribute">Declared <see cref="ShowInUIAttribute"/> metadata.</param>
+    /// <param name="section">Resolved Advanced Settings UI section.</param>
+    /// <param name="classOrder">Relative sort order of the declaring class within <paramref name="section"/>.</param>
+    /// <param name="getter">Delegate reading the current static value.</param>
+    /// <param name="setter">Delegate assigning a new static value.</param>
     internal ShowInUIEntry(
         string key,
         string typeName,
@@ -128,6 +139,7 @@ public sealed partial class ShowInUIEntry
         TypeName = typeName;
         MemberName = memberName;
         ValueType = valueType;
+        IsArray = valueType.IsArray;
         Attribute = attribute;
         Section = section;
         ClassOrder = classOrder;
@@ -168,9 +180,6 @@ public sealed partial class ShowInUIEntry
     /// <summary>Localized unit suffix in the active UI language, or empty string for dimensionless values.</summary>
     public string UnitLabel => (LocalizedUnitField?.GetValue(null) as string) ?? string.Empty;
 
-    /// <summary>Whether <see cref="ValueType"/> is a one-dimensional array edited as a delimited list.</summary>
-    public bool IsArray => ValueType.IsArray;
-
     /// <summary>Reads a defensive copy of the current live static member value.</summary>
     /// <returns>Cloned current live value.</returns>
     public object GetLiveValue() => CloneValue(Getter());
@@ -192,7 +201,7 @@ public sealed partial class ShowInUIEntry
         object normalized = NormalizeObject(value);
         return normalized switch
         {
-            TimeSpan timeSpan => Math.Round(ToTimeUnit!(timeSpan), RoundingDigits).ToString(NumberDisplayFormat, CultureInfo.InvariantCulture),
+            TimeSpan timeSpan => Math.Round(ToTimeUnitValue(timeSpan), RoundingDigits).ToString(NumberDisplayFormat, CultureInfo.InvariantCulture),
             double number => Math.Round(number, RoundingDigits).ToString(NumberDisplayFormat, CultureInfo.InvariantCulture),
             int or long => Convert.ToString(normalized, CultureInfo.InvariantCulture) ?? "0",
             bool flag => flag ? "true" : "false",
@@ -245,7 +254,7 @@ public sealed partial class ShowInUIEntry
                 return false;
             }
 
-            normalized = (long)Math.Round(ClampScalar(parsed));
+            normalized = ClampLong(parsed);
             return true;
         }
 
@@ -366,7 +375,7 @@ public sealed partial class ShowInUIEntry
         object normalized = NormalizeObject(value);
         return normalized switch
         {
-            TimeSpan timeSpan => JsonSerializer.Serialize(Math.Round(ToTimeUnit!(timeSpan), RoundingDigits)),
+            TimeSpan timeSpan => JsonSerializer.Serialize(Math.Round(ToTimeUnitValue(timeSpan), RoundingDigits)),
             double number => JsonSerializer.Serialize(Math.Round(number, RoundingDigits)),
             int integer => JsonSerializer.Serialize(integer),
             long longInteger => JsonSerializer.Serialize(longInteger),
@@ -432,7 +441,7 @@ public sealed partial class ShowInUIEntry
             {
                 if (element.ValueKind == JsonValueKind.Number && element.TryGetInt64(out long number))
                 {
-                    normalized = (long)Math.Round(ClampScalar(number));
+                    normalized = ClampLong(number);
                     return true;
                 }
 
@@ -533,17 +542,27 @@ public sealed partial class ShowInUIEntry
                     return false;
                 }
 
-                string[] items = element.EnumerateArray()
-                    .Where(static item => item.ValueKind == JsonValueKind.String)
-                    .Select(static item => item.GetString()?.Trim() ?? string.Empty)
-                    .Where(static item => item.Length > 0)
-                    .ToArray();
-                if (items.Length == 0)
+                List<string> items = [];
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                    {
+                        return false;
+                    }
+
+                    string candidate = item.GetString()?.Trim() ?? string.Empty;
+                    if (candidate.Length > 0)
+                    {
+                        items.Add(candidate);
+                    }
+                }
+
+                if (items.Count == 0)
                 {
                     return false;
                 }
 
-                normalized = items;
+                normalized = items.ToArray();
                 return true;
             }
         }
@@ -563,8 +582,8 @@ public sealed partial class ShowInUIEntry
     {
         if (ValueType == typeof(TimeSpan))
         {
-            double leftScalar = Math.Round(ToTimeUnit!((TimeSpan)left), RoundingDigits);
-            double rightScalar = Math.Round(ToTimeUnit!((TimeSpan)right), RoundingDigits);
+            double leftScalar = Math.Round(ToTimeUnitValue((TimeSpan)left), RoundingDigits);
+            double rightScalar = Math.Round(ToTimeUnitValue((TimeSpan)right), RoundingDigits);
             return Math.Abs(leftScalar - rightScalar) < FloatingEqualityTolerance;
         }
 
@@ -613,7 +632,7 @@ public sealed partial class ShowInUIEntry
     {
         if (ValueType == typeof(TimeSpan) && value is TimeSpan timeSpan)
         {
-            double scalar = ClampScalar(ToTimeUnit!(timeSpan), minFallback: 0);
+            double scalar = ClampScalar(ToTimeUnitValue(timeSpan), minFallback: 0);
             return SafeFromTimeUnit(Math.Round(scalar, RoundingDigits));
         }
 
@@ -624,7 +643,7 @@ public sealed partial class ShowInUIEntry
 
         if (ValueType == typeof(long) && value is long longInteger)
         {
-            return (long)Math.Round(ClampScalar(longInteger));
+            return ClampLong(longInteger);
         }
 
         if (ValueType == typeof(double) && value is double number)
@@ -664,23 +683,67 @@ public sealed partial class ShowInUIEntry
         return value;
     }
 
+    /// <summary>Converts <paramref name="value"/> into its declared scalar time unit.</summary>
+    /// <param name="value">Duration to convert.</param>
+    /// <returns>Scalar magnitude in the configured unit (defaulting to seconds).</returns>
+    double ToTimeUnitValue(TimeSpan value) =>
+        ToTimeUnit is { } converter ? converter(value) : value.TotalSeconds;
+
+    /// <summary>Constructs a <see cref="TimeSpan"/> from <paramref name="scalar"/> in the declared time unit.</summary>
+    /// <param name="scalar">Duration magnitude in the configured unit.</param>
+    /// <returns>Constructed <see cref="TimeSpan"/> value.</returns>
+    TimeSpan FromTimeUnitValue(double scalar) =>
+        FromTimeUnit is { } converter ? converter(scalar) : TimeSpan.FromSeconds(scalar);
+
     /// <summary>Converts a scalar in the declared unit into a bounded non-negative <see cref="TimeSpan"/>.</summary>
+    /// <param name="scalar">Scalar magnitude in the member's declared unit.</param>
+    /// <returns>Bounded <see cref="TimeSpan"/> between zero and 365 days.</returns>
     TimeSpan SafeFromTimeUnit(double scalar)
     {
         try
         {
-            double clamped = Math.Clamp(scalar, 0, SecondsPerYear);
-            TimeSpan candidate = FromTimeUnit!(clamped);
             TimeSpan maxSpan = TimeSpan.FromDays(MaxTimeSpanDays);
+            double maxScalar = ToTimeUnitValue(maxSpan);
+            double clamped = Math.Clamp(scalar, 0, maxScalar);
+            TimeSpan candidate = FromTimeUnitValue(clamped);
             return candidate < TimeSpan.Zero ? TimeSpan.Zero : candidate > maxSpan ? maxSpan : candidate;
         }
-        catch (OverflowException)
+        catch (Exception exception) when (exception is OverflowException or ArgumentOutOfRangeException)
         {
             return (TimeSpan)CodeDefault;
         }
     }
 
+    /// <summary>Clamps <paramref name="value"/> between <see cref="ShowInUIAttribute.Min"/> and <see cref="ShowInUIAttribute.Max"/> without 53-bit double precision loss.</summary>
+    /// <param name="value">64-bit integer candidate.</param>
+    /// <returns>Clamped 64-bit integer value.</returns>
+    long ClampLong(long value)
+    {
+        if (!double.IsNaN(Attribute.Min) && Attribute.Min >= long.MinValue && Attribute.Min <= long.MaxValue)
+        {
+            long min = (long)Math.Round(Attribute.Min);
+            if (value < min)
+            {
+                value = min;
+            }
+        }
+
+        if (!double.IsNaN(Attribute.Max) && Attribute.Max >= long.MinValue && Attribute.Max <= long.MaxValue)
+        {
+            long max = (long)Math.Round(Attribute.Max);
+            if (value > max)
+            {
+                value = max;
+            }
+        }
+
+        return value;
+    }
+
     /// <summary>Clamps <paramref name="value"/> between <see cref="ShowInUIAttribute.Min"/> and <see cref="ShowInUIAttribute.Max"/>.</summary>
+    /// <param name="value">Input scalar value.</param>
+    /// <param name="minFallback">Optional minimum floor applied when <see cref="ShowInUIAttribute.Min"/> is unset.</param>
+    /// <returns>Finite scalar value within configured bounds.</returns>
     double ClampScalar(double value, double? minFallback = null)
     {
         if (double.IsNaN(value) || double.IsInfinity(value))
@@ -706,6 +769,9 @@ public sealed partial class ShowInUIEntry
     }
 
     /// <summary>Parses decimal numbers accepting either dot or comma as decimal separator.</summary>
+    /// <param name="text">Input text representation.</param>
+    /// <param name="value">Parsed finite double value on success; otherwise <c>0</c>.</param>
+    /// <returns><c>true</c> when <paramref name="text"/> parsed into a finite number.</returns>
     static bool TryParseDoubleFlexible(string text, out double value)
     {
         string normalized = text.Replace(',', '.');
@@ -721,12 +787,16 @@ public sealed partial class ShowInUIEntry
     }
 
     /// <summary>Splits comma-, semicolon-, or newline-delimited editor text into trimmed tokens.</summary>
+    /// <param name="text">Raw delimited list text.</param>
+    /// <returns>Non-empty trimmed item strings.</returns>
     static string[] SplitList(string text) =>
         text.Split([',', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(static token => token.Length > 0)
             .ToArray();
 
     /// <summary>Clones mutable array values so callers cannot mutate <see cref="CodeDefault"/> or live arrays in place.</summary>
+    /// <param name="value">Scalar or array setting value.</param>
+    /// <returns>Shallow array clone for array values, or <paramref name="value"/> unchanged for immutable scalars.</returns>
     static object CloneValue(object value) => value switch
     {
         double[] numbers => (double[])numbers.Clone(),
@@ -736,9 +806,13 @@ public sealed partial class ShowInUIEntry
     };
 
     /// <summary>Splits a PascalCase identifier into space-separated words.</summary>
+    /// <param name="identifier">PascalCase member name.</param>
+    /// <returns>Space-separated human-readable title.</returns>
     static string HumanizePascalCase(string identifier) =>
         PascalBoundaryPattern().Replace(identifier, " $1").Trim();
 
+    /// <summary>Compiled pattern matching interior PascalCase word boundaries.</summary>
+    /// <returns>Compiled word-boundary regular expression.</returns>
     [GeneratedRegex(@"(?<=.)([A-Z][a-z]|(?<=[a-z0-9])[A-Z])")]
     private static partial Regex PascalBoundaryPattern();
 }
@@ -760,23 +834,12 @@ public static class ShowInUIRegistry
     static bool EverAppliedOverrides;
 
     /// <summary>All discovered <see cref="ShowInUIEntry"/> items ordered by section, class order, and member order.</summary>
-    public static IReadOnlyList<ShowInUIEntry> Entries
-    {
-        get
-        {
-            EnsureScanned();
-            return DiscoveredEntries!;
-        }
-    }
+    public static IReadOnlyList<ShowInUIEntry> Entries => EnsureScanned().Entries;
 
     /// <summary>Looks up a discovered entry by its <c>TypeName.MemberName</c> key.</summary>
     /// <param name="key">Exact <c>TypeName.MemberName</c> identifier.</param>
     /// <returns>Matching <see cref="ShowInUIEntry"/>, or <c>null</c> when unknown.</returns>
-    public static ShowInUIEntry? Find(string key)
-    {
-        EnsureScanned();
-        return EntriesByKey!.GetValueOrDefault(key);
-    }
+    public static ShowInUIEntry? Find(string key) => EnsureScanned().ByKey.GetValueOrDefault(key);
 
     /// <summary>
     /// Synchronizes all discovered static members with <paramref name="advanced"/>, restoring any
@@ -794,19 +857,31 @@ public static class ShowInUIRegistry
             }
         }
 
-        EnsureScanned();
+        IReadOnlyList<ShowInUIEntry> entries = EnsureScanned().Entries;
 
         lock (Gate)
         {
-            foreach (ShowInUIEntry entry in DiscoveredEntries!)
+            if (!hasOverrides && !EverAppliedOverrides)
             {
-                if (hasOverrides && advanced!.Entries.TryGetValue(entry.Key, out string? rawJson))
+                return;
+            }
+
+            foreach (ShowInUIEntry entry in entries)
+            {
+                if (advanced is { IsEmpty: false } && advanced.Entries.TryGetValue(entry.Key, out string? rawJson))
                 {
-                    using var document = JsonDocument.Parse(rawJson);
-                    if (entry.TryDeserializeJson(document.RootElement, out object customValue))
+                    try
                     {
-                        entry.SetLiveValue(customValue);
-                        continue;
+                        using var document = JsonDocument.Parse(rawJson);
+                        if (entry.TryDeserializeJson(document.RootElement, out object customValue))
+                        {
+                            entry.SetLiveValue(customValue);
+                            continue;
+                        }
+                    }
+                    catch (JsonException jsonException)
+                    {
+                        Log($"Ignoring malformed [ShowInUI] override '{entry.Key}' ({jsonException.GetType().Name}); restoring default", isRun: IsLogEnabled);
                     }
                 }
 
@@ -830,13 +905,13 @@ public static class ShowInUIRegistry
             return ImmutableDictionary<string, string>.Empty;
         }
 
-        EnsureScanned();
+        Dictionary<string, ShowInUIEntry> entriesByKey = EnsureScanned().ByKey;
         ImmutableDictionary<string, string>.Builder builder =
             ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
 
         foreach ((string key, JsonElement element) in rawMap)
         {
-            if (!EntriesByKey!.TryGetValue(key, out ShowInUIEntry? entry))
+            if (!entriesByKey.TryGetValue(key, out ShowInUIEntry? entry))
             {
                 continue;
             }
@@ -853,13 +928,14 @@ public static class ShowInUIRegistry
     }
 
     /// <summary>Scans the executing assembly once for mutable static fields and properties carrying <see cref="ShowInUIAttribute"/>.</summary>
-    static void EnsureScanned()
+    /// <returns>Ordered list of discovered entries together with their <c>TypeName.MemberName</c> lookup table.</returns>
+    static (IReadOnlyList<ShowInUIEntry> Entries, Dictionary<string, ShowInUIEntry> ByKey) EnsureScanned()
     {
         lock (Gate)
         {
-            if (DiscoveredEntries is not null)
+            if (DiscoveredEntries is not null && EntriesByKey is not null)
             {
-                return;
+                return (DiscoveredEntries, EntriesByKey);
             }
 
             List<ShowInUIEntry> discovered = [];
@@ -886,7 +962,8 @@ public static class ShowInUIRegistry
                         attribute,
                         section,
                         classOrder,
-                        () => capturedField.GetValue(null)!,
+                        () => capturedField.GetValue(null)
+                            ?? throw new InvalidOperationException($"[ShowInUI] field '{type.Name}.{capturedField.Name}' is null."),
                         value => capturedField.SetValue(null, value)));
                 }
 
@@ -907,7 +984,8 @@ public static class ShowInUIRegistry
                         attribute,
                         section,
                         classOrder,
-                        () => capturedProperty.GetValue(null)!,
+                        () => capturedProperty.GetValue(null)
+                            ?? throw new InvalidOperationException($"[ShowInUI] property '{type.Name}.{capturedProperty.Name}' is null."),
                         value => capturedProperty.SetValue(null, value)));
                 }
             }
@@ -919,9 +997,11 @@ public static class ShowInUIRegistry
                 .ThenBy(static entry => entry.Key, StringComparer.Ordinal)
                 .ToList();
 
+            Dictionary<string, ShowInUIEntry> byKey = ordered.ToDictionary(static entry => entry.Key, StringComparer.Ordinal);
             DiscoveredEntries = ordered;
-            EntriesByKey = ordered.ToDictionary(static entry => entry.Key, StringComparer.Ordinal);
+            EntriesByKey = byKey;
             Log($"Discovered {ordered.Count} [ShowInUI] central setting(s)", isRun: IsLogEnabled);
+            return (ordered, byKey);
         }
     }
 }

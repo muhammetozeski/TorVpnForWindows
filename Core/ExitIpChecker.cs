@@ -19,6 +19,7 @@ public static class ExitIpChecker
 {
     const bool IsLogEnabled = true;
     const int EndpointRetryCount = 1;
+    const int QueryTotalTimeoutPaddingSeconds = 5;
 
     /// <summary>SOCKS5 connect timeout for exit-check HTTP requests.</summary>
     [ShowInUI(Min = 3, Max = 120, Order = 1)]
@@ -65,12 +66,13 @@ public static class ExitIpChecker
                     country = await control.LookupCountryAsync(ipAddress, cancellationToken).ConfigureAwait(false);
                 }
 
+                string? normalizedCountry = country?.ToUpperInvariant();
                 Log(
-                    $"Exit address {ipAddress}{(country is null ? string.Empty : $" ({country.ToUpperInvariant()})")}" +
+                    $"Exit address {ipAddress}{(normalizedCountry is null ? string.Empty : $" ({normalizedCountry})")}" +
                     $", confirmed Tor: {(reportsTorStatus ? isTor.ToString() : "not reported by this endpoint")}",
                     isRun: IsLogEnabled);
 
-                return new ExitInfo(ipAddress, country, isTor, reportsTorStatus);
+                return new ExitInfo(ipAddress, normalizedCountry, isTor, reportsTorStatus);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -86,13 +88,21 @@ public static class ExitIpChecker
         return null;
     }
 
+    /// <summary>Queries a single exit-IP check URL over Tor SOCKS5 with bounded timeout and retry protection.</summary>
+    /// <param name="url">HTTPS check endpoint URL.</param>
+    /// <param name="reportsTorStatus">Whether the endpoint returns Tor Project JSON (<c>true</c>) or plain text IP (<c>false</c>).</param>
+    /// <param name="socksPort">Local Tor SOCKS5 loopback port.</param>
+    /// <param name="cancellationToken">Cancellation token aborting the HTTP request.</param>
+    /// <returns>Parsed exit IP and Tor confirmation flag, or <c>null</c> when the payload was unusable.</returns>
     static async Task<(string Ip, bool IsTor)?> QueryEndpointAsync(
         string url,
         bool reportsTorStatus,
         int socksPort,
         CancellationToken cancellationToken)
     {
-        TimeSpan totalTimeout = RequestTimeout + RequestTimeout + TimeSpan.FromSeconds(5);
+        TimeSpan retryAllowance = TimeSpan.FromMilliseconds(
+            Math.Max(QueryTotalTimeoutPaddingSeconds * 1000.0, Resilience.AsyncRetryDelay.TotalMilliseconds * 3));
+        TimeSpan totalTimeout = RequestTimeout + RequestTimeout + retryAllowance;
         string body = await ExecuteResilientlyAsync(
             async token =>
             {
@@ -116,14 +126,17 @@ public static class ExitIpChecker
         }
 
         TorStatusReply? reply = JsonSerializer.Deserialize<TorStatusReply>(body);
-        if (!IPAddress.TryParse(reply?.Address, out _))
+        if (reply is null || !IPAddress.TryParse(reply.Address, out IPAddress? verifiedIp))
         {
             Log($"{url} returned an unexpected payload: {body}", isRun: IsLogEnabled);
             return null;
         }
 
-        return (reply!.Address!, reply.IsTor);
+        return (verifiedIp.ToString(), reply.IsTor);
     }
 
+    /// <summary>JSON payload returned by <c>https://check.torproject.org/api/ip</c>.</summary>
+    /// <param name="Address">Observed exit IP literal.</param>
+    /// <param name="IsTor">Whether the Tor Project lists <paramref name="Address"/> as an active Tor exit relay.</param>
     sealed record TorStatusReply([property: JsonPropertyName("IP")] string? Address, bool IsTor);
 }

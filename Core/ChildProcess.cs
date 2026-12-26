@@ -264,11 +264,6 @@ internal static class ChildProcess
                 attemptTimeout: KillAttemptTimeout,
                 totalTimeout: KillTotalTimeout).ConfigureAwait(false);
             }
-
-            if (trackedProcessId is int processId)
-            {
-                ChildProcessRegistry.Forget(processId);
-            }
         }
         catch (Exception primaryError)
         {

@@ -62,6 +62,7 @@ public sealed class TorBridgeLine
     };
 
     static readonly string[] IceSchemePrefixes = ["stun:", "stuns:", "turn:", "turns:"];
+    static readonly char[] TokenSeparators = [' ', '\t'];
 
     /// <summary>Optional pluggable-transport identifier (<c>obfs4</c>, <c>meek_lite</c>, <c>snowflake</c>, <c>webtunnel</c>), or <c>null</c> for vanilla relays.</summary>
     public readonly string? Transport;
@@ -81,6 +82,28 @@ public sealed class TorBridgeLine
     /// <summary>Ordered <c>key=value</c> transport arguments following the positional tokens.</summary>
     public readonly IReadOnlyList<string> Arguments;
 
+    /// <summary>Formatted positional endpoint (<c>[ipv6]:port</c> for IPv6 literals, otherwise <c>host:port</c>).</summary>
+    public readonly string Endpoint;
+
+    /// <summary>Normalized display transport name (<c>meek_lite</c> collapsed to <c>meek</c>), or empty string when untyped.</summary>
+    public readonly string CanonicalTransport;
+
+    /// <summary>Whether <see cref="Transport"/> uses a RFC 5737 dummy positional address rather than a direct relay IP.</summary>
+    public readonly bool UsesPlaceholderAddress;
+
+    /// <summary>Whether <see cref="Transport"/> belongs to the Meek transport family (<c>meek</c> or <c>meek_lite</c>).</summary>
+    public readonly bool IsMeek;
+
+    /// <summary>Whether <see cref="Transport"/> is <c>snowflake</c>.</summary>
+    public readonly bool IsSnowflake;
+
+    /// <summary>Initializes an immutable parsed bridge line specification.</summary>
+    /// <param name="transport">Optional pluggable-transport name.</param>
+    /// <param name="host">Positional host or IP literal.</param>
+    /// <param name="port">Positional TCP port.</param>
+    /// <param name="positionalFingerprint">Optional 40-hex positional fingerprint.</param>
+    /// <param name="fingerprint">Effective 40-hex fingerprint from positional slot or <c>fingerprint=</c> argument.</param>
+    /// <param name="arguments">Ordered <c>key=value</c> arguments.</param>
     TorBridgeLine(
         string? transport,
         string host,
@@ -95,31 +118,16 @@ public sealed class TorBridgeLine
         PositionalFingerprint = positionalFingerprint;
         Fingerprint = fingerprint;
         Arguments = arguments;
-    }
-
-    /// <summary>Formatted positional endpoint (<c>[ipv6]:port</c> for IPv6 literals, otherwise <c>host:port</c>).</summary>
-    public string Endpoint =>
-        IPAddress.TryParse(Host, out IPAddress? parsedIp) && parsedIp.AddressFamily == AddressFamily.InterNetworkV6
-            ? $"[{parsedIp}]:{Port}"
-            : $"{Host}:{Port}";
-
-    /// <summary>Normalized display transport name (<c>meek_lite</c> collapsed to <c>meek</c>), or empty string when untyped.</summary>
-    public string CanonicalTransport =>
-        Transport is null
+        Endpoint = IPAddress.TryParse(host, out IPAddress? parsedIp) && parsedIp.AddressFamily == AddressFamily.InterNetworkV6
+            ? $"[{parsedIp}]:{port}"
+            : $"{host}:{port}";
+        CanonicalTransport = transport is null
             ? string.Empty
-            : Transport.Replace(LiteSuffix, string.Empty, StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>Whether <see cref="Transport"/> uses a RFC 5737 dummy positional address rather than a direct relay IP.</summary>
-    public bool UsesPlaceholderAddress =>
-        Transport is not null && PlaceholderTransportNames.Contains(Transport);
-
-    /// <summary>Whether <see cref="Transport"/> belongs to the Meek transport family (<c>meek</c> or <c>meek_lite</c>).</summary>
-    public bool IsMeek =>
-        Transport is not null && Transport.StartsWith(TransportMeek, StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>Whether <see cref="Transport"/> is <c>snowflake</c>.</summary>
-    public bool IsSnowflake =>
-        Transport is not null && Transport.Equals(TransportSnowflake, StringComparison.OrdinalIgnoreCase);
+            : transport.Replace(LiteSuffix, string.Empty, StringComparison.OrdinalIgnoreCase);
+        UsesPlaceholderAddress = transport is not null && PlaceholderTransportNames.Contains(transport);
+        IsMeek = transport is not null && transport.StartsWith(TransportMeek, StringComparison.OrdinalIgnoreCase);
+        IsSnowflake = transport is not null && transport.Equals(TransportSnowflake, StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// Trims surrounding whitespace and removes an optional leading <c>Bridge </c> directive pasted
@@ -134,7 +142,7 @@ public sealed class TorBridgeLine
             return string.Empty;
         }
 
-        string trimmed = rawLine.Trim();
+        string trimmed = rawLine.Replace('\r', ' ').Replace('\n', ' ').Trim();
         if (trimmed.Equals(BridgeDirectiveToken, StringComparison.OrdinalIgnoreCase))
         {
             return string.Empty;
@@ -169,7 +177,7 @@ public sealed class TorBridgeLine
             return false;
         }
 
-        string[] tokens = cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string[] tokens = cleaned.Split(TokenSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (tokens.Length == 0)
         {
             return false;
@@ -235,49 +243,7 @@ public sealed class TorBridgeLine
 
         foreach (string argument in Arguments)
         {
-            if (!TrySplitKeyValue(argument, out string key, out string value))
-            {
-                continue;
-            }
-
-            if (IsFrontKey(key))
-            {
-                foreach (string front in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    AddHostnameIfDomain(names, front);
-                }
-            }
-            else if (key.Equals("targets", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (string target in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    int pipeIndex = target.IndexOf('|');
-                    if (pipeIndex < 0)
-                    {
-                        continue;
-                    }
-
-                    AddHostnameIfDomain(names, TryGetUrlHost(target[..pipeIndex]));
-                    foreach (string front in target[(pipeIndex + 1)..].Split('+', StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        AddHostnameIfDomain(names, front);
-                    }
-                }
-            }
-            else if (IsUrlCarrierKey(key))
-            {
-                AddHostnameIfDomain(names, TryGetUrlHost(value));
-            }
-            else if (key.Equals("ice", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (string server in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (TryExtractIceHost(server, out string iceHost))
-                    {
-                        AddHostnameIfDomain(names, iceHost);
-                    }
-                }
-            }
+            CollectArgumentHostnames(argument, names);
         }
 
         return [.. names];
@@ -388,6 +354,12 @@ public sealed class TorBridgeLine
                     int pipeIndex = target.IndexOf('|');
                     if (pipeIndex < 0)
                     {
+                        string? directUrlHost = TryGetUrlHost(target);
+                        if (directUrlHost is null || IsHostUsable(directUrlHost))
+                        {
+                            keptTargets.Add(target);
+                        }
+
                         continue;
                     }
 
@@ -543,6 +515,8 @@ public sealed class TorBridgeLine
     public override string ToString() => Format();
 
     /// <summary>Extracts non-IP domain names from raw lines even when an exotic custom line omits a standard port token.</summary>
+    /// <param name="rawLine">Unparsed raw bridge line.</param>
+    /// <param name="destination">Set receiving discovered non-IP domain names.</param>
     internal static void CollectFallbackHostnamesFromRawLine(string rawLine, HashSet<string> destination)
     {
         string cleaned = StripDirective(rawLine);
@@ -551,55 +525,67 @@ public sealed class TorBridgeLine
             return;
         }
 
-        foreach (string token in cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (string token in cleaned.Split(TokenSeparators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (!TrySplitKeyValue(token, out string key, out string value))
-            {
-                continue;
-            }
+            CollectArgumentHostnames(token, destination);
+        }
+    }
 
-            if (IsFrontKey(key))
+    /// <summary>Extracts any non-IP domain names referenced by a single <c>key=value</c> transport argument.</summary>
+    /// <param name="argument">Single bridge transport token to inspect.</param>
+    /// <param name="destination">Set receiving discovered non-IP domain names.</param>
+    static void CollectArgumentHostnames(string argument, HashSet<string> destination)
+    {
+        if (!TrySplitKeyValue(argument, out string key, out string value))
+        {
+            return;
+        }
+
+        if (IsFrontKey(key))
+        {
+            foreach (string front in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
-                foreach (string front in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                AddHostnameIfDomain(destination, front);
+            }
+        }
+        else if (key.Equals("targets", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (string target in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int pipeIndex = target.IndexOf('|');
+                if (pipeIndex < 0)
+                {
+                    AddHostnameIfDomain(destination, TryGetUrlHost(target));
+                    continue;
+                }
+
+                AddHostnameIfDomain(destination, TryGetUrlHost(target[..pipeIndex]));
+                foreach (string front in target[(pipeIndex + 1)..].Split('+', StringSplitOptions.RemoveEmptyEntries))
                 {
                     AddHostnameIfDomain(destination, front);
                 }
             }
-            else if (key.Equals("targets", StringComparison.OrdinalIgnoreCase))
+        }
+        else if (IsUrlCarrierKey(key))
+        {
+            AddHostnameIfDomain(destination, TryGetUrlHost(value));
+        }
+        else if (key.Equals("ice", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (string server in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
-                foreach (string target in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                if (TryExtractIceHost(server, out string iceHost))
                 {
-                    int pipeIndex = target.IndexOf('|');
-                    if (pipeIndex < 0)
-                    {
-                        continue;
-                    }
-
-                    AddHostnameIfDomain(destination, TryGetUrlHost(target[..pipeIndex]));
-                    foreach (string front in target[(pipeIndex + 1)..].Split('+', StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        AddHostnameIfDomain(destination, front);
-                    }
-                }
-            }
-            else if (IsUrlCarrierKey(key))
-            {
-                AddHostnameIfDomain(destination, TryGetUrlHost(value));
-            }
-            else if (key.Equals("ice", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (string server in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (TryExtractIceHost(server, out string iceHost))
-                    {
-                        AddHostnameIfDomain(destination, iceHost);
-                    }
+                    AddHostnameIfDomain(destination, iceHost);
                 }
             }
         }
     }
 
     /// <summary>Extracts the host component of a STUN or TURN server token such as <c>stun:host:3478?transport=udp</c>.</summary>
+    /// <param name="rawServer">Raw <c>ice=</c> server entry.</param>
+    /// <param name="host">Extracted hostname or IP literal without port, credentials, or query string.</param>
+    /// <returns><c>true</c> when a non-empty host component was extracted; otherwise <c>false</c>.</returns>
     internal static bool TryExtractIceHost(string rawServer, out string host)
     {
         host = string.Empty;
@@ -624,6 +610,12 @@ public sealed class TorBridgeLine
             candidate = candidate[..queryIndex];
         }
 
+        int atIndex = candidate.LastIndexOf('@');
+        if (atIndex >= 0)
+        {
+            candidate = candidate[(atIndex + 1)..];
+        }
+
         if (NetworkProbe.TrySplitHostPort(candidate, out host, out _))
         {
             return true;
@@ -645,6 +637,8 @@ public sealed class TorBridgeLine
         return host.Length > 0;
     }
 
+    /// <summary>Finds the primary Meek endpoint URL from <c>url=</c> or the first <c>targets=</c> entry.</summary>
+    /// <returns>Meek endpoint URL string, or <c>null</c> if absent.</returns>
     string? TryFindMeekEndpointUrl()
     {
         foreach (string argument in Arguments)
@@ -662,10 +656,14 @@ public sealed class TorBridgeLine
             if (key.Equals("targets", StringComparison.OrdinalIgnoreCase))
             {
                 string? firstTarget = value.Split(',', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                int pipeIndex = firstTarget?.IndexOf('|') ?? -1;
-                if (pipeIndex > 0)
+                if (firstTarget is not null)
                 {
-                    return firstTarget![..pipeIndex];
+                    int pipeIndex = firstTarget.IndexOf('|');
+                    string urlPart = pipeIndex >= 0 ? firstTarget[..pipeIndex] : firstTarget;
+                    if (urlPart.Length > 0)
+                    {
+                        return urlPart;
+                    }
                 }
             }
         }
@@ -673,6 +671,11 @@ public sealed class TorBridgeLine
         return null;
     }
 
+    /// <summary>Splits a <c>key=value</c> transport argument on its first equals sign.</summary>
+    /// <param name="token">Candidate argument token.</param>
+    /// <param name="key">Argument key before <c>=</c>.</param>
+    /// <param name="value">Argument value after <c>=</c>.</param>
+    /// <returns><c>true</c> when <paramref name="token"/> contains a non-empty key before <c>=</c>.</returns>
     static bool TrySplitKeyValue(string token, out string key, out string value)
     {
         int separatorIndex = token.IndexOf('=');
@@ -688,18 +691,31 @@ public sealed class TorBridgeLine
         return true;
     }
 
+    /// <summary>Checks whether <paramref name="key"/> is <c>front</c> or <c>fronts</c>.</summary>
+    /// <param name="key">Transport argument key.</param>
+    /// <returns><c>true</c> for CDN front argument keys.</returns>
     static bool IsFrontKey(string key) =>
         key.Equals("front", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("fronts", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Checks whether <paramref name="key"/> carries an HTTP/HTTPS endpoint URL (<c>url</c>, <c>ampcache</c>, <c>sqsqueue</c>).</summary>
+    /// <param name="key">Transport argument key.</param>
+    /// <returns><c>true</c> when the argument value is an absolute URL.</returns>
     static bool IsUrlCarrierKey(string key) =>
         key.Equals("url", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("ampcache", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("sqsqueue", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Extracts the host component of an absolute URI, or <c>null</c> when invalid.</summary>
+    /// <param name="urlText">Candidate absolute URI text.</param>
+    /// <returns>URI host string, or <c>null</c>.</returns>
     static string? TryGetUrlHost(string urlText) =>
         Uri.TryCreate(urlText, UriKind.Absolute, out Uri? parsedUri) ? parsedUri.Host : null;
 
+    /// <summary>Records normalized <c>host:port</c> and unbracketed host literals for <paramref name="urlText"/>.</summary>
+    /// <param name="urlText">Absolute URL from <c>url=</c> or <c>targets=</c>.</param>
+    /// <param name="urlEndpoints">Set receiving normalized <c>host:port</c> strings.</param>
+    /// <param name="urlHosts">Set receiving unbracketed host strings.</param>
     static void RecordUrlEndpoint(string urlText, HashSet<string> urlEndpoints, HashSet<string> urlHosts)
     {
         if (!Uri.TryCreate(urlText, UriKind.Absolute, out Uri? parsedUrl) ||
@@ -719,6 +735,9 @@ public sealed class TorBridgeLine
         urlHosts.Add(parsedUrl.Host.Trim('[', ']'));
     }
 
+    /// <summary>Adds <paramref name="candidate"/> to <paramref name="names"/> when it is a non-numeric domain name.</summary>
+    /// <param name="names">Target hostname set.</param>
+    /// <param name="candidate">Host token to classify.</param>
     static void AddHostnameIfDomain(HashSet<string> names, string? candidate)
     {
         string? trimmed = candidate?.Trim().Trim('[', ']');

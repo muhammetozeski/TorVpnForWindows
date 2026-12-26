@@ -62,6 +62,10 @@ public static class PortableDataMigration
     }
 
     /// <summary>Copies a legacy file via a sibling temporary file only when <paramref name="destination"/> does not yet exist.</summary>
+    /// <param name="source">Legacy file path to copy or retire.</param>
+    /// <param name="destination">Target portable file path.</param>
+    /// <param name="deleteSourceAfterMove">Whether to delete <paramref name="source"/> once <paramref name="destination"/> is in place.</param>
+    /// <param name="throwOnFailure">Whether to propagate exceptions to the caller instead of logging and continuing.</param>
     static void TransferFileIfDestinationMissing(
         string source,
         string destination,
@@ -76,7 +80,11 @@ public static class PortableDataMigration
         string tempDestination = destination + MigrationTempSuffix;
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            string? destinationDirectory = Path.GetDirectoryName(destination);
+            if (!string.IsNullOrEmpty(destinationDirectory))
+            {
+                Directory.CreateDirectory(destinationDirectory);
+            }
             ExecuteResiliently(() =>
             {
                 if (!File.Exists(destination))
@@ -109,6 +117,8 @@ public static class PortableDataMigration
     }
 
     /// <summary>Copies persistent Tor guard state while skipping transient lock, cookie, and temporary files.</summary>
+    /// <param name="sourceDirectory">Legacy <c>tor-data</c> directory path.</param>
+    /// <param name="destinationDirectory">Portable <c>UserData\tor-data</c> directory path.</param>
     static void CopyPersistentTorTree(string sourceDirectory, string destinationDirectory)
     {
         if (!Directory.Exists(sourceDirectory))
@@ -116,18 +126,48 @@ public static class PortableDataMigration
             return;
         }
 
-        foreach (string file in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories))
+        var directories = new Queue<string>();
+        directories.Enqueue(sourceDirectory);
+
+        while (directories.Count > 0)
         {
-            string fileName = Path.GetFileName(file);
-            if (fileName.Equals(TorLockFileName, StringComparison.OrdinalIgnoreCase) ||
-                fileName.Equals(TorCookieFileName, StringComparison.OrdinalIgnoreCase) ||
-                fileName.EndsWith(TempExtension, StringComparison.OrdinalIgnoreCase))
+            string currentDirectory = directories.Dequeue();
+            string[] files;
+            try
             {
+                files = Directory.GetFiles(currentDirectory);
+            }
+            catch (Exception exception)
+            {
+                Log($"Skipping unreadable legacy Tor directory '{currentDirectory}' ({exception.GetType().Name})", isRun: IsLogEnabled);
                 continue;
             }
 
-            string destinationPath = Path.Combine(destinationDirectory, Path.GetRelativePath(sourceDirectory, file));
-            TransferFileIfDestinationMissing(file, destinationPath, deleteSourceAfterMove: false);
+            foreach (string file in files)
+            {
+                string fileName = Path.GetFileName(file);
+                if (fileName.Equals(TorLockFileName, StringComparison.OrdinalIgnoreCase) ||
+                    fileName.Equals(TorCookieFileName, StringComparison.OrdinalIgnoreCase) ||
+                    fileName.EndsWith(TempExtension, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string destinationPath = Path.Combine(destinationDirectory, Path.GetRelativePath(sourceDirectory, file));
+                TransferFileIfDestinationMissing(file, destinationPath, deleteSourceAfterMove: false);
+            }
+
+            try
+            {
+                foreach (string subdirectory in Directory.GetDirectories(currentDirectory))
+                {
+                    directories.Enqueue(subdirectory);
+                }
+            }
+            catch (Exception exception)
+            {
+                Log($"Skipping subdirectories of '{currentDirectory}' ({exception.GetType().Name})", isRun: IsLogEnabled);
+            }
         }
     }
 }

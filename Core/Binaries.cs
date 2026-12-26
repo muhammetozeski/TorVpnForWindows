@@ -45,10 +45,10 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     const string PathEnvironmentVariable = "PATH";
     const string ShimExtension = ".shim";
     const string ExtractingTempSuffix = ".extracting";
-    const int MinExecutableSizeBytes = 1024;
     const int MaxVersionLineLength = 120;
     const int MinProbeTimeoutMs = 1000;
     const int MaxProbeTimeoutMs = 60000;
+    const int StreamDrainTimeoutMs = 2000;
 
     /// <summary>Maximum time waited for a <c>PATH</c> candidate to answer a version probe.</summary>
     [ShowInUI(Min = 1, Max = 60, Order = 1)]
@@ -75,7 +75,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         {
             lock (RuntimeGate)
             {
-                return ProgramListRules.SpellingsOf(new[] { Tor.Path, Lyrebird.Path, SingBox.Path }.Concat(RuntimePaths));
+                return ProgramListRules.SpellingsOf([Tor.Path, Lyrebird.Path, SingBox.Path, .. RuntimePaths]);
             }
         }
     }
@@ -93,8 +93,49 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         {
             if (FaultyPathBinaries.Add(binary.Path))
             {
+                if (ExecutablePaths.Canonicalize(binary.Path) is string canonical)
+                {
+                    FaultyPathBinaries.Add(canonical);
+                }
+
                 Log($"Marked PATH binary as faulty for this process; falling back to bundled copy: {binary.Path}", isRun: IsLogEnabled);
             }
+        }
+    }
+
+    /// <summary>Checks whether <paramref name="path"/> (or its canonical target) has been marked faulty during this process run.</summary>
+    /// <param name="path">Candidate executable path to check.</param>
+    /// <returns><c>true</c> when <paramref name="path"/> was previously recorded via <see cref="MarkFaulty"/>; otherwise <c>false</c>.</returns>
+    public static bool IsFaulty(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string? canonical = null;
+        lock (FaultyGate)
+        {
+            if (FaultyPathBinaries.Count == 0)
+            {
+                return false;
+            }
+
+            if (FaultyPathBinaries.Contains(path))
+            {
+                return true;
+            }
+        }
+
+        canonical = ExecutablePaths.Canonicalize(path);
+        if (canonical is null)
+        {
+            return false;
+        }
+
+        lock (FaultyGate)
+        {
+            return FaultyPathBinaries.Contains(canonical);
         }
     }
 
@@ -121,7 +162,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         ResolvedBinary lyrebird = Resolve(
             LyrebirdFileName,
             AppPaths.BundledLyrebirdExe,
-            static candidatePath => IsValidWindowsExecutable(candidatePath) ? "PE" : null);
+            static candidatePath => ProbeVersion(candidatePath, "--version", "lyrebird"));
 
         ResolvedBinary singBox = Resolve(
             SingBoxFileName,
@@ -180,7 +221,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                     }
                 }
 
-                string runtimeRoot = Path.GetFullPath(AppPaths.Runtime) + Path.DirectorySeparatorChar;
+                string runtimeRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppPaths.Runtime)) + Path.DirectorySeparatorChar;
                 using var archive = new ZipArchive(payload, ZipArchiveMode.Read);
                 foreach (ZipArchiveEntry entry in archive.Entries)
                 {
@@ -195,7 +236,11 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                         throw new InvalidDataException($"Embedded tool path escapes AppData/Tools: {entry.FullName}");
                     }
 
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    string? destinationDirectory = Path.GetDirectoryName(destination);
+                    if (!string.IsNullOrEmpty(destinationDirectory))
+                    {
+                        Directory.CreateDirectory(destinationDirectory);
+                    }
                     if (ExistingFileMatchesEntry(destination, entry))
                     {
                         continue;
@@ -206,6 +251,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                         string temporaryPath = destination + ExtractingTempSuffix;
                         try
                         {
+                            AtomicFile.ClearReadOnlyIfPresent(temporaryPath);
                             entry.ExtractToFile(temporaryPath, overwrite: true);
                             AtomicFile.ClearReadOnlyIfPresent(destination);
                             File.Move(temporaryPath, destination, overwrite: true);
@@ -404,7 +450,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
             }
 
             int probeTimeoutMs = (int)Math.Clamp(VersionProbeTimeout.TotalMilliseconds, MinProbeTimeoutMs, MaxProbeTimeoutMs);
-            using var timeoutSource = new CancellationTokenSource(probeTimeoutMs);
+            using var timeoutSource = new CancellationTokenSource(probeTimeoutMs + StreamDrainTimeoutMs);
             Task<string> standardOutputTask = process.StandardOutput.ReadToEndAsync(timeoutSource.Token);
             Task<string> standardErrorTask = process.StandardError.ReadToEndAsync(timeoutSource.Token);
 
@@ -427,6 +473,15 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
 
             if (process.ExitCode != 0)
             {
+                try
+                {
+                    timeoutSource.Cancel();
+                }
+                catch
+                {
+                    // Disposal cleans up the token source below.
+                }
+
                 ObserveFaultedTask(standardOutputTask);
                 ObserveFaultedTask(standardErrorTask);
                 return null;
@@ -559,40 +614,35 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
 
             if (isNew)
             {
-                added.Add(canonical);
-                InfrastructurePathRegistered?.Invoke(canonical);
+                try
+                {
+                    InfrastructurePathRegistered?.Invoke(canonical);
+                    added.Add(canonical);
+                }
+                catch
+                {
+                    lock (RuntimeGate)
+                    {
+                        RuntimePaths.Remove(canonical);
+                    }
+
+                    throw;
+                }
             }
         }
 
         return added;
     }
 
+    /// <summary>Attaches a fault-only continuation to <paramref name="task"/> so abandoned stream reads never raise unobserved exceptions.</summary>
+    /// <param name="task">Stream reader task to observe on fault.</param>
     static void ObserveFaultedTask(Task task) =>
         _ = task.ContinueWith(static faulted => _ = faulted.Exception, TaskContinuationOptions.OnlyOnFaulted);
 
-    static bool IsValidWindowsExecutable(string executablePath)
-    {
-        try
-        {
-            using var stream = new FileStream(
-                executablePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length < MinExecutableSizeBytes)
-            {
-                return false;
-            }
-
-            Span<byte> dosHeader = stackalloc byte[2];
-            return stream.Read(dosHeader) == 2 && dosHeader[0] == (byte)'M' && dosHeader[1] == (byte)'Z';
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
+    /// <summary>Checks whether <paramref name="destination"/> already exists with identical byte length and SHA-256 content as <paramref name="entry"/>.</summary>
+    /// <param name="destination">On-disk target file path.</param>
+    /// <param name="entry">Embedded archive entry to compare against.</param>
+    /// <returns><c>true</c> when the existing file matches <paramref name="entry"/> byte-for-byte; otherwise <c>false</c>.</returns>
     static bool ExistingFileMatchesEntry(string destination, ZipArchiveEntry entry)
     {
         try
@@ -624,16 +674,21 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
         }
     }
 
-    static bool RequiredFilesPresent() =>
-        new[]
-        {
+    /// <summary>Verifies that every required bundled helper binary and GeoIP database exists on disk and is non-empty.</summary>
+    /// <returns><c>true</c> when all six required runtime tool files are present and non-empty; otherwise <c>false</c>.</returns>
+    static bool RequiredFilesPresent()
+    {
+        string[] requiredPaths =
+        [
             AppPaths.BundledTorExe,
             AppPaths.BundledLyrebirdExe,
             AppPaths.BundledSingBoxExe,
             AppPaths.BundledWintunDll,
             AppPaths.GeoIpFile,
             AppPaths.GeoIpV6File
-        }.All(static requiredPath =>
+        ];
+
+        return requiredPaths.All(static requiredPath =>
         {
             try
             {
@@ -644,4 +699,5 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 return false;
             }
         });
+    }
 }

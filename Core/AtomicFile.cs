@@ -11,7 +11,9 @@ public static class AtomicFile
     const bool IsLogEnabled = true;
     const int DefaultStreamBufferBytes = 4096;
     const string TempFileSuffix = ".tmp";
-    const int Win32ErrorCodeMask = 0xFFFF;
+    const uint Win32ErrorCodeMask = 0xFFFFU;
+    const uint Win32FacilityMask = 0xFFFF0000U;
+    const uint Win32FacilityCode = 0x80070000U;
 
     static readonly UTF8Encoding Utf8WithoutBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -28,7 +30,13 @@ public static class AtomicFile
             return false;
         }
 
-        uint win32Code = (uint)(exception.HResult & Win32ErrorCodeMask);
+        uint hresult = (uint)exception.HResult;
+        if ((hresult & Win32FacilityMask) != Win32FacilityCode)
+        {
+            return false;
+        }
+
+        uint win32Code = hresult & Win32ErrorCodeMask;
         return win32Code == (uint)WIN32_ERROR.ERROR_SHARING_VIOLATION ||
                win32Code == (uint)WIN32_ERROR.ERROR_LOCK_VIOLATION;
     }

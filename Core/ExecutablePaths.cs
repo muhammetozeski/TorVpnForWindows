@@ -18,6 +18,7 @@ public static partial class ExecutablePaths
     const string WindowsAppsFolderName = "WindowsApps";
     const string ExtendedDosPrefix = @"\\?\";
     const string ExtendedUncPrefix = @"\\?\UNC\";
+    const string DeviceNamespacePrefix = @"\\.\";
     const string UncPrefix = @"\\";
     const string GoRegexMetacharacters = @"\.+*?()|[]{}^$";
     const int LegacyMaxPathLength = 260;
@@ -159,8 +160,9 @@ public static partial class ExecutablePaths
         }
 
         // Avoid walking ancestor directories on offline UNC shares, which stalls callers on SMB timeouts.
-        if (fullPath.StartsWith(UncPrefix, StringComparison.Ordinal) &&
-            !fullPath.StartsWith(ExtendedDosPrefix, StringComparison.Ordinal))
+        string unprefixedPath = StripExtendedDevicePrefixUnconditionally(fullPath);
+        if (unprefixedPath.StartsWith(UncPrefix, StringComparison.Ordinal) &&
+            !unprefixedPath.StartsWith(DeviceNamespacePrefix, StringComparison.Ordinal))
         {
             return [];
         }
@@ -284,7 +286,7 @@ public static partial class ExecutablePaths
     /// </summary>
     /// <param name="processId">OS process identifier.</param>
     /// <returns>Canonical or reported Win32 image path, or <c>null</c> when inaccessible or exited.</returns>
-    public static unsafe string? ImagePathOfProcess(int processId)
+    public static string? ImagePathOfProcess(int processId)
     {
         using SafeFileHandle processHandle = PInvoke.OpenProcess_SafeHandle(
             PROCESS_ACCESS_RIGHTS.PROCESS_QUERY_LIMITED_INFORMATION,
@@ -395,6 +397,9 @@ public static partial class ExecutablePaths
         return path;
     }
 
+    /// <summary>Appends <paramref name="item"/> to <paramref name="list"/> when not already present ignoring case.</summary>
+    /// <param name="list">Target list of unique file paths.</param>
+    /// <param name="item">Path candidate to append.</param>
     static void AddUnique(List<string> list, string item)
     {
         if (!list.Contains(item, StringComparer.OrdinalIgnoreCase))
@@ -403,6 +408,10 @@ public static partial class ExecutablePaths
         }
     }
 
+    /// <summary>Replaces a versioned package directory segment with a sibling <c>current</c> reparse link when both resolve to <paramref name="canonicalPath"/>.</summary>
+    /// <param name="path">Expanded user-selected executable path.</param>
+    /// <param name="canonicalPath">Resolved canonical target file path.</param>
+    /// <returns>Sibling <c>current</c>-based path when equivalent; otherwise <paramref name="path"/>.</returns>
     static string PreferCurrentLink(string path, string canonicalPath)
     {
         for (string? directory = Path.GetDirectoryName(path);
@@ -444,6 +453,9 @@ public static partial class ExecutablePaths
         return path;
     }
 
+    /// <summary>Queries the normalized DOS volume path for an open <paramref name="handle"/> via <c>GetFinalPathNameByHandle</c>.</summary>
+    /// <param name="handle">Open file or metadata handle.</param>
+    /// <returns>Normalized final file path without redundant device prefix, or <c>null</c> on Win32 failure.</returns>
     static string? FinalPathOf(SafeFileHandle handle)
     {
         char[] buffer = new char[InitialPathBufferLength];
@@ -460,15 +472,23 @@ public static partial class ExecutablePaths
             : StripDevicePrefix(new string(buffer, 0, (int)length));
     }
 
+    /// <summary>Strips extended Win32 prefixes only when the resulting path fits within legacy <c>MAX_PATH</c>.</summary>
+    /// <param name="path">Win32 path returned by native path APIs.</param>
+    /// <returns>Standard path when shorter than 260 characters; otherwise the extended path.</returns>
     static string StripDevicePrefix(string path)
     {
         string stripped = StripExtendedDevicePrefixUnconditionally(path);
         return stripped.Length >= LegacyMaxPathLength ? path : stripped;
     }
 
+    /// <summary>Adds the <c>\\?\</c> or <c>\\?\UNC\</c> prefix to paths reaching 260 characters unless already in Win32 device form.</summary>
+    /// <param name="path">Full DOS, UNC, or device path.</param>
+    /// <returns>Long-path-safe Win32 path string.</returns>
     static string EnsureWin32LongPathPrefix(string path)
     {
-        if (path.Length < LegacyMaxPathLength || path.StartsWith(ExtendedDosPrefix, StringComparison.Ordinal))
+        if (path.Length < LegacyMaxPathLength ||
+            path.StartsWith(ExtendedDosPrefix, StringComparison.Ordinal) ||
+            path.StartsWith(DeviceNamespacePrefix, StringComparison.Ordinal))
         {
             return path;
         }
@@ -478,6 +498,9 @@ public static partial class ExecutablePaths
             : ExtendedDosPrefix + path;
     }
 
+    /// <summary>Expands any 8.3 short path segments in <paramref name="path"/> via <c>GetLongPathName</c>.</summary>
+    /// <param name="path">Existing file or directory path.</param>
+    /// <returns>Long-name path string, or <c>null</c> when the Win32 query fails.</returns>
     static string? LongFormOf(string path)
     {
         string targetPath = EnsureWin32LongPathPrefix(path);
@@ -495,6 +518,8 @@ public static partial class ExecutablePaths
             : StripDevicePrefix(new string(buffer, 0, (int)length));
     }
 
+    /// <summary>Compiled pattern matching <c>WindowsApps</c> MSIX folder names (<c>&lt;Name&gt;_&lt;Version&gt;_&lt;Arch&gt;_&lt;ResourceId&gt;_&lt;PublisherId&gt;</c>).</summary>
+    /// <returns>Culture-invariant regular expression.</returns>
     [GeneratedRegex(@"^(?<name>[^_]+)_(?<ver>\d+(?:\.\d+){1,3})_(?<rest>[^_]+_[^_]*_[A-Za-z0-9]+)$", RegexOptions.CultureInvariant)]
     private static partial Regex MsixPackageDirectoryPattern();
 }

@@ -19,6 +19,7 @@ public static class EncryptedDns
     const int RcodeNoError = 0;
     const int RcodeNxDomain = 3;
     const int DnsHeaderLength = 12;
+    const int PooledConnectionLifetimeMinutes = 2;
     const int MaxDnsLabelLength = 63;
     const int DnsCompressionMask = 0xC0;
     const int DnsCompressionPointerMask = 0x3F;
@@ -26,6 +27,9 @@ public static class EncryptedDns
     const int Ipv4ByteLength = 4;
     const int Ipv6ByteLength = 16;
     const int NxDomainAgreementThreshold = 2;
+    const int MaxDnsWireResponseBytes = 65535;
+    const byte DnsFlagResponseMask = 0x80;
+    const byte DnsFlagTruncatedMask = 0x02;
     const double MinConnectTimeoutMilliseconds = 500;
     const string DohMediaType = "application/dns-message";
 
@@ -90,7 +94,7 @@ public static class EncryptedDns
         UseProxy = false,
         AllowAutoRedirect = false,
         AutomaticDecompression = DecompressionMethods.All,
-        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(PooledConnectionLifetimeMinutes),
         ConnectCallback = static async (context, token) =>
         {
             double effectiveConnectMs = Math.Clamp(
@@ -129,6 +133,9 @@ public static class EncryptedDns
         Timeout = ThreadingTimeout.InfiniteTimeSpan
     };
 
+    /// <summary>Represents a TCP connect timeout against a specific DoH resolver so fast failover skips same-resolver retries.</summary>
+    /// <param name="message">Timeout diagnostic message.</param>
+    /// <param name="inner">Underlying cancellation exception.</param>
     sealed class DohConnectTimeoutException(string message, Exception inner) : IOException(message, inner);
 
     /// <summary>Validated numeric resolver addresses permitted through the kill switch for pre-Tor lookups.</summary>
@@ -534,7 +541,9 @@ public static class EncryptedDns
         ReadOnlySpan<byte> packet,
         ushort expectedRecordType = RecordTypeA)
     {
-        if (packet.Length < DnsHeaderLength)
+        if (packet.Length < DnsHeaderLength ||
+            (packet[2] & DnsFlagResponseMask) == 0 ||
+            (packet[2] & DnsFlagTruncatedMask) != 0)
         {
             return ([], null, -1);
         }
@@ -565,7 +574,7 @@ public static class EncryptedDns
         {
             if (!TrySkipName(packet, ref offset) || offset + 10 > packet.Length)
             {
-                break;
+                return ([], null, -1);
             }
 
             int recordType = (packet[offset] << 8) | packet[offset + 1];
@@ -575,7 +584,7 @@ public static class EncryptedDns
 
             if (offset + dataLength > packet.Length)
             {
-                break;
+                return ([], null, -1);
             }
 
             if (dnsClass == DnsClassInternet)
@@ -605,6 +614,13 @@ public static class EncryptedDns
         return (results, cnameTarget, responseCode);
     }
 
+    /// <summary>Queries ordered DoH resolvers for one DNS record type, tracking resolver health and NXDOMAIN consensus.</summary>
+    /// <param name="hostname">Domain name to query.</param>
+    /// <param name="recordType">DNS QTYPE (<c>A</c> or <c>AAAA</c>).</param>
+    /// <param name="allowIpv6Resolvers">Whether IPv6 DoH endpoints may be contacted.</param>
+    /// <param name="upstreamDnsServers">Optional adapter upstream DNS hints.</param>
+    /// <param name="cancellationToken">Cancellation token aborting active requests.</param>
+    /// <returns>Resolved IP addresses, or empty when no records exist or all resolvers fail.</returns>
     static async Task<IReadOnlyList<IPAddress>> ResolveRecordTypeAsync(
         string hostname,
         ushort recordType,
@@ -679,9 +695,18 @@ public static class EncryptedDns
         return [];
     }
 
+    /// <summary>Checks whether <paramref name="exception"/> represents an inner DoH TCP connect timeout.</summary>
+    /// <param name="exception">Candidate exception thrown by the HTTP pipeline.</param>
+    /// <returns><c>true</c> when <paramref name="exception"/> or its direct inner exception is <see cref="DohConnectTimeoutException"/>.</returns>
     static bool IsDohConnectTimeout(Exception exception) =>
         exception is DohConnectTimeoutException || exception.InnerException is DohConnectTimeoutException;
 
+    /// <summary>Queries <paramref name="resolver"/> for <paramref name="hostname"/>, following bounded CNAME chains up to <see cref="MaxCnameDepth"/>.</summary>
+    /// <param name="resolver">Numeric IP literal of the target DoH server.</param>
+    /// <param name="hostname">Initial domain name to query.</param>
+    /// <param name="recordType">Desired terminal record type (<c>A</c> or <c>AAAA</c>).</param>
+    /// <param name="cancellationToken">Cancellation token aborting the query.</param>
+    /// <returns>Resolved IP addresses and authoritative DNS RCODE (<c>-1</c> if malformed or CNAME depth was exceeded).</returns>
     static async Task<(IReadOnlyList<IPAddress> Addresses, int Rcode)> QueryWithCnameFollowAsync(
         string resolver,
         string hostname,
@@ -689,7 +714,6 @@ public static class EncryptedDns
         CancellationToken cancellationToken)
     {
         string currentName = hostname;
-        int lastResponseCode = -1;
         int maxDepth = Math.Clamp(MaxCnameDepth, 1, 16);
 
         for (int depth = 0; depth < maxDepth; depth++)
@@ -697,7 +721,6 @@ public static class EncryptedDns
             byte[] payload = await QueryRawAsync(resolver, currentName, recordType, cancellationToken).ConfigureAwait(false);
             (IReadOnlyList<IPAddress> records, string? cnameTarget, int responseCode) =
                 ParseWireAnswerRecordsWithRcode(payload, recordType);
-            lastResponseCode = responseCode;
 
             if (records.Count > 0)
             {
@@ -714,9 +737,15 @@ public static class EncryptedDns
             currentName = cnameTarget;
         }
 
-        return ([], lastResponseCode);
+        return ([], -1);
     }
 
+    /// <summary>Sends a single RFC 8484 GET request to <paramref name="resolver"/> and validates its <c>application/dns-message</c> response.</summary>
+    /// <param name="resolver">Numeric IP literal of the target DoH server.</param>
+    /// <param name="hostname">Domain name to encode in the wire query.</param>
+    /// <param name="recordType">DNS QTYPE value.</param>
+    /// <param name="cancellationToken">Cancellation token enforced via <see cref="Task.WaitAsync(CancellationToken)"/>.</param>
+    /// <returns>Validated raw DNS wireformat response bytes.</returns>
     static async Task<byte[]> QueryRawAsync(
         string resolver,
         string hostname,
@@ -745,12 +774,34 @@ public static class EncryptedDns
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
-        return await response.Content
+        if (response.Content.Headers.ContentType?.MediaType is { Length: > 0 } mediaType &&
+            !mediaType.Equals(DohMediaType, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException($"DoH resolver {resolver} returned unexpected Content-Type '{mediaType}'.");
+        }
+
+        if (response.Content.Headers.ContentLength is > MaxDnsWireResponseBytes)
+        {
+            throw new InvalidDataException($"DoH resolver {resolver} returned oversized payload ({response.Content.Headers.ContentLength} bytes).");
+        }
+
+        byte[] payload = await response.Content
             .ReadAsByteArrayAsync(cancellationToken)
             .WaitAsync(cancellationToken)
             .ConfigureAwait(false);
+        if (payload.Length > MaxDnsWireResponseBytes)
+        {
+            throw new InvalidDataException($"DoH resolver {resolver} returned oversized payload ({payload.Length} bytes).");
+        }
+
+        return payload;
     }
 
+    /// <summary>Decodes a potentially pointer-compressed RFC 1035 domain name starting at <paramref name="offset"/>.</summary>
+    /// <param name="packet">Complete DNS wire packet.</param>
+    /// <param name="offset">Byte offset updated past the name field in the outer stream.</param>
+    /// <param name="name">Decoded dot-joined domain name when successful.</param>
+    /// <returns><c>true</c> when the name decoded within packet and pointer-jump bounds; otherwise <c>false</c>.</returns>
     static bool TryReadName(ReadOnlySpan<byte> packet, ref int offset, out string name)
     {
         name = string.Empty;
@@ -808,6 +859,10 @@ public static class EncryptedDns
         return false;
     }
 
+    /// <summary>Advances <paramref name="offset"/> past an RFC 1035 domain name or compression pointer with bounded jumps.</summary>
+    /// <param name="packet">Complete DNS wire packet.</param>
+    /// <param name="offset">Current byte offset updated past the name field.</param>
+    /// <returns><c>true</c> when the name bounds are valid; otherwise <c>false</c>.</returns>
     static bool TrySkipName(ReadOnlySpan<byte> packet, ref int offset)
     {
         int jumps = 0;

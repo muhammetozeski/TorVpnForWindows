@@ -125,21 +125,18 @@ public sealed class JobObject : IDisposable
             Handle?.Dispose();
             Handle = null;
         }
-
-        GC.SuppressFinalize(this);
     }
 
-    /// <summary>Ensures the native Job handle is released if <see cref="Dispose"/> was not called.</summary>
-    ~JobObject() => Dispose();
-
+    /// <summary>Allocates a Win32 Job object handle configured with <c>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</c>.</summary>
+    /// <returns>Configured <see cref="SafeFileHandle"/> owning the kernel Job object.</returns>
     static SafeFileHandle CreateConfiguredHandle()
     {
         SafeFileHandle handle = PInvoke.CreateJobObject(null, null);
         if (handle.IsInvalid)
         {
+            int error = Marshal.GetLastWin32Error();
             handle.Dispose();
-            throw new InvalidOperationException(
-                $"CreateJobObject failed (Win32 error {Marshal.GetLastWin32Error()}).");
+            throw new InvalidOperationException($"CreateJobObject failed (Win32 error {error}).");
         }
 
         var extendedLimits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION

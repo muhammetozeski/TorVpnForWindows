@@ -45,13 +45,14 @@ public static class ExitCountries
             return string.Empty;
         }
 
+        string normalized = code.Trim().ToUpperInvariant();
         try
         {
-            return new RegionInfo(code.ToUpperInvariant()).DisplayName;
+            return new RegionInfo(normalized).DisplayName;
         }
         catch (ArgumentException)
         {
-            return code.ToUpperInvariant();
+            return normalized;
         }
     }
 }

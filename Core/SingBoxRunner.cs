@@ -69,7 +69,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
     public string? ActiveTunIpv4 { get; private set; }
 
     /// <summary>Whether <c>sing-box.exe</c> is currently running.</summary>
-    public bool IsRunning => ActiveProcess is { HasExited: false };
+    public bool IsRunning => !ChildProcess.TryGetExitCode(ActiveProcess, out _);
 
     /// <summary>Every tunnel adapter name attempted or brought up during this session.</summary>
     public IReadOnlySet<string> SessionInterfaceNames
@@ -196,8 +196,10 @@ public sealed class SingBoxRunner : IAsyncDisposable
 
                     bool canFallbackFromPath = activeBinaries.SingBox.Source == BinarySource.SystemPath &&
                                                File.Exists(AppPaths.BundledSingBoxExe);
+                    bool hostIpv6RefusalOnly = Ipv6ConfigurationFailed && !Ipv4ConfigurationFailed && !AdapterCreationFailed;
 
                     if (canFallbackFromPath &&
+                        !hostIpv6RefusalOnly &&
                         ((!Ipv4ConfigurationFailed && !Ipv6ConfigurationFailed && !AdapterCreationFailed) || attempt >= 2))
                     {
                         Binaries.MarkFaulty(activeBinaries.SingBox);
@@ -285,7 +287,21 @@ public sealed class SingBoxRunner : IAsyncDisposable
     {
         StopRequested = true;
         Process? process = Interlocked.Exchange(ref ActiveProcess, null);
-        await ChildProcess.StopAsync(Job, process).ConfigureAwait(false);
+        if (process is null)
+        {
+            return;
+        }
+
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        try
+        {
+            await ChildProcess.StopAsync(Job, process).ConfigureAwait(false);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            Log($"SingBoxRunner.StopAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
+        }
     }
 
     /// <summary>Stops <c>sing-box.exe</c> asynchronously.</summary>
@@ -293,6 +309,8 @@ public sealed class SingBoxRunner : IAsyncDisposable
 
     #region Internal Launch And Readiness
 
+    /// <summary>Records <paramref name="name"/> in <see cref="KnownSessionInterfaces"/> so all attempted Wintun names are excluded from physical probes.</summary>
+    /// <param name="name">Adapter name attempted or created during this session.</param>
     void RecordInterfaceName(string name)
     {
         if (string.IsNullOrWhiteSpace(name))
@@ -306,6 +324,17 @@ public sealed class SingBoxRunner : IAsyncDisposable
         }
     }
 
+    /// <summary>Writes <c>sing-box.json</c>, launches <c>sing-box.exe</c>, and waits until the Wintun interface binds <paramref name="selectedIpv4"/>.</summary>
+    /// <param name="settings">Effective profile preferences.</param>
+    /// <param name="binaries">Resolved helper binaries.</param>
+    /// <param name="endpoints">Allocated Tor loopback endpoints.</param>
+    /// <param name="upstreamDnsServers">Active adapter upstream DNS servers.</param>
+    /// <param name="defaultInterface">Physical egress interface name.</param>
+    /// <param name="forceIpv4Only">Whether IPv6 TUN assignment was disabled after an adapter refusal.</param>
+    /// <param name="activeInterfaceName">Selected Wintun adapter name for this attempt.</param>
+    /// <param name="selectedIpv4">Conflict-free IPv4 CIDR for the Wintun interface.</param>
+    /// <param name="selectedIpv6">Conflict-free IPv6 CIDR for the Wintun interface.</param>
+    /// <param name="cancellationToken">Cancellation token aborting startup.</param>
     async Task StartOnceAsync(
         SettingsValues settings,
         Binaries binaries,
@@ -348,6 +377,10 @@ public sealed class SingBoxRunner : IAsyncDisposable
         await WaitUntilServingAsync(activeInterfaceName, selectedIpv4, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Polls Wintun readiness and process liveness until <paramref name="adapterName"/> holds <paramref name="expectedIpv4Cidr"/>.</summary>
+    /// <param name="adapterName">Expected Wintun adapter name.</param>
+    /// <param name="expectedIpv4Cidr">Expected IPv4 CIDR assigned to <paramref name="adapterName"/>.</param>
+    /// <param name="cancellationToken">Cancellation token aborting readiness polling.</param>
     async Task WaitUntilServingAsync(string adapterName, string expectedIpv4Cidr, CancellationToken cancellationToken)
     {
         TaskCompletionSource startedSignal = StartedSignal
@@ -358,14 +391,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-
-            if (ChildProcess.TryGetExitCode(ActiveProcess, out int earlyCode))
-            {
-                try { ActiveProcess?.WaitForExit(); } catch { }
-                throw new InvalidOperationException(
-                    $"sing-box.exe exited with code {earlyCode} while creating the tunnel. " +
-                    "The log pane holds the reason it reported.");
-            }
+            ThrowIfProcessExited(ActiveProcess, "while creating the tunnel. The log pane holds the reason it reported.");
 
             if (startedSignal.Task.IsCompletedSuccessfully ||
                 NetworkProbe.AdapterHasIpv4Address(adapterName, expectedIpv4Cidr))
@@ -375,12 +401,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
                     await Task.Delay(AdapterAddressSettleDelay, cancellationToken).ConfigureAwait(false);
                 }
 
-                if (ChildProcess.TryGetExitCode(ActiveProcess, out int setupCode))
-                {
-                    try { ActiveProcess?.WaitForExit(); } catch { }
-                    throw new InvalidOperationException(
-                        $"sing-box.exe exited with code {setupCode} during tunnel address setup.");
-                }
+                ThrowIfProcessExited(ActiveProcess, "during tunnel address setup.");
 
                 if (!NetworkProbe.AdapterHasIpv4Address(adapterName, expectedIpv4Cidr))
                 {
@@ -388,20 +409,9 @@ public sealed class SingBoxRunner : IAsyncDisposable
                     continue;
                 }
 
-                if (ChildProcess.TryGetExitCode(ActiveProcess, out int preEnableCode))
-                {
-                    try { ActiveProcess?.WaitForExit(); } catch { }
-                    throw new InvalidOperationException(
-                        $"sing-box.exe exited (code {preEnableCode}) right as tunnel setup completed.");
-                }
-
+                ThrowIfProcessExited(ActiveProcess, "right as tunnel setup completed.");
                 SuppressExitNotifications = false;
-                if (ChildProcess.TryGetExitCode(ActiveProcess, out int lateCode))
-                {
-                    try { ActiveProcess?.WaitForExit(); } catch { }
-                    throw new InvalidOperationException(
-                        $"sing-box.exe exited (code {lateCode}) right as tunnel setup completed.");
-                }
+                ThrowIfProcessExited(ActiveProcess, "right as tunnel setup completed.");
 
                 Log($"The tunnel adapter {adapterName} is up ({expectedIpv4Cidr})", isRun: IsLogEnabled);
                 return;
@@ -414,6 +424,31 @@ public sealed class SingBoxRunner : IAsyncDisposable
             $"The tunnel adapter {adapterName} did not come up within {timeout.TotalSeconds:0.#} seconds.");
     }
 
+    /// <summary>Flushes exit state and throws <see cref="InvalidOperationException"/> if <paramref name="process"/> has already terminated.</summary>
+    /// <param name="process">Snapshot of <see cref="ActiveProcess"/> to inspect.</param>
+    /// <param name="phaseSuffix">Diagnostic suffix describing which startup phase failed.</param>
+    static void ThrowIfProcessExited(Process? process, string phaseSuffix)
+    {
+        if (!ChildProcess.TryGetExitCode(process, out int exitCode))
+        {
+            return;
+        }
+
+        try
+        {
+            process?.WaitForExit();
+        }
+        catch
+        {
+            // Process handle was disposed concurrently during stop.
+        }
+
+        throw new InvalidOperationException($"sing-box.exe exited with code {exitCode} {phaseSuffix}");
+    }
+
+    /// <summary>Processes stdout/stderr lines from <c>sing-box.exe</c> to detect startup readiness, route drops, and adapter errors.</summary>
+    /// <param name="sender">Originating <see cref="Process"/> instance.</param>
+    /// <param name="eventArgs">Received line payload.</param>
     void OnOutput(object sender, DataReceivedEventArgs eventArgs)
     {
         if (string.IsNullOrWhiteSpace(eventArgs.Data))
@@ -424,9 +459,20 @@ public sealed class SingBoxRunner : IAsyncDisposable
         string line = eventArgs.Data;
         Log(line, source: LogSource.SingBox, isRun: IsLogEnabled);
 
+        if (line.Contains(MarkerSingBoxStarted, StringComparison.OrdinalIgnoreCase))
+        {
+            StartedSignal?.TrySetResult();
+            return;
+        }
+
         if (line.Contains(MarkerNoRouteToInternet, StringComparison.OrdinalIgnoreCase))
         {
             Interlocked.Increment(ref RouteFailures);
+        }
+
+        if (!IsErrorDiagnosticLine(line))
+        {
+            return;
         }
 
         if (line.Contains(MarkerSetIpv4Address, StringComparison.OrdinalIgnoreCase))
@@ -448,13 +494,25 @@ public sealed class SingBoxRunner : IAsyncDisposable
         {
             AdapterCreationFailed = true;
         }
-
-        if (line.Contains(MarkerSingBoxStarted, StringComparison.OrdinalIgnoreCase))
-        {
-            StartedSignal?.TrySetResult();
-        }
     }
 
+    /// <summary>Checks whether a <c>sing-box</c> output line carries an error, fatal, or failure diagnostic indicator.</summary>
+    /// <param name="line">Single <c>sing-box</c> log line.</param>
+    /// <returns><c>true</c> when <paramref name="line"/> indicates an error or warning condition; otherwise <c>false</c>.</returns>
+    static bool IsErrorDiagnosticLine(string line) =>
+        line.Contains("FATAL", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("ERROR", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("WARN", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("unable", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("cannot", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("refused", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("already exists", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Logs <c>sing-box.exe</c> termination, unblocks <see cref="StartedSignal"/>, and notifies <see cref="Exited"/> when unexpected.</summary>
+    /// <param name="sender">Terminated <see cref="Process"/> instance.</param>
+    /// <param name="eventArgs">Process exit event arguments.</param>
     void OnExited(object? sender, EventArgs eventArgs)
     {
         int exitCode = -1;

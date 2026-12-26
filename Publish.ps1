@@ -13,7 +13,7 @@ if (-not $SkipLocalCopy -and -not ([Security.Principal.WindowsPrincipal][Securit
 }
 $project = Join-Path $PSScriptRoot 'TorVpnForWindows.csproj'
 $publish = Join-Path $PSScriptRoot 'publish'
-$stage = (& NewTemp TorVpnPublish | Select-Object -Last 1).Trim()
+$stage = NewTemp TorVpnPublish
 $signing = 'C:\E\kp\aaBenimProgramlarim\Imza'
 $destination = 'C:\E\kp\aaBenimProgramlarim\TorVpnForWindows\TorVpnForWindows.exe'
 $requiredTools = @(
@@ -66,7 +66,9 @@ if (-not $SkipLocalCopy) {
     if ($SkipSigning) { throw 'An unsigned build will not replace the installed application.' }
     $running = @(Get-Process | Where-Object { $_.Path -eq $destination })
     foreach ($process in $running) {
-        Stop-Process -Id $process.Id -Force
+        if (-not $process.HasExited) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        }
         if (-not $process.WaitForExit(10000)) { throw "The installed process did not exit: $($process.Id)" }
     }
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null

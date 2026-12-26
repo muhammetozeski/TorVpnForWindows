@@ -21,7 +21,6 @@ public sealed class InternetFirewall : IDisposable
 
     WfpSession? Session;
     ProgramLists? Lists;
-    Binaries? ActiveBinaries;
     string? AppliedConfiguration;
     bool Disposed;
 
@@ -40,9 +39,8 @@ public sealed class InternetFirewall : IDisposable
                 return;
             }
 
+            ApplyCore(lists, binaries);
             Lists = lists;
-            ActiveBinaries = binaries;
-            ApplyCore();
         }
     }
 
@@ -112,36 +110,43 @@ public sealed class InternetFirewall : IDisposable
                 Log("Internet lists removed", isRun: IsLogEnabled);
             }
         }
-
-        GC.SuppressFinalize(this);
     }
 
-    /// <summary>Ensures the dynamic WFP session is closed if <see cref="Dispose"/> was not invoked.</summary>
-    ~InternetFirewall() => Dispose();
-
-    void ApplyCore()
+    /// <summary>Builds and swaps the replacement WFP internet-list session when the effective configuration changes.</summary>
+    /// <param name="lists">Target internet whitelist/blacklist configuration.</param>
+    /// <param name="binaries">Resolved helper binaries always permitted in whitelist mode.</param>
+    void ApplyCore(ProgramLists lists, Binaries binaries)
     {
-        ProgramLists? lists = Lists;
-        Binaries? binaries = ActiveBinaries;
-        if (lists is null || binaries is null)
+        DiscoveredInfrastructure.RemoveWhere(Binaries.IsFaulty);
+
+        if (lists.Mode == ProgramListMode.Off && AppliedConfiguration == nameof(ProgramListMode.Off))
         {
             return;
         }
 
-        var policy = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries);
-        IReadOnlyList<string> entries = policy.InternetPaths;
-        string[] allInfrastructure = policy.InfrastructurePaths
-            .Concat(DiscoveredInfrastructure)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        IReadOnlyList<string> entries = [];
+        string configuration;
+        if (lists.Mode == ProgramListMode.Off)
+        {
+            configuration = nameof(ProgramListMode.Off);
+        }
+        else
+        {
+            var policy = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries);
+            entries = policy.InternetPaths;
+            string[] allInfrastructure = policy.InfrastructurePaths
+                .Concat(DiscoveredInfrastructure)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
 
-        string configuration = $"{lists.Mode}#" +
-            string.Join("|", entries.Concat(allInfrastructure)
-                .Select(static entry => $"{entry.ToUpperInvariant()}:{File.Exists(entry)}")
-                .Order(StringComparer.Ordinal)) + "#" +
-            string.Join("|", EncryptedDns.ResolverAddresses
-                .Select(static resolver => resolver.ToUpperInvariant())
-                .Order(StringComparer.Ordinal));
+            configuration = $"{lists.Mode}#" +
+                string.Join("|", entries.Concat(allInfrastructure)
+                    .Select(static entry => $"{entry.ToUpperInvariant()}:{File.Exists(entry)}")
+                    .Order(StringComparer.Ordinal)) + "#" +
+                string.Join("|", EncryptedDns.ResolverAddresses
+                    .Select(static resolver => resolver.ToUpperInvariant())
+                    .Order(StringComparer.Ordinal));
+        }
 
         if (configuration == AppliedConfiguration)
         {
@@ -195,6 +200,9 @@ public sealed class InternetFirewall : IDisposable
         }
     }
 
+    /// <summary>Installs per-executable outbound block rules and a higher-weight loopback permit into <paramref name="session"/>.</summary>
+    /// <param name="session">Target dynamic WFP session.</param>
+    /// <param name="entries">Canonical and alias executable paths to block.</param>
     static void BuildBlacklist(WfpSession session, IReadOnlyList<string> entries)
     {
         foreach (string entry in entries)
@@ -213,6 +221,11 @@ public sealed class InternetFirewall : IDisposable
         session.PermitLoopback(WeightPermit);
     }
 
+    /// <summary>Installs default-deny outbound filters plus infrastructure, resolver, and user-whitelist permits into <paramref name="session"/>.</summary>
+    /// <param name="session">Target dynamic WFP session.</param>
+    /// <param name="entries">User-whitelisted executable spellings.</param>
+    /// <param name="binaries">Resolved helper binaries always permitted.</param>
+    /// <param name="sessionPermitted">Set populated with every executable spelling permitted in <paramref name="session"/>.</param>
     void BuildWhitelist(
         WfpSession session,
         IReadOnlyList<string> entries,
@@ -224,9 +237,10 @@ public sealed class InternetFirewall : IDisposable
         session.PermitAddressLease(WeightPermit);
         session.PermitWindowsResolver(WeightPermit, EncryptedDns.ResolverAddresses);
 
+        string[] selfPaths = Environment.ProcessPath is { Length: > 0 } currentProcessPath ? [currentProcessPath] : [];
         IEnumerable<string> alwaysPermitted = binaries.InfrastructurePaths
-            .Concat(DiscoveredInfrastructure)
-            .Concat(new[] { Environment.ProcessPath }.OfType<string>());
+            .Concat(DiscoveredInfrastructure.Where(static path => !Binaries.IsFaulty(path)))
+            .Concat(selfPaths);
 
         foreach (string path in ProgramListRules.SpellingsOf(alwaysPermitted))
         {

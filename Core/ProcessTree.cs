@@ -52,6 +52,9 @@ public static class ProcessTree
         return paths;
     }
 
+    /// <summary>Collects <paramref name="rootProcessId"/> and all transitive child PIDs from a single ToolHelp32 process table snapshot.</summary>
+    /// <param name="rootProcessId">Root process identifier.</param>
+    /// <returns>Ordered list of unique process IDs starting with <paramref name="rootProcessId"/>.</returns>
     static List<int> CollectTree(int rootProcessId)
     {
         List<int> result = [rootProcessId];
@@ -93,6 +96,8 @@ public static class ProcessTree
         return result;
     }
 
+    /// <summary>Captures a point-in-time parent-PID to child-PIDs adjacency map across all running Windows processes.</summary>
+    /// <returns>Parent-to-children process identifier lookup dictionary.</returns>
     static Dictionary<int, List<int>> BuildParentMap()
     {
         var childrenByParent = new Dictionary<int, List<int>>();

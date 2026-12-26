@@ -108,9 +108,10 @@ public sealed class WindowsConnectivityGuard : IDisposable
                 return true;
             }
 
-            if (state is not null)
+            if (state is not null && !RestoreStateCore(rootKey, state))
             {
-                RestoreStateCore(rootKey, state);
+                Log($"Keeping Windows connectivity guard snapshot '{stateFilePath}' on disk because one or more registry keys could not be restored yet", isRun: IsLogEnabled);
+                return false;
             }
 
             DeleteStateFile(stateFilePath);
@@ -158,15 +159,21 @@ public sealed class WindowsConnectivityGuard : IDisposable
                 }
                 catch
                 {
-                    RestoreStateCore(RootKey, state);
-                    DeleteStateFile(StateFilePath);
+                    if (RestoreStateCore(RootKey, state))
+                    {
+                        DeleteStateFile(StateFilePath);
+                    }
+
                     throw;
                 }
 
                 if (appliedCount == 0)
                 {
-                    RestoreStateCore(RootKey, state);
-                    DeleteStateFile(StateFilePath);
+                    if (RestoreStateCore(RootKey, state))
+                    {
+                        DeleteStateFile(StateFilePath);
+                    }
+
                     Log("Windows connectivity guard could not write any registry protection keys (locked by security policy)", isRun: IsLogEnabled);
                     return false;
                 }
@@ -177,8 +184,11 @@ public sealed class WindowsConnectivityGuard : IDisposable
                 }
                 catch
                 {
-                    RestoreStateCore(RootKey, state);
-                    DeleteStateFile(StateFilePath);
+                    if (RestoreStateCore(RootKey, state))
+                    {
+                        DeleteStateFile(StateFilePath);
+                    }
+
                     throw;
                 }
 
@@ -225,6 +235,7 @@ public sealed class WindowsConnectivityGuard : IDisposable
 
     #region Internal Registry Persistence
 
+    /// <summary>Restores the active registry snapshot and deletes the state file only if every value restored cleanly.</summary>
     void ReleaseCore()
     {
         GuardState? state = ActiveState;
@@ -237,9 +248,15 @@ public sealed class WindowsConnectivityGuard : IDisposable
 
         try
         {
-            RestoreStateCore(RootKey, state);
-            DeleteStateFile(StateFilePath);
-            Log("Windows connectivity guard released; normal connectivity probing restored", isRun: IsLogEnabled);
+            if (RestoreStateCore(RootKey, state))
+            {
+                DeleteStateFile(StateFilePath);
+                Log("Windows connectivity guard released; normal connectivity probing restored", isRun: IsLogEnabled);
+            }
+            else
+            {
+                Log($"Windows connectivity guard partially restored; keeping snapshot '{StateFilePath}' for recovery on next run", isRun: IsLogEnabled);
+            }
         }
         catch (Exception exception)
         {
@@ -247,6 +264,9 @@ public sealed class WindowsConnectivityGuard : IDisposable
         }
     }
 
+    /// <summary>Reads existing registry subkey hierarchy and target rule values before any guard modification runs.</summary>
+    /// <param name="rootKey">Registry hive or test root key to snapshot.</param>
+    /// <returns>Captured baseline state containing missing ancestor keys and pre-existing rule values.</returns>
     static GuardState CaptureBaseline(RegistryKey rootKey)
     {
         List<string> createdKeys = [];
@@ -308,6 +328,10 @@ public sealed class WindowsConnectivityGuard : IDisposable
         return new GuardState(createdKeys, values);
     }
 
+    /// <summary>Writes all writable guard rules under <paramref name="rootKey"/> and prunes untouched entries from <paramref name="state"/>.</summary>
+    /// <param name="rootKey">Target registry root key.</param>
+    /// <param name="state">Baseline state updated in place to retain only modified values.</param>
+    /// <returns>Number of registry values successfully written.</returns>
     static int ApplyRules(RegistryKey rootKey, GuardState state)
     {
         var applied = new HashSet<(string SubKey, string Name)>();
@@ -357,8 +381,13 @@ public sealed class WindowsConnectivityGuard : IDisposable
         return applied.Count;
     }
 
-    static void RestoreStateCore(RegistryKey rootKey, GuardState state)
+    /// <summary>Restores every snapshotted value in <paramref name="state"/> and removes empty keys created by this guard.</summary>
+    /// <param name="rootKey">Target registry root key.</param>
+    /// <param name="state">Persisted baseline state to restore.</param>
+    /// <returns><c>true</c> when every recorded value was restored without error; otherwise <c>false</c>.</returns>
+    static bool RestoreStateCore(RegistryKey rootKey, GuardState state)
     {
+        bool allRestored = true;
         foreach (SavedValue entry in state.Values ?? [])
         {
             if (entry is null || string.IsNullOrWhiteSpace(entry.SubKeyPath) || string.IsNullOrWhiteSpace(entry.ValueName))
@@ -368,9 +397,16 @@ public sealed class WindowsConnectivityGuard : IDisposable
 
             try
             {
-                using RegistryKey? subKey = rootKey.OpenSubKey(entry.SubKeyPath, writable: true);
+                using RegistryKey? subKey = entry.Existed
+                    ? rootKey.CreateSubKey(entry.SubKeyPath, writable: true)
+                    : rootKey.OpenSubKey(entry.SubKeyPath, writable: true);
                 if (subKey is null)
                 {
+                    if (entry.Existed)
+                    {
+                        allRestored = false;
+                    }
+
                     continue;
                 }
 
@@ -385,6 +421,7 @@ public sealed class WindowsConnectivityGuard : IDisposable
             }
             catch (Exception exception)
             {
+                allRestored = false;
                 Log($"Could not restore registry value '{entry.SubKeyPath}\\{entry.ValueName}' ({exception.GetType().Name}); continuing cleanup", isRun: IsLogEnabled);
             }
         }
@@ -409,8 +446,13 @@ public sealed class WindowsConnectivityGuard : IDisposable
                 Log($"Could not delete empty temporary registry key '{createdKey}' ({exception.GetType().Name})", isRun: IsLogEnabled);
             }
         }
+
+        return allRestored;
     }
 
+    /// <summary>Yields each ancestor subkey prefix from outermost parent down to <paramref name="subKeyPath"/>.</summary>
+    /// <param name="subKeyPath">Backslash-delimited registry subkey path.</param>
+    /// <returns>Ordered sequence of progressive subkey paths.</returns>
     static IEnumerable<string> EnumerateKeyHierarchy(string subKeyPath)
     {
         string[] parts = subKeyPath.Split('\\', StringSplitOptions.RemoveEmptyEntries);
@@ -422,6 +464,10 @@ public sealed class WindowsConnectivityGuard : IDisposable
         }
     }
 
+    /// <summary>Serializes a raw registry value into a culture-invariant JSON-storable string according to <paramref name="kind"/>.</summary>
+    /// <param name="kind">Registry value kind read from Windows.</param>
+    /// <param name="value">Raw value returned by <see cref="RegistryKey.GetValue(string?, object?, RegistryValueOptions)"/>.</param>
+    /// <returns>Serialized invariant string payload.</returns>
     static string SerializeRegistryValue(RegistryValueKind kind, object value) => kind switch
     {
         RegistryValueKind.DWord => Convert.ToInt32(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
@@ -432,6 +478,10 @@ public sealed class WindowsConnectivityGuard : IDisposable
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
     };
 
+    /// <summary>Reconstructs a typed CLR registry value from <paramref name="data"/> matching <paramref name="kind"/>.</summary>
+    /// <param name="kind">Original <see cref="RegistryValueKind"/> recorded in the snapshot.</param>
+    /// <param name="data">Serialized string payload stored in the snapshot.</param>
+    /// <returns>CLR object suitable for <see cref="RegistryKey.SetValue(string?, object, RegistryValueKind)"/>.</returns>
     static object DeserializeRegistryValue(RegistryValueKind kind, string? data) => kind switch
     {
         RegistryValueKind.DWord => int.Parse(data ?? "0", CultureInfo.InvariantCulture),
@@ -443,12 +493,17 @@ public sealed class WindowsConnectivityGuard : IDisposable
         _ => data ?? string.Empty
     };
 
+    /// <summary>Atomically writes <paramref name="state"/> to <paramref name="stateFilePath"/> with write-through flushing.</summary>
+    /// <param name="stateFilePath">Destination snapshot file path.</param>
+    /// <param name="state">Baseline state to serialize.</param>
     static void PersistState(string stateFilePath, GuardState state)
     {
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(state, SerializerOptions);
         AtomicFile.WriteAllBytes(stateFilePath, bytes, writeThrough: true);
     }
 
+    /// <summary>Deletes <paramref name="stateFilePath"/> resiliently once restoration has succeeded.</summary>
+    /// <param name="stateFilePath">Snapshot file path to remove.</param>
     static void DeleteStateFile(string stateFilePath)
     {
         ExecuteResiliently(() =>
@@ -463,8 +518,18 @@ public sealed class WindowsConnectivityGuard : IDisposable
         }, AtomicFile.IsSharingOrAccessCollision);
     }
 
+    /// <summary>Defines one DWORD registry rule enforced while the connectivity guard is engaged.</summary>
+    /// <param name="SubKeyPath">Relative registry subkey path beneath the root hive.</param>
+    /// <param name="ValueName">Target registry value name.</param>
+    /// <param name="GuardValue">DWORD value written while engaged.</param>
     sealed record RegistryRule(string SubKeyPath, string ValueName, int GuardValue);
 
+    /// <summary>Captures the original existence, value kind, and serialized data of one guarded registry value.</summary>
+    /// <param name="SubKeyPath">Relative registry subkey path beneath the root hive.</param>
+    /// <param name="ValueName">Target registry value name.</param>
+    /// <param name="Existed">Whether the value existed prior to engaging the guard.</param>
+    /// <param name="Kind">Original <see cref="RegistryValueKind"/> when <paramref name="Existed"/> is <c>true</c>.</param>
+    /// <param name="RawData">Serialized original data when <paramref name="Existed"/> is <c>true</c>.</param>
     sealed record SavedValue(
         string SubKeyPath,
         string ValueName,
@@ -472,6 +537,9 @@ public sealed class WindowsConnectivityGuard : IDisposable
         RegistryValueKind Kind,
         string? RawData);
 
+    /// <summary>JSON-serializable baseline snapshot persisted to <see cref="AppPaths.ConnectivityGuardFile"/>.</summary>
+    /// <param name="CreatedKeys">Ancestor subkey paths that did not exist before the guard ran.</param>
+    /// <param name="Values">Pre-modification states of the guarded registry values.</param>
     sealed record GuardState(List<string> CreatedKeys, List<SavedValue> Values);
 
     #endregion

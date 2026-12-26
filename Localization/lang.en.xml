@@ -65,7 +65,7 @@
   <s name="StatusExitCountry">Exit country</s>
   <s name="StatusChecking">Checking…</s>
   <s name="StatusUnknown">Unknown</s>
-  <s name="StatusNotConfirmed">check.torproject.org does not recognise this address as a Tor exit</s>
+  <s name="StatusNotConfirmed">check.torproject.org does not recognize this address as a Tor exit</s>
   <s name="StatusConfirmed">Confirmed by check.torproject.org that this is going through Tor</s>
   <s name="StatusDownload">Download</s>
   <s name="StatusUpload">Upload</s>
@@ -125,7 +125,7 @@
   <s name="SettingAllowLanHint">Keeps printers, network storage and your router reachable while connected.</s>
   <s name="SettingAutoConnect">Connect on start</s>
   <s name="SettingMinimizeToTray">Close to the notification area</s>
-  <s name="SettingStartMinimized">Start minimised</s>
+  <s name="SettingStartMinimized">Start minimized</s>
 
   <s name="SettingInternetLists">Internet access</s>
   <s name="SettingInternetListsHint">Works like a firewall, whether Tor is connected or not. With the white list on, only the listed programs can reach the internet. With the black list on, the listed programs cannot reach it at all. Only one of them can be on.</s>
@@ -236,7 +236,7 @@
   <s name="AdvBridgeProviderCacheLifetime">Cached bridge list lifetime</s>
   <s name="AdvBridgeProviderDirectPlanTimeout">Direct Tor connect step timeout</s>
   <s name="AdvBridgeProviderRefreshConnectTimeout">Bridge list refresh connect timeout</s>
-  <s name="AdvBridgeProviderRefreshRequestTimeout">Bridge list refresh total timeout</s>
+  <s name="AdvBridgeProviderRefreshRequestTimeout">Bridge list refresh request timeout</s>
 
   <s name="AdvBridgeNameResolverMaxConcurrentLookups">Maximum concurrent encrypted bridge DNS lookups</s>
 
@@ -266,7 +266,7 @@
   <s name="AdvWfpSessionTransactionTimeout">WFP firewall transaction timeout</s>
 
   <s name="AdvExitIpCheckerConnectTimeout">Exit IP check connect timeout</s>
-  <s name="AdvExitIpCheckerRequestTimeout">Exit IP check total timeout</s>
+  <s name="AdvExitIpCheckerRequestTimeout">Exit IP check request timeout</s>
 
   <s name="AdvChildProcessGracefulStopTimeout">Helper graceful shutdown timeout</s>
   <s name="AdvChildProcessKillAttemptTimeout">Helper forced kill attempt timeout</s>

@@ -64,7 +64,7 @@ public static partial class Logger
     static int RepeatCount;
     static DateTime RepeatFirstAt;
     static DateTime RepeatLastAt;
-    static DateTime LastSummaryAt = DateTime.MinValue;
+    static long LastSummaryTicks;
 
     /// <summary>Raised synchronously for each non-suppressed log entry so open UI views can append it.</summary>
     public static event Action<LogEntry>? Entry;
@@ -109,7 +109,7 @@ public static partial class Logger
         }
 
         string text = message.TrimEnd();
-        if (ShouldSuppressAsRepeat(source, text, out string? summary))
+        if (ShouldSuppressAsRepeat(source, text, out string? summary, out LogEntry? closingPreviousBurst))
         {
             if (summary is null)
             {
@@ -119,7 +119,127 @@ public static partial class Logger
             text = summary;
         }
 
-        var entry = new LogEntry(DateTime.Now, source, text);
+        if (closingPreviousBurst is not null)
+        {
+            PublishEntry(closingPreviousBurst);
+        }
+
+        PublishEntry(new LogEntry(DateTime.Now, source, text));
+    }
+
+    /// <summary>Flushes any pending collapsed repeat count to disk and the UI buffer prior to shutdown.</summary>
+    public static void Flush()
+    {
+        LogEntry? closingEntry = null;
+        try
+        {
+            lock (RepeatGate)
+            {
+                closingEntry = TakePendingRepeatEntry();
+                LastRepeatKey = null;
+            }
+
+            if (closingEntry is not null)
+            {
+                PublishEntry(closingEntry);
+            }
+        }
+        catch (Exception exception)
+        {
+            Debug.WriteLine($"Flushing the log failed: {exception.Message}");
+        }
+    }
+
+    /// <summary>Formats a collapsed repeat summary line spanning <paramref name="firstTimestamp"/> to <paramref name="lastTimestamp"/>.</summary>
+    /// <param name="text">Representative message text of the collapsed burst.</param>
+    /// <param name="count">Total consecutive occurrences observed so far.</param>
+    /// <param name="firstTimestamp">Wall-clock timestamp of the first occurrence.</param>
+    /// <param name="lastTimestamp">Wall-clock timestamp of the latest occurrence.</param>
+    /// <returns>Formatted single-line repeat summary.</returns>
+    static string RepeatSummary(string text, int count, DateTime firstTimestamp, DateTime lastTimestamp) =>
+        $"{text}   [repeated {count} times from {firstTimestamp:yyyy.MM.dd HH.mm.ss} to {lastTimestamp:yyyy.MM.dd HH.mm.ss}]";
+
+    /// <summary>
+    /// Determines whether <paramref name="text"/> is part of a consecutive repeat burst after
+    /// normalizing variable digit runs (timestamps, ports, connection IDs).
+    /// </summary>
+    /// <param name="source">Originating log stream.</param>
+    /// <param name="text">Trimmed log message.</param>
+    /// <param name="summary">Periodic running repeat summary when the summary interval elapses; otherwise <c>null</c>.</param>
+    /// <param name="closingPreviousBurst">Closing repeat summary for the preceding burst when a different message arrives.</param>
+    /// <returns><c>true</c> when <paramref name="text"/> is suppressed (or replaced by <paramref name="summary"/>); otherwise <c>false</c>.</returns>
+    static bool ShouldSuppressAsRepeat(
+        LogSource source,
+        string text,
+        out string? summary,
+        out LogEntry? closingPreviousBurst)
+    {
+        summary = null;
+        closingPreviousBurst = null;
+        DateTime now = DateTime.Now;
+        long nowTicks = Environment.TickCount64;
+        string repeatKey = $"{source}|{DigitRun().Replace(text, "#")}";
+
+        lock (RepeatGate)
+        {
+            if (repeatKey != LastRepeatKey)
+            {
+                closingPreviousBurst = TakePendingRepeatEntry();
+                LastRepeatKey = repeatKey;
+                LastRepeatText = text;
+                LastRepeatSource = source;
+                RepeatCount = 1;
+                RepeatFirstAt = now;
+                RepeatLastAt = now;
+                LastSummaryTicks = 0;
+                return false;
+            }
+
+            RepeatCount++;
+            RepeatLastAt = now;
+
+            if (RepeatCount <= RepeatsBeforeCollapsing)
+            {
+                return false;
+            }
+
+            double intervalMs = Math.Max(0, RepeatSummaryInterval.TotalMilliseconds);
+            if (LastSummaryTicks != 0 && nowTicks - LastSummaryTicks < intervalMs)
+            {
+                return true;
+            }
+
+            LastSummaryTicks = nowTicks;
+            summary = RepeatSummary(text, RepeatCount, RepeatFirstAt, RepeatLastAt);
+            return true;
+        }
+    }
+
+    /// <summary>Extracts and resets the closing repeat-count entry for a burst that has just ended (caller holds <see cref="RepeatGate"/>).</summary>
+    /// <returns>Closing <see cref="LogEntry"/> if repeats were suppressed; otherwise <c>null</c>.</returns>
+    static LogEntry? TakePendingRepeatEntry()
+    {
+        if (RepeatCount <= RepeatsBeforeCollapsing || LastRepeatText is null)
+        {
+            RepeatCount = 0;
+            LastRepeatText = null;
+            return null;
+        }
+
+        var closingEntry = new LogEntry(
+            RepeatLastAt,
+            LastRepeatSource,
+            RepeatSummary(LastRepeatText, RepeatCount, RepeatFirstAt, RepeatLastAt));
+
+        RepeatCount = 0;
+        LastRepeatText = null;
+        return closingEntry;
+    }
+
+    /// <summary>Enqueues <paramref name="entry"/> in the bounded UI buffer, appends it to disk, and notifies UI subscribers.</summary>
+    /// <param name="entry">Log record to publish.</param>
+    static void PublishEntry(LogEntry entry)
+    {
         Buffer.Enqueue(entry);
         while (Buffer.Count > MaxInMemory && Buffer.TryDequeue(out _))
         {
@@ -137,89 +257,8 @@ public static partial class Logger
         }
     }
 
-    /// <summary>Flushes any pending collapsed repeat count to disk prior to process shutdown.</summary>
-    public static void Flush()
-    {
-        try
-        {
-            lock (RepeatGate)
-            {
-                FlushPendingRepeat();
-                LastRepeatKey = null;
-            }
-        }
-        catch (Exception exception)
-        {
-            Debug.WriteLine($"Flushing the log failed: {exception.Message}");
-        }
-    }
-
-    /// <summary>Formats a collapsed repeat summary line spanning <paramref name="firstTimestamp"/> to <paramref name="lastTimestamp"/>.</summary>
-    static string RepeatSummary(string text, int count, DateTime firstTimestamp, DateTime lastTimestamp) =>
-        $"{text}   [repeated {count} times from {firstTimestamp:yyyy.MM.dd HH.mm.ss} to {lastTimestamp:yyyy.MM.dd HH.mm.ss}]";
-
-    /// <summary>
-    /// Determines whether <paramref name="text"/> is part of a consecutive repeat burst after
-    /// normalizing variable digit runs (timestamps, ports, connection IDs).
-    /// </summary>
-    static bool ShouldSuppressAsRepeat(LogSource source, string text, out string? summary)
-    {
-        summary = null;
-        DateTime now = DateTime.Now;
-        string repeatKey = $"{source}|{DigitRun().Replace(text, "#")}";
-
-        lock (RepeatGate)
-        {
-            if (repeatKey != LastRepeatKey)
-            {
-                FlushPendingRepeat();
-                LastRepeatKey = repeatKey;
-                LastRepeatText = text;
-                LastRepeatSource = source;
-                RepeatCount = 1;
-                RepeatFirstAt = now;
-                RepeatLastAt = now;
-                LastSummaryAt = DateTime.MinValue;
-                return false;
-            }
-
-            RepeatCount++;
-            RepeatLastAt = now;
-
-            if (RepeatCount <= RepeatsBeforeCollapsing)
-            {
-                return false;
-            }
-
-            if (now - LastSummaryAt < RepeatSummaryInterval)
-            {
-                return true;
-            }
-
-            LastSummaryAt = now;
-            summary = RepeatSummary(text, RepeatCount, RepeatFirstAt, RepeatLastAt);
-            return true;
-        }
-    }
-
-    /// <summary>Writes the closing repeat count for a burst that has just ended (caller holds <see cref="RepeatGate"/>).</summary>
-    static void FlushPendingRepeat()
-    {
-        if (RepeatCount <= RepeatsBeforeCollapsing || LastRepeatText is null)
-        {
-            return;
-        }
-
-        AppendToFile(new LogEntry(
-            RepeatLastAt,
-            LastRepeatSource,
-            RepeatSummary(LastRepeatText, RepeatCount, RepeatFirstAt, RepeatLastAt)));
-
-        RepeatCount = 0;
-        LastRepeatText = null;
-    }
-
     /// <summary>Appends <paramref name="entry"/> to <see cref="AppPaths.AppLogFile"/> and checks periodic size rotation.</summary>
+    /// <param name="entry">Formatted log record to persist.</param>
     static void AppendToFile(LogEntry entry)
     {
         try
@@ -263,12 +302,8 @@ public static partial class Logger
             }
 
             string previousPath = AppPaths.AppLogFile + RolledFileSuffix;
-            if (File.Exists(previousPath))
-            {
-                File.Delete(previousPath);
-            }
-
-            file.MoveTo(previousPath);
+            AtomicFile.ClearReadOnlyIfPresent(previousPath);
+            File.Move(AppPaths.AppLogFile, previousPath, overwrite: true);
         }
         catch (Exception exception)
         {
@@ -277,13 +312,18 @@ public static partial class Logger
     }
 
     /// <summary>Writes logger sink failures directly to <see cref="AppPaths.EmergencyLogFile"/> without recursion.</summary>
+    /// <param name="message">Context explaining which logging stage failed.</param>
+    /// <param name="exception">Underlying I/O or subscriber exception.</param>
     static void ReportLogFailure(string message, Exception exception)
     {
         string text = $"{DateTime.Now:O} {message}: {exception}{Environment.NewLine}";
         try
         {
-            Directory.CreateDirectory(AppPaths.LogDir);
-            File.AppendAllText(AppPaths.EmergencyLogFile, text, Encoding.UTF8);
+            lock (ExceptionBoundary.EmergencyLogLock)
+            {
+                Directory.CreateDirectory(AppPaths.LogDir);
+                File.AppendAllText(AppPaths.EmergencyLogFile, text, Encoding.UTF8);
+            }
         }
         catch
         {
@@ -298,6 +338,8 @@ public static partial class Logger
         }
     }
 
+    /// <summary>Compiled pattern matching contiguous ASCII digit runs for log repeat-burst normalization.</summary>
+    /// <returns>Compiled digit-run regular expression.</returns>
     [GeneratedRegex(@"\d+")]
     private static partial Regex DigitRun();
 }

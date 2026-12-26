@@ -306,11 +306,15 @@ public static class SingBoxConfigBuilder
     [ShowInUI(Effect = SettingsEffect.Connection, Order = 4)]
     public static string[] PrivateRanges =
     [
-        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-        "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10", "ff00::/8"
+        NetworkProbe.PrivateClassACidr, NetworkProbe.PrivateClassBCidr, NetworkProbe.PrivateClassCCidr, NetworkProbe.LinkLocalIpv4Cidr,
+        NetworkProbe.MulticastIpv4Cidr, NetworkProbe.BroadcastIpv4Cidr, NetworkProbe.UniqueLocalIpv6Cidr, NetworkProbe.LinkLocalIpv6Cidr,
+        NetworkProbe.MulticastIpv6Cidr
     ];
 
-    static readonly string[] MulticastAndBroadcastRanges = ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"];
+    static readonly string[] MulticastAndBroadcastRanges =
+    [
+        NetworkProbe.MulticastIpv4Cidr, NetworkProbe.BroadcastIpv4Cidr, NetworkProbe.MulticastIpv6Cidr
+    ];
     static readonly string[] OnionDomainSuffixes = [".onion", ".exit"];
 
     /// <summary>Shared snake_case JSON serializer options used by <c>sing-box</c> configuration output and tests.</summary>
@@ -358,7 +362,7 @@ public static class SingBoxConfigBuilder
             ? rawIpv4.Trim()
             : DefaultTunIpv4;
         string rawIpv6 = string.IsNullOrWhiteSpace(tunIpv6Override) ? TunIpv6 : tunIpv6Override;
-        string activeIpv6 = NetworkProbe.TryParseIpv6Cidr(rawIpv6, out _, out _, out _, out _)
+        string activeIpv6 = NetworkProbe.IsValidTunIpv6HostCidr(rawIpv6)
             ? rawIpv6.Trim()
             : DefaultTunIpv6;
 
@@ -412,6 +416,10 @@ public static class SingBoxConfigBuilder
             rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = infrastructure, Outbound = OutboundTag.Direct });
         }
 
+        // Virtual .onion/.exit mapped addresses (198.18.0.0/15) exist only inside Tor and must never
+        // egress onto physical interfaces even when accessed by a tunnel-blacklisted direct application.
+        rules.Add(new() { Action = RouteAction.Route, IpCidr = [activeOnionRange], Outbound = OutboundTag.Tor });
+
         if (direct.Length > 0)
         {
             if (includeIpv6 && !allowDirectIpv6)
@@ -428,8 +436,6 @@ public static class SingBoxConfigBuilder
 
             rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = direct, Outbound = OutboundTag.Direct });
         }
-
-        rules.Add(new() { Action = RouteAction.Route, IpCidr = [activeOnionRange], Outbound = OutboundTag.Tor });
 
         if (settings.AllowLan)
         {

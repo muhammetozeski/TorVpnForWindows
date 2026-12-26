@@ -1,6 +1,7 @@
 using System.Linq.Expressions;
 using System.Text.Json.Serialization.Metadata;
 using TorVpnForWindows.Core;
+using TorVpnForWindows.Localization;
 
 namespace TorVpnForWindows.Config;
 
@@ -88,6 +89,7 @@ public sealed record BridgeFallbackStep(BridgeMode Mode, int TimeoutSeconds = 60
     public const int MaxTimeoutSeconds = 3600;
 
     /// <summary>Clamps step bounds and substitutes <see cref="BridgeMode.Obfs4"/> if <see cref="Mode"/> is unsupported.</summary>
+    /// <returns>Normalized <see cref="BridgeFallbackStep"/>.</returns>
     internal BridgeFallbackStep Normalized() => new(
         BridgeFallbacks.SupportedModes.Contains(Mode) ? Mode : BridgeMode.Obfs4,
         Math.Clamp(TimeoutSeconds, MinTimeoutSeconds, MaxTimeoutSeconds),
@@ -144,6 +146,8 @@ public sealed record BridgeFallbackRule
     }
 
     /// <summary>Clamps timeouts, drops invalid modes, and caps the step list length.</summary>
+    /// <param name="primary">Primary bridge mode used when seeding missing default steps.</param>
+    /// <returns>Normalized <see cref="BridgeFallbackRule"/>.</returns>
     internal BridgeFallbackRule Normalized(BridgeMode primary)
     {
         int timeout = Math.Clamp(PrimaryTimeoutSeconds, BridgeFallbackStep.MinTimeoutSeconds, BridgeFallbackStep.MaxTimeoutSeconds);
@@ -261,6 +265,7 @@ public sealed record BridgeFallbacks
     }
 
     /// <summary>Produces a fully populated, normalized copy across every supported mode.</summary>
+    /// <returns>Normalized <see cref="BridgeFallbacks"/> snapshot.</returns>
     internal BridgeFallbacks Normalized() => new()
     {
         Custom = RuleFor(BridgeMode.Custom),
@@ -320,6 +325,7 @@ public sealed record ProgramLists
     };
 
     /// <summary>Trims and deduplicates entries while preserving missing-file paths for future reinstalls.</summary>
+    /// <returns>Normalized <see cref="ProgramLists"/> instance.</returns>
     internal ProgramLists Normalized() => this with
     {
         Mode = Enum.IsDefined(Mode) ? Mode : ProgramListMode.Off,
@@ -327,6 +333,9 @@ public sealed record ProgramLists
         Blacklist = Clean(Blacklist)
     };
 
+    /// <summary>Trims entries, drops blank values, and deduplicates case-insensitively while preserving order.</summary>
+    /// <param name="entries">Candidate executable path array.</param>
+    /// <returns>Cleaned immutable executable path array.</returns>
     static ImmutableArray<string> Clean(ImmutableArray<string> entries) => entries.IsDefault
         ? []
         : [.. entries
@@ -393,7 +402,7 @@ public sealed record AdvancedSettings
         new(ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal));
 
     /// <summary>Map from <c>TypeName.MemberName</c> key to canonical JSON literal.</summary>
-    public ImmutableDictionary<string, string> Entries { get; }
+    public readonly ImmutableDictionary<string, string> Entries;
 
     /// <summary>Whether no overrides are currently stored.</summary>
     [JsonIgnore]
@@ -409,15 +418,12 @@ public sealed record AdvancedSettings
     {
     }
 
+    /// <summary>Creates an <see cref="AdvancedSettings"/> container wrapping <paramref name="entries"/> with ordinal key semantics.</summary>
+    /// <param name="entries">Pre-normalized sparse JSON literal map.</param>
     internal AdvancedSettings(ImmutableDictionary<string, string> entries)
     {
         Entries = entries.WithComparers(StringComparer.Ordinal);
     }
-
-    /// <summary>Checks whether <paramref name="key"/> carries a non-default override.</summary>
-    /// <param name="key"><c>TypeName.MemberName</c> setting key.</param>
-    /// <returns><c>true</c> when overridden; otherwise <c>false</c>.</returns>
-    public bool HasOverride(string key) => Entries.ContainsKey(key);
 
     /// <summary>Resolves the effective typed value for <paramref name="entry"/>, falling back to its compiled default.</summary>
     /// <param name="entry">Reflected setting entry metadata.</param>
@@ -426,10 +432,17 @@ public sealed record AdvancedSettings
     {
         if (Entries.TryGetValue(entry.Key, out string? rawJson))
         {
-            using JsonDocument document = JsonDocument.Parse(rawJson);
-            if (entry.TryDeserializeJson(document.RootElement, out object parsed))
+            try
             {
-                return parsed;
+                using JsonDocument document = JsonDocument.Parse(rawJson);
+                if (entry.TryDeserializeJson(document.RootElement, out object parsed))
+                {
+                    return parsed;
+                }
+            }
+            catch (JsonException)
+            {
+                // Fall back to compiled default when an entry contains malformed JSON.
             }
         }
 
@@ -460,6 +473,8 @@ public sealed record AdvancedSettings
     public AdvancedSettings WithoutKey(string key) =>
         Entries.ContainsKey(key) ? new AdvancedSettings(Entries.Remove(key)) : this;
 
+    /// <summary>Filters unknown, malformed, or default-equal entries and canonicalizes valid JSON overrides.</summary>
+    /// <returns>Sparse normalized <see cref="AdvancedSettings"/> map.</returns>
     internal AdvancedSettings Normalized()
     {
         if (Entries.IsEmpty)
@@ -494,6 +509,10 @@ public sealed record AdvancedSettings
         return builder.Count == 0 ? Empty : new AdvancedSettings(builder.ToImmutable());
     }
 
+    /// <summary>Computes the union of runtime <see cref="SettingsEffect"/> flags for overrides differing between <paramref name="before"/> and <paramref name="after"/>.</summary>
+    /// <param name="before">Previous advanced settings snapshot, or <c>null</c>.</param>
+    /// <param name="after">Updated advanced settings snapshot, or <c>null</c>.</param>
+    /// <returns>Combined <see cref="SettingsEffect"/> flags for modified entries.</returns>
     internal static SettingsEffect EffectsBetween(AdvancedSettings? before, AdvancedSettings? after)
     {
         AdvancedSettings left = before ?? Empty;
@@ -604,8 +623,8 @@ public record SettingsValues
     const int MaxMtu = 9000;
     const int MaxPort = 65535;
 
-    /// <summary>Selected UI language code or <c>"system"</c> for OS auto-detection.</summary>
-    public string Language { get; init; } = "system";
+    /// <summary>Selected UI language code or <see cref="LocManager.SystemLanguage"/> for OS auto-detection.</summary>
+    public string Language { get; init; } = LocManager.SystemLanguage;
 
     /// <summary>Optional two-letter ISO exit country code, or <c>null</c> for automatic exit selection.</summary>
     public string? ExitCountry { get; init; }
@@ -665,6 +684,7 @@ public record SettingsValues
     public AdvancedSettings Advanced { get; init; } = AdvancedSettings.Empty;
 
     /// <summary>Validates and clamps deserialized preferences without silently altering an empty custom bridge mode.</summary>
+    /// <returns>Normalized <see cref="SettingsValues"/> snapshot.</returns>
     internal SettingsValues Normalized()
     {
         SettingsValues defaults = SettingDefinitions.Defaults;
@@ -672,14 +692,11 @@ public record SettingsValues
         string? validCountry = country is { Length: 2 } && char.IsAsciiLetter(country[0]) && char.IsAsciiLetter(country[1])
             ? country
             : null;
-        string? front = MeekFront?.Trim();
         return this with
         {
             Language = string.IsNullOrWhiteSpace(Language) ? defaults.Language : Language.Trim(),
             ExitCountry = validCountry,
-            MeekFront = string.Equals(front, MeekFronts.Mixed, StringComparison.OrdinalIgnoreCase)
-                ? MeekFronts.Mixed
-                : MeekFronts.IsKnown(front) ? front : null,
+            MeekFront = MeekFronts.TryGetCanonical(MeekFront),
             BridgeMode = Enum.IsDefined(BridgeMode) ? BridgeMode : defaults.BridgeMode,
             CustomBridges = CustomBridges.IsDefault ? [] : [.. BridgeProvider.CleanBridgeLines(CustomBridges)],
             BridgeFallbacks = (BridgeFallbacks ?? BridgeFallbacks.Default).Normalized(),
@@ -784,7 +801,8 @@ public abstract class SettingDefinition
 {
     static readonly List<SettingDefinition> Registry = [];
 
-    internal static IReadOnlyList<SettingDefinition> Definitions => Registry.AsReadOnly();
+    /// <summary>Read-only view of all registered setting descriptors in declaration order.</summary>
+    internal static readonly IReadOnlyList<SettingDefinition> Definitions = Registry.AsReadOnly();
 
     /// <summary>CLR property name on <see cref="SettingsValues"/>.</summary>
     public readonly string Name;
@@ -807,8 +825,15 @@ public abstract class SettingDefinition
         Registry.Add(this);
     }
 
+    /// <summary>Returns a copy of <paramref name="values"/> with this setting restored to its compiled default.</summary>
+    /// <param name="values">Source preference snapshot.</param>
+    /// <returns>Updated <see cref="SettingsValues"/> snapshot.</returns>
     internal abstract SettingsValues Reset(SettingsValues values);
 
+    /// <summary>Determines whether this setting differs between <paramref name="before"/> and <paramref name="after"/>.</summary>
+    /// <param name="before">Previous preference snapshot.</param>
+    /// <param name="after">Updated preference snapshot.</param>
+    /// <returns><c>true</c> when the setting value changed; otherwise <c>false</c>.</returns>
     internal abstract bool Changed(SettingsValues before, SettingsValues after);
 }
 
@@ -820,6 +845,12 @@ public sealed class SettingDefinition<T> : SettingDefinition
     readonly Func<SettingsValues, T, SettingsValues> Writer;
     readonly Func<T, T, bool> AreEqual;
 
+    /// <summary>Creates and registers a typed setting descriptor from a property member expression and updater delegate.</summary>
+    /// <param name="reader">Member-access expression selecting the property on <see cref="SettingsValues"/>.</param>
+    /// <param name="writer">Delegate producing a copy of <see cref="SettingsValues"/> with the new value.</param>
+    /// <param name="effect">Runtime subsystem flags affected by edits.</param>
+    /// <param name="canReset">Whether single-setting reset is permitted.</param>
+    /// <param name="areEqual">Optional custom equality comparer; defaults to <see cref="EqualityComparer{T}.Default"/>.</param>
     internal SettingDefinition(
         Expression<Func<SettingsValues, T>> reader,
         Func<SettingsValues, T, SettingsValues> writer,
@@ -838,10 +869,16 @@ public sealed class SettingDefinition<T> : SettingDefinition
     /// <returns>Current typed value.</returns>
     public T Read(SettingsValues values) => Reader(values);
 
+    /// <summary>Applies <paramref name="value"/> to <paramref name="values"/> and returns the normalized snapshot.</summary>
+    /// <param name="values">Source profile preferences.</param>
+    /// <param name="value">Replacement preference value.</param>
+    /// <returns>Normalized <see cref="SettingsValues"/> carrying <paramref name="value"/>.</returns>
     internal SettingsValues Write(SettingsValues values, T value) => Writer(values, value).Normalized();
 
+    /// <inheritdoc/>
     internal override SettingsValues Reset(SettingsValues values) => Write(values, Reader(SettingDefinitions.Defaults));
 
+    /// <inheritdoc/>
     internal override bool Changed(SettingsValues before, SettingsValues after) => !AreEqual(Reader(before), Reader(after));
 }
 
@@ -976,6 +1013,9 @@ public static class SettingDefinitions
         static (values, advanced) => values with { Advanced = advanced });
 
     /// <summary>Computes the combined <see cref="SettingsEffect"/> between two preference snapshots.</summary>
+    /// <param name="before">Previous preference snapshot.</param>
+    /// <param name="after">Updated preference snapshot.</param>
+    /// <returns>Bitwise union of all affected <see cref="SettingsEffect"/> flags.</returns>
     internal static SettingsEffect Effects(SettingsValues before, SettingsValues after) =>
         SettingDefinition.Definitions
             .Where(setting => setting.Changed(before, after))
@@ -1008,17 +1048,21 @@ public sealed class AppSettings
 
     readonly Lock Gate = new();
     readonly string FilePath;
-    SettingsDocument Document;
+    volatile SettingsDocument Document;
 
-    /// <summary>Raised after a profile selection or preference update has been persisted to disk.</summary>
-    public event Action<SettingsEffect>? Changed;
-
+    /// <summary>Initializes an <see cref="AppSettings"/> owner backed by <paramref name="filePath"/>.</summary>
+    /// <param name="document">Initial validated profile document.</param>
+    /// <param name="filePath">Target JSON settings file path on disk.</param>
+    /// <param name="isFirstRun">Whether no prior settings file existed on disk.</param>
     AppSettings(SettingsDocument document, string filePath, bool isFirstRun = false)
     {
         Document = document;
         FilePath = filePath;
         IsFirstRun = isFirstRun;
     }
+
+    /// <summary>Raised after a profile selection or preference update has been persisted to disk.</summary>
+    public event Action<SettingsEffect>? Changed;
 
     /// <summary>All available profiles with the read-only <see cref="DefaultProfileName"/> profile first.</summary>
     public IReadOnlyList<SettingsProfile> Profiles =>
@@ -1093,12 +1137,12 @@ public sealed class AppSettings
         }
 
         var loaded = new AppSettings(document, filePath);
-        ShowInUIRegistry.Apply(loaded.Values.Advanced);
         if (needsMigration)
         {
             loaded.Save();
         }
 
+        ShowInUIRegistry.Apply(loaded.Values.Advanced);
         return loaded;
     }
 
@@ -1346,6 +1390,8 @@ public sealed class AppSettings
 
     #region Internal Persistence And Serialization
 
+    /// <summary>Configures <see cref="SettingsValues"/> JSON serialization to omit properties equal to <see cref="SettingDefinitions.Defaults"/>.</summary>
+    /// <param name="typeInfo">Resolved JSON contract metadata.</param>
     static void OmitDefaultSettingsProperties(JsonTypeInfo typeInfo)
     {
         if (typeInfo.Type != typeof(SettingsValues))
@@ -1365,6 +1411,10 @@ public sealed class AppSettings
         }
     }
 
+    /// <summary>Compares a serialized <see cref="SettingsValues"/> property value against its compiled default, normalizing <see cref="ImmutableArray{T}"/>.</summary>
+    /// <param name="currentValue">Candidate property value on the profile being serialized.</param>
+    /// <param name="defaultValue">Compiled default property value.</param>
+    /// <returns><c>true</c> when equal to the default and eligible for sparse omission.</returns>
     static bool SettingPropertyValueEquals(object? currentValue, object? defaultValue)
     {
         if (ReferenceEquals(currentValue, defaultValue))
@@ -1382,16 +1432,22 @@ public sealed class AppSettings
         return Equals(currentValue, defaultValue);
     }
 
+    /// <summary>Reads and migrates a modern or legacy <c>settings.json</c> document from <paramref name="path"/>.</summary>
+    /// <param name="path">Settings JSON file path to read.</param>
+    /// <param name="needsMigration">Receives <c>true</c> when legacy keys or invalid profile selections were upgraded.</param>
+    /// <returns>Normalized <see cref="SettingsDocument"/> ready for active use.</returns>
     static SettingsDocument Read(string path, out bool needsMigration)
     {
         string source = File.ReadAllText(path);
         LegacyDocument stored = JsonSerializer.Deserialize<LegacyDocument>(source, SerializerOptions)
             ?? throw new InvalidDataException("The settings document contains null.");
-        needsMigration = stored.SelectedProfileName is null ||
+        needsMigration = string.IsNullOrWhiteSpace(stored.SelectedProfileName) ||
                          (!stored.Profiles.IsDefault && stored.Profiles.Any(static profile => profile?.Id is not null));
 
         List<SettingsProfile> profiles = [];
-        string? selected = stored.SelectedProfileName?.Trim();
+        string? selected = string.IsNullOrWhiteSpace(stored.SelectedProfileName)
+            ? null
+            : stored.SelectedProfileName.Trim();
 
         if (stored.Profiles.IsDefaultOrEmpty)
         {
@@ -1412,7 +1468,7 @@ public sealed class AppSettings
 
                 if (legacyProfile.Id == LegacyDefaultProfileId)
                 {
-                    if (stored.ActiveProfileId == legacyProfile.Id)
+                    if (selected is null && stored.ActiveProfileId == legacyProfile.Id)
                     {
                         selected = DefaultProfileName;
                     }
@@ -1424,10 +1480,10 @@ public sealed class AppSettings
                 IEnumerable<SettingsProfile> reserved = profiles.Concat(
                     stored.Profiles
                         .Skip(index + 1)
-                        .Where(other => other is not null &&
-                                        !string.Equals(other.Name?.Trim(), candidateTrimmed, StringComparison.OrdinalIgnoreCase))
+                        .OfType<LegacyProfile>()
+                        .Where(other => !string.Equals(other.Name?.Trim(), candidateTrimmed, StringComparison.OrdinalIgnoreCase))
                         .Select(static other => new SettingsProfile(
-                            other!.Name?.Trim() ?? AppConstants.FallbackProfileBaseName,
+                            other.Name?.Trim() ?? AppConstants.FallbackProfileBaseName,
                             SettingDefinitions.Defaults)));
 
                 string name = UniqueName(candidateTrimmed, reserved);
@@ -1459,9 +1515,17 @@ public sealed class AppSettings
             : profiles.FirstOrDefault(profile => profile.Name.Equals(selected, StringComparison.OrdinalIgnoreCase))?.Name
               ?? profiles[0].Name;
 
+        if (!string.Equals(selected, stored.SelectedProfileName, StringComparison.Ordinal))
+        {
+            needsMigration = true;
+        }
+
         return new([.. profiles], selected);
     }
 
+    /// <summary>Replaces the active editable profile's settings with <paramref name="values"/> when changed while holding <see cref="Gate"/>.</summary>
+    /// <param name="values">Normalized replacement settings snapshot.</param>
+    /// <returns><c>true</c> when the profile changed and was persisted; otherwise <c>false</c>.</returns>
     bool UpdateLocked(SettingsValues values)
     {
         EnsureEditable();
@@ -1479,6 +1543,7 @@ public sealed class AppSettings
         return true;
     }
 
+    /// <summary>Throws <see cref="InvalidOperationException"/> when the active profile is the read-only Default profile.</summary>
     void EnsureEditable()
     {
         if (IsDefaultProfile)
@@ -1487,6 +1552,8 @@ public sealed class AppSettings
         }
     }
 
+    /// <summary>Persists <paramref name="nextDocument"/> to disk before updating <see cref="Document"/> and applying <see cref="ShowInUIRegistry"/>.</summary>
+    /// <param name="nextDocument">New immutable profile document to commit.</param>
     void CommitLocked(SettingsDocument nextDocument)
     {
         Write(nextDocument);
@@ -1494,6 +1561,8 @@ public sealed class AppSettings
         ShowInUIRegistry.Apply(Values.Advanced);
     }
 
+    /// <summary>Invokes each <see cref="Changed"/> subscriber inside <c>RunSafely</c> so one handler cannot block others.</summary>
+    /// <param name="effect">Combined runtime subsystem flags affected by the commit.</param>
     void NotifyChanged(SettingsEffect effect)
     {
         foreach (Action<SettingsEffect> handler in Changed?.GetInvocationList() ?? [])
@@ -1502,6 +1571,8 @@ public sealed class AppSettings
         }
     }
 
+    /// <summary>Serializes <paramref name="document"/> and writes it atomically with <c>writeThrough: true</c> to <see cref="FilePath"/>.</summary>
+    /// <param name="document">Profile document to persist.</param>
     void Write(SettingsDocument document)
     {
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(document, SerializerOptions);
@@ -1509,6 +1580,10 @@ public sealed class AppSettings
         Log($"Saved profile '{document.SelectedProfileName}' to {FilePath}", isRun: IsLogEnabled);
     }
 
+    /// <summary>Produces a unique non-empty profile display name that does not collide with <see cref="DefaultProfileName"/> or <paramref name="profiles"/>.</summary>
+    /// <param name="name">Requested profile display name.</param>
+    /// <param name="profiles">Existing profiles whose names are already reserved.</param>
+    /// <returns>Disambiguated profile display name.</returns>
     static string UniqueName(string? name, IEnumerable<SettingsProfile> profiles)
     {
         string baseName = string.IsNullOrWhiteSpace(name) ? AppConstants.FallbackProfileBaseName : name.Trim();
@@ -1526,19 +1601,34 @@ public sealed class AppSettings
         return candidate;
     }
 
+    /// <summary>Immutable in-memory representation of persisted user profiles and the active profile name.</summary>
+    /// <param name="Profiles">Editable user-created profiles (excluding the virtual Default profile).</param>
+    /// <param name="SelectedProfileName">Display name of the currently active profile.</param>
     sealed record SettingsDocument(ImmutableArray<SettingsProfile> Profiles, string SelectedProfileName);
 
+    /// <summary>Deserialization envelope accepting both current and legacy <c>settings.json</c> profile schemas.</summary>
     sealed record LegacyDocument
     {
+        /// <summary>Stored profile array, or empty for single-profile legacy files.</summary>
         public ImmutableArray<LegacyProfile> Profiles { get; init; } = [];
+
+        /// <summary>Legacy GUID/slug profile identifier superseded by <see cref="SelectedProfileName"/>.</summary>
         public string? ActiveProfileId { get; init; }
+
+        /// <summary>Selected profile display name.</summary>
         public string? SelectedProfileName { get; init; }
     }
 
+    /// <summary>Deserialization model for a single profile entry supporting legacy <see cref="Id"/> fields.</summary>
     sealed record LegacyProfile
     {
+        /// <summary>Optional legacy profile identifier removed during migration.</summary>
         public string? Id { get; init; }
+
+        /// <summary>Profile display name.</summary>
         public string? Name { get; init; }
+
+        /// <summary>Profile settings payload.</summary>
         public SettingsValues? Settings { get; init; }
     }
 

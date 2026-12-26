@@ -50,8 +50,10 @@ public static class ChildProcessRegistry
         {
             lock (Gate)
             {
-                CurrentRecords.RemoveAll(existing => existing.Id == processId);
-                Persist();
+                if (CurrentRecords.RemoveAll(existing => existing.Id == processId) > 0)
+                {
+                    Persist();
+                }
             }
         }
         catch (Exception exception)
@@ -67,8 +69,11 @@ public static class ChildProcessRegistry
         {
             lock (Gate)
             {
-                CurrentRecords.Clear();
-                Persist();
+                if (CurrentRecords.Count > 0 || File.Exists(AppPaths.ChildProcessFile))
+                {
+                    CurrentRecords.Clear();
+                    Persist();
+                }
             }
         }
         catch (Exception exception)
@@ -95,7 +100,7 @@ public static class ChildProcessRegistry
             {
                 string json = ExecuteResiliently(
                     static () => File.ReadAllText(AppPaths.ChildProcessFile),
-                    AtomicFile.IsSharingViolation);
+                    AtomicFile.IsSharingOrAccessCollision);
                 records = JsonSerializer.Deserialize<List<ProcessRecord>>(json, SerializerOptions) ?? [];
                 readSucceeded = true;
             }
@@ -149,9 +154,13 @@ public static class ChildProcessRegistry
 
                 if (readSucceeded)
                 {
+                    HashSet<int> inspectedIds = records
+                        .OfType<ProcessRecord>()
+                        .Select(static record => record.Id)
+                        .ToHashSet();
                     lock (Gate)
                     {
-                        CurrentRecords.Clear();
+                        CurrentRecords.RemoveAll(existing => inspectedIds.Contains(existing.Id));
                         CurrentRecords.AddRange(remainingAlive);
                         Persist();
                     }
@@ -171,6 +180,7 @@ public static class ChildProcessRegistry
     /// Terminates orphaned helper processes whose image path resolves inside this portable installation's
     /// own <c>AppData\Tools</c> or space-free PT staging folders, never touching external installations.
     /// </summary>
+    /// <param name="killTimeoutMs">Maximum wait in milliseconds after issuing each process-tree kill.</param>
     static void KillOrphanedBundledHelpers(int killTimeoutMs)
     {
         (string ProcessName, string BundledPath)[] targets =
@@ -182,12 +192,12 @@ public static class ChildProcessRegistry
 
         string[] stagedPrefixes = AppPaths.StagedPtRoots
             .Where(static root => !string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
-            .SelectMany(static root =>
+            .SelectMany<string, string>(static root =>
             {
                 string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
                 string? shortRoot = ExecutablePaths.ShortFormOf(root);
                 return !string.IsNullOrWhiteSpace(shortRoot)
-                    ? new[] { fullRoot, Path.TrimEndingDirectorySeparator(Path.GetFullPath(shortRoot)) + Path.DirectorySeparatorChar }
+                    ? [fullRoot, Path.TrimEndingDirectorySeparator(Path.GetFullPath(shortRoot)) + Path.DirectorySeparatorChar]
                     : [fullRoot];
             })
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -277,6 +287,7 @@ public static class ChildProcessRegistry
     }
 
     /// <summary>Removes stale <c>dir_*</c> symlink and <c>bin_*</c> copy directories under a PT staging root.</summary>
+    /// <param name="stagingRoot">Candidate staging directory to inspect and clean.</param>
     static void SweepStagedTransportArtifacts(string? stagingRoot)
     {
         try
@@ -331,5 +342,9 @@ public static class ChildProcessRegistry
         }
     }
 
+    /// <summary>Serializable identity snapshot of one spawned helper process.</summary>
+    /// <param name="Id">OS process identifier.</param>
+    /// <param name="Name">Executable process name without extension.</param>
+    /// <param name="StartTicks">Exact process creation timestamp ticks preventing PID-reuse false matches.</param>
     sealed record ProcessRecord(int Id, string Name, long StartTicks);
 }

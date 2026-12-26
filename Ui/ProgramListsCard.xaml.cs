@@ -71,6 +71,7 @@ public partial class ProgramListsCard : UserControl
 
     #region Event Handlers and Rendering
 
+    /// <summary>Synchronizes the whitelist/blacklist switches and entry count labels with <see cref="Lists"/>.</summary>
     void Render()
     {
         if (Lists is null)
@@ -84,16 +85,28 @@ public partial class ProgramListsCard : UserControl
         BlackCount.Text = FormatCount(Lists.Blacklist.Length);
     }
 
+    /// <summary>Formats an executable entry count using localized empty/count strings.</summary>
+    /// <param name="count">Number of stored executable paths.</param>
+    /// <returns>Localized entry count caption.</returns>
     static string FormatCount(int count) => count == 0
         ? Strings.ListCountNone
         : string.Format(CultureInfo.CurrentCulture, Strings.ListCountFormat, count);
 
+    /// <summary>Toggles <see cref="ProgramListMode.Whitelist"/> on or off when the whitelist switch is clicked.</summary>
+    /// <param name="sender">Whitelist checkbox switch.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnWhiteToggleClick(object sender, RoutedEventArgs arguments) =>
         SetMode(WhiteToggle.IsChecked == true, ProgramListMode.Whitelist);
 
+    /// <summary>Toggles <see cref="ProgramListMode.Blacklist"/> on or off when the blacklist switch is clicked.</summary>
+    /// <param name="sender">Blacklist checkbox switch.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnBlackToggleClick(object sender, RoutedEventArgs arguments) =>
         SetMode(BlackToggle.IsChecked == true, ProgramListMode.Blacklist);
 
+    /// <summary>Applies a mutually exclusive <see cref="ProgramListMode"/> transition and raises <see cref="ListsChanged"/>.</summary>
+    /// <param name="enabled">Whether <paramref name="mode"/> was switched on.</param>
+    /// <param name="mode">Target list mode controlled by the switch.</param>
     void SetMode(bool enabled, ProgramListMode mode)
     {
         if (Lists is null)
@@ -117,36 +130,52 @@ public partial class ProgramListsCard : UserControl
         ListsChanged?.Invoke(Lists);
     }
 
+    /// <summary>Opens the modal executable editor for the whitelist.</summary>
+    /// <param name="sender">Clicked whitelist Edit button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnWhiteEditClick(object sender, RoutedEventArgs arguments) => EditList(isWhitelist: true);
 
+    /// <summary>Opens the modal executable editor for the blacklist.</summary>
+    /// <param name="sender">Clicked blacklist Edit button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnBlackEditClick(object sender, RoutedEventArgs arguments) => EditList(isWhitelist: false);
 
-    void EditList(bool isWhitelist)
-    {
-        if (Lists is null || Texts is null)
+    /// <summary>Shows <see cref="ProgramListWindow"/> for the selected list and publishes updated entries if unchanged externally.</summary>
+    /// <param name="isWhitelist"><c>true</c> to edit <see cref="ProgramLists.Whitelist"/>; <c>false</c> for <see cref="ProgramLists.Blacklist"/>.</param>
+    void EditList(bool isWhitelist) =>
+        RunSafely(() =>
         {
-            return;
-        }
+            if (Lists is null || Texts is null)
+            {
+                return;
+            }
 
-        ProgramLists baseline = Lists;
-        string title = isWhitelist ? Texts.WhiteWindowTitle : Texts.BlackWindowTitle;
-        string hint = isWhitelist ? Texts.WhiteWindowHint : Texts.BlackWindowHint;
-        IEnumerable<string> currentEntries = isWhitelist ? baseline.Whitelist : baseline.Blacklist;
+            ProgramLists baseline = Lists;
+            IEnumerable<string> currentEntries = isWhitelist ? baseline.Whitelist : baseline.Blacklist;
+            (string Title, string Hint) ResolveWindowHeader() => Texts is { } activeTexts
+                ? isWhitelist
+                    ? (activeTexts.WhiteWindowTitle, activeTexts.WhiteWindowHint)
+                    : (activeTexts.BlackWindowTitle, activeTexts.BlackWindowHint)
+                : (string.Empty, string.Empty);
 
-        List<string>? edited = ShowEditorDialog(title, hint, currentEntries);
-        if (edited is null || !ReferenceEquals(Lists, baseline))
-        {
-            return;
-        }
+            (string initialTitle, string initialHint) = ResolveWindowHeader();
+            List<string>? edited = ShowEditorDialog(initialTitle, initialHint, currentEntries, ResolveWindowHeader);
+            if (edited is null || !ReferenceEquals(Lists, baseline))
+            {
+                return;
+            }
 
-        Lists = isWhitelist
-            ? baseline with { Whitelist = [.. edited] }
-            : baseline with { Blacklist = [.. edited] };
-        Log($"UI action: {(isWhitelist ? "whitelist" : "blacklist")} updated ({edited.Count} entries)", isRun: IsLogEnabled);
-        Render();
-        ListsChanged?.Invoke(Lists);
-    }
+            Lists = isWhitelist
+                ? baseline with { Whitelist = [.. edited] }
+                : baseline with { Blacklist = [.. edited] };
+            Log($"UI action: {(isWhitelist ? "whitelist" : "blacklist")} updated ({edited.Count} entries)", isRun: IsLogEnabled);
+            Render();
+            ListsChanged?.Invoke(Lists);
+        }, operationName: nameof(EditList));
 
+    /// <summary>Clears all stored executable paths from either the whitelist or blacklist row whose reset button was clicked.</summary>
+    /// <param name="sender">Clicked entry-list reset button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnResetEntriesClick(object sender, RoutedEventArgs arguments)
     {
         if (Lists is null || !IsEnabled)
@@ -164,6 +193,9 @@ public partial class ProgramListsCard : UserControl
         ListsChanged?.Invoke(Lists);
     }
 
+    /// <summary>Resets <see cref="ProgramLists.Mode"/> to <see cref="ProgramListMode.Off"/> while keeping stored entries intact.</summary>
+    /// <param name="sender">Clicked mode reset button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnResetModeClick(object sender, RoutedEventArgs arguments)
     {
         if (Lists is null || !IsEnabled)
@@ -177,9 +209,19 @@ public partial class ProgramListsCard : UserControl
         ListsChanged?.Invoke(Lists);
     }
 
-    List<string>? ShowEditorDialog(string title, string hint, IEnumerable<string> entries)
+    /// <summary>Displays a modal <see cref="ProgramListWindow"/> parented to the hosting window and returns modified entries when changed.</summary>
+    /// <param name="title">Initial localized dialog title.</param>
+    /// <param name="hint">Initial localized dialog description.</param>
+    /// <param name="entries">Current executable paths to populate.</param>
+    /// <param name="headerProvider">Callback returning refreshed localized title and description on live language changes.</param>
+    /// <returns>Updated executable path list when edited; otherwise <c>null</c>.</returns>
+    List<string>? ShowEditorDialog(
+        string title,
+        string hint,
+        IEnumerable<string> entries,
+        Func<(string Title, string Description)> headerProvider)
     {
-        var window = new ProgramListWindow(title, hint, entries)
+        var window = new ProgramListWindow(title, hint, entries, headerProvider)
         {
             Owner = Window.GetWindow(this)
         };

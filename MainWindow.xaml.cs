@@ -33,6 +33,15 @@ public partial class MainWindow : Window
     const int MinRetainedLogEntries = 100;
     const string FallbackDash = "\u2014";
     static readonly string[] ByteUnits = ["B", "KB", "MB", "GB", "TB"];
+    static readonly HashSet<string> ReservedWindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    /// <summary>Whether the window has completed closing and detached its UI/tray resources.</summary>
+    internal volatile bool IsClosed;
 
     readonly AppSettings Settings;
     readonly VpnService Vpn;
@@ -43,13 +52,13 @@ public partial class MainWindow : Window
     DispatcherTimer? ShortcutToastTimer;
     bool IsLoadingControls;
     bool IsMapReady;
-    bool ReallyClosing;
+    volatile bool ReallyClosing;
     bool ClosingInProgress;
-    bool IsClosed;
     bool PowerActionInFlight;
     bool NewIdentityInFlight;
     bool PendingCustomModeWithoutLines;
     string? PendingCustomModeProfile;
+    string? LastShortcutFileName;
     int DeferSettingsReloadDepth;
     string? LastLoggedUiState;
 
@@ -105,8 +114,31 @@ public partial class MainWindow : Window
     /// <summary>Marks the window as shutting down because Windows is ending the user session.</summary>
     internal void PrepareForSystemShutdown() => ReallyClosing = true;
 
+    /// <summary>Idempotently flushes uncommitted UI edits, stops timers, detaches event listeners, and disposes the notification tray icon.</summary>
+    internal void ShutdownUiForExit()
+    {
+        ReallyClosing = true;
+        if (IsClosed)
+        {
+            return;
+        }
+
+        Settings.Changed -= OnSettingsChanged;
+        FlushPendingEdits();
+
+        IsClosed = true;
+        StageClockTimer.Stop();
+        ShortcutToastTimer?.Stop();
+        Logger.Entry -= OnLogEntry;
+        LocManager.LanguageChanged -= ApplyStrings;
+        Vpn.StatusChanged -= OnStatusChanged;
+        Vpn.TrafficChanged -= OnTrafficChanged;
+        Tray.Dispose();
+    }
+
     #region Layout and Localization
 
+    /// <summary>Sizes the window vertically to the primary monitor work area and centers it horizontally.</summary>
     void FitToWorkAreaHeight()
     {
         Rect workArea = SystemParameters.WorkArea;
@@ -116,6 +148,7 @@ public partial class MainWindow : Window
         Left = Math.Max(workArea.Left, workArea.Left + ((workArea.Width - Width) / 2));
     }
 
+    /// <summary>Applies current <see cref="Strings"/> values across all tabs, cards, dropdowns, status text, and the tray menu.</summary>
     void ApplyStrings()
     {
         ApplyProfileStrings();
@@ -192,10 +225,16 @@ public partial class MainWindow : Window
         AutoScrollLabel.Text = Strings.LogAutoScroll;
 
         RebuildLocalizedCombos();
+        if (ShortcutToast.Visibility == Visibility.Visible && LastShortcutFileName is not null)
+        {
+            ShortcutToastText.Text = string.Format(Strings.ProfileShortcutCopied, LastShortcutFileName);
+        }
+
         Render(Vpn.CurrentStatus);
         Tray.ApplyStrings();
     }
 
+    /// <summary>Rebuilds language, exit-country, bridge-mode, and Meek-front dropdown items using current localized labels.</summary>
     void RebuildLocalizedCombos()
     {
         bool wasLoading = IsLoadingControls;
@@ -272,6 +311,7 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Loads the active profile's toggles, text boxes, bridge panels, program lists, and advanced settings into UI controls.</summary>
     void LoadSettingsIntoControls()
     {
         IsLoadingControls = true;
@@ -323,22 +363,28 @@ public partial class MainWindow : Window
 
     #region Status, Map, and Traffic Rendering
 
+    /// <summary>Marshals a background <see cref="VpnStatus"/> update onto the WPF dispatcher and renders it if the window is open.</summary>
+    /// <param name="status">Latest immutable VPN session status snapshot.</param>
     void OnStatusChanged(VpnStatus status) => Dispatcher.BeginInvoke(() =>
     {
         if (!IsClosed)
         {
-            Render(status);
+            _ = RunSafely(() => Render(status), operationName: nameof(OnStatusChanged));
         }
     });
 
+    /// <summary>Marshals a background <see cref="TrafficSnapshot"/> update onto the WPF dispatcher and updates throughput labels.</summary>
+    /// <param name="traffic">Latest Tor bandwidth counters and rates.</param>
     void OnTrafficChanged(TrafficSnapshot traffic) => Dispatcher.BeginInvoke(() =>
     {
         if (!IsClosed)
         {
-            RenderTraffic(traffic);
+            _ = RunSafely(() => RenderTraffic(traffic), operationName: nameof(OnTrafficChanged));
         }
     });
 
+    /// <summary>Updates download/upload rate and cumulative byte labels from <paramref name="traffic"/>.</summary>
+    /// <param name="traffic">Traffic counters and rates to format.</param>
     void RenderTraffic(TrafficSnapshot traffic)
     {
         DownloadSpeed.Text = FormatRate(traffic.ReadPerSecond);
@@ -348,6 +394,7 @@ public partial class MainWindow : Window
         UploadTotal.Text = string.Format(CultureInfo.CurrentCulture, Strings.StatusTotalFormat, FormatBytes(traffic.TotalWritten));
     }
 
+    /// <summary>Parses and freezes the embedded equirectangular world-map path geometry into <c>MapLand</c>.</summary>
     void LoadWorldMap()
     {
         try
@@ -375,6 +422,9 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Projects <paramref name="exit"/>'s country centroid onto the world map canvas and toggles map visibility.</summary>
+    /// <param name="exit">Observed Tor exit metadata, or <c>null</c>.</param>
+    /// <param name="visible">Whether the session cards are currently visible.</param>
     void RenderMap(ExitInfo? exit, bool visible)
     {
         bool showMap = visible && exit is not null && IsMapReady;
@@ -407,6 +457,8 @@ public partial class MainWindow : Window
         MapHalo.Visibility = Visibility.Visible;
     }
 
+    /// <summary>Synchronizes the power toggle's checked state, working tag, and enabled flag with <paramref name="status"/>.</summary>
+    /// <param name="status">Current VPN status snapshot.</param>
     void SyncPowerToggleVisual(VpnStatus status)
     {
         bool connected = status.State == VpnState.Connected;
@@ -418,6 +470,8 @@ public partial class MainWindow : Window
         PowerToggle.IsEnabled = !PowerActionInFlight && status.State != VpnState.Disconnecting;
     }
 
+    /// <summary>Renders the entire Status tab, window icon, and tray icon from <paramref name="status"/>.</summary>
+    /// <param name="status">Current VPN status snapshot.</param>
     void Render(VpnStatus status)
     {
         if (IsClosed)
@@ -528,6 +582,8 @@ public partial class MainWindow : Window
             MapCard.Visibility == Visibility.Visible);
     }
 
+    /// <summary>Updates the transport stage badge text, border accent, and one-second countdown timer from <paramref name="status"/>.</summary>
+    /// <param name="status">Current VPN status snapshot.</param>
     void UpdateStagePill(VpnStatus status)
     {
         VpnStageStatus? stage = status.Stage;
@@ -545,88 +601,88 @@ public partial class MainWindow : Window
         bool successBorder = false;
         bool needsClock = false;
 
-        if (status.State == VpnState.Connected)
+        switch (status.State)
         {
-            if (stage.Mode == BridgeMode.None)
-            {
+            case VpnState.Connected when stage.Mode == BridgeMode.None:
                 pillText = Strings.BridgeDirectLabel;
                 successBorder = true;
-            }
-            else if (stage.IsTerminalStay)
-            {
+                break;
+
+            case VpnState.Connected when stage.IsTerminalStay:
                 pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedStayFormat, modeLabel);
                 warningBorder = true;
-            }
-            else if (stage.IsFallback)
-            {
+                break;
+
+            case VpnState.Connected when stage.IsFallback:
                 pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedFallbackFormat, modeLabel);
                 warningBorder = true;
-            }
-            else
-            {
+                break;
+
+            case VpnState.Connected:
                 pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedPrimaryFormat, modeLabel);
                 successBorder = true;
-            }
-        }
-        else if (status.State == VpnState.Interrupted)
-        {
-            string baseText = string.Format(CultureInfo.CurrentCulture, Strings.PillNextStepFormat, modeLabel);
-            if (stage.NextRetryUtc is { } retryUtc)
-            {
-                int seconds = Math.Max(0, (int)Math.Ceiling((retryUtc - DateTimeOffset.UtcNow).TotalSeconds));
-                pillText = seconds > 0
-                    ? $"{baseText} \u00B7 {string.Format(CultureInfo.CurrentCulture, Strings.PillSecondsLeftFormat, seconds)}"
-                    : baseText;
-                needsClock = seconds > 0;
-            }
-            else
-            {
-                pillText = baseText;
-            }
+                break;
 
-            warningBorder = true;
-        }
-        else if (status.State == VpnState.WaitingForNetwork)
-        {
-            pillText = stage.Mode == BridgeMode.None
-                ? Strings.BridgeDirectLabel
-                : string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedPrimaryFormat, modeLabel);
-            warningBorder = true;
-        }
-        else
-        {
-            if (stage.Mode == BridgeMode.None)
-            {
-                pillText = Strings.BridgeDirectLabel;
-            }
-            else if (stage.IsTerminalStay)
-            {
-                pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillTerminalStayFormat, modeLabel);
-                warningBorder = true;
-            }
-            else
-            {
-                string prefix = string.Format(
-                    CultureInfo.CurrentCulture,
-                    stage.IsFallback ? Strings.PillFallbackStepFormat : Strings.PillPrimaryStepFormat,
-                    stage.StepNumber,
-                    stage.TotalSteps,
-                    modeLabel);
-
-                if (stage.StepDeadlineUtc is { } deadlineUtc)
+            case VpnState.Interrupted:
+                string baseText = string.Format(CultureInfo.CurrentCulture, Strings.PillNextStepFormat, modeLabel);
+                if (stage.NextRetryUtc is { } retryUtc)
                 {
-                    int seconds = Math.Max(0, (int)Math.Ceiling((deadlineUtc - DateTimeOffset.UtcNow).TotalSeconds));
-                    pillText = $"{prefix} \u00B7 {string.Format(CultureInfo.CurrentCulture, Strings.PillSecondsLeftFormat, seconds)}";
+                    int seconds = Math.Max(0, (int)Math.Ceiling((retryUtc - DateTimeOffset.UtcNow).TotalSeconds));
+                    pillText = seconds > 0
+                        ? $"{baseText} \u00B7 {string.Format(CultureInfo.CurrentCulture, Strings.PillSecondsLeftFormat, seconds)}"
+                        : baseText;
                     needsClock = seconds > 0;
                 }
                 else
                 {
-                    pillText = prefix;
+                    pillText = baseText;
                 }
 
-                accentBorder = !stage.IsFallback;
-                warningBorder = stage.IsFallback;
-            }
+                warningBorder = true;
+                break;
+
+            case VpnState.WaitingForNetwork:
+                pillText = stage.Mode == BridgeMode.None
+                    ? Strings.BridgeDirectLabel
+                    : string.Format(CultureInfo.CurrentCulture, Strings.PillConnectedPrimaryFormat, modeLabel);
+                warningBorder = true;
+                break;
+
+            default:
+                if (stage.Mode == BridgeMode.None)
+                {
+                    pillText = Strings.BridgeDirectLabel;
+                }
+                else if (stage.IsTerminalStay)
+                {
+                    pillText = string.Format(CultureInfo.CurrentCulture, Strings.PillTerminalStayFormat, modeLabel);
+                    warningBorder = true;
+                }
+                else
+                {
+                    string prefix = string.Format(
+                        CultureInfo.CurrentCulture,
+                        stage.IsFallback ? Strings.PillFallbackStepFormat : Strings.PillPrimaryStepFormat,
+                        stage.StepNumber,
+                        stage.TotalSteps,
+                        modeLabel);
+
+                    if (stage.StepDeadlineUtc is { } deadlineUtc)
+                    {
+                        int seconds = Math.Max(0, (int)Math.Ceiling((deadlineUtc - DateTimeOffset.UtcNow).TotalSeconds));
+                        pillText = $"{prefix} \u00B7 {string.Format(CultureInfo.CurrentCulture, Strings.PillSecondsLeftFormat, seconds)}";
+                        needsClock = seconds > 0;
+                    }
+                    else
+                    {
+                        pillText = prefix;
+                    }
+
+                    accentBorder = !stage.IsFallback;
+                    warningBorder = stage.IsFallback;
+                }
+
+                break;
         }
 
         StatusPillText.Text = pillText;
@@ -653,6 +709,13 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Records distinct Status-tab visual transitions in the diagnostic log without repeating identical frames.</summary>
+    /// <param name="status">Rendered VPN status snapshot.</param>
+    /// <param name="powerChecked">Whether the power toggle is checked.</param>
+    /// <param name="powerTag">Tag applied to the power toggle.</param>
+    /// <param name="progressVisible">Whether the bootstrap progress bar is visible.</param>
+    /// <param name="sessionVisible">Whether connected session cards are visible.</param>
+    /// <param name="mapVisible">Whether the world map card is visible.</param>
     void LogUiRenderTransition(
         VpnStatus status,
         bool powerChecked,
@@ -682,11 +745,12 @@ public partial class MainWindow : Window
             isRun: IsLogEnabled);
     }
 
-    static string FormatBytes(long bytes) => FormatBytes((double)bytes);
-
+    /// <summary>Formats a byte count into a localized binary-unit string (<c>B</c> through <c>TB</c>).</summary>
+    /// <param name="bytes">Byte quantity to format.</param>
+    /// <returns>Human-readable byte string.</returns>
     static string FormatBytes(double bytes)
     {
-        double value = bytes;
+        double value = Math.Max(0, bytes);
         int unitIndex = 0;
 
         while (value >= BytesPerKilobyte && unitIndex < ByteUnits.Length - 1)
@@ -700,8 +764,13 @@ public partial class MainWindow : Window
             : string.Format(CultureInfo.CurrentCulture, "{0:0.#} {1}", value, ByteUnits[unitIndex]);
     }
 
+    /// <summary>Formats a throughput rate in bytes per second using <see cref="FormatBytes"/>.</summary>
+    /// <param name="bytesPerSecond">Throughput in bytes per second.</param>
+    /// <returns>Human-readable rate string suffixed with <c>/s</c>.</returns>
     static string FormatRate(double bytesPerSecond) => FormatBytes(bytesPerSecond) + "/s";
 
+    /// <summary>Appends a live <see cref="LogEntry"/> onto <see cref="LogEntries"/> on the UI thread, trimming oldest entries past capacity.</summary>
+    /// <param name="entry">Newly published log entry.</param>
     void OnLogEntry(LogEntry entry) => Dispatcher.BeginInvoke(() =>
     {
         if (IsClosed)
@@ -709,23 +778,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        LogEntries.Add(entry);
-
-        while (LogEntries.Count > Math.Max(MinRetainedLogEntries, Logger.MaxInMemory))
+        _ = RunSafely(() =>
         {
-            LogEntries.RemoveAt(0);
-        }
+            LogEntries.Add(entry);
 
-        if (AutoScrollToggle.IsChecked == true && LogEntries.Count > 0)
-        {
-            LogList.ScrollIntoView(LogEntries[^1]);
-        }
+            while (LogEntries.Count > Math.Max(MinRetainedLogEntries, Logger.MaxInMemory))
+            {
+                LogEntries.RemoveAt(0);
+            }
+
+            if (AutoScrollToggle.IsChecked == true && LogEntries.Count > 0)
+            {
+                LogList.ScrollIntoView(LogEntries[^1]);
+            }
+        }, operationName: nameof(OnLogEntry));
     });
 
     #endregion
 
     #region Connection and Log Actions
 
+    /// <summary>Starts connecting when the user clicks Connect in the notification tray menu.</summary>
     async void OnTrayConnectRequested()
     {
         if (IsClosed || ClosingInProgress)
@@ -736,6 +809,7 @@ public partial class MainWindow : Window
         await ConnectAsync();
     }
 
+    /// <summary>Disconnects the VPN session when the user clicks Disconnect in the notification tray menu.</summary>
     async void OnTrayDisconnectRequested()
     {
         if (IsClosed || ClosingInProgress)
@@ -743,9 +817,16 @@ public partial class MainWindow : Window
             return;
         }
 
-        await RunSafelyAsync(_ => Vpn.DisconnectAsync(), operationName: nameof(OnTrayDisconnectRequested));
+        OperationResult<bool> result = await RunSafelyAsync(_ => Vpn.DisconnectAsync(), operationName: nameof(OnTrayDisconnectRequested));
+        if (!result.Succeeded)
+        {
+            ShowErrorDialog(Strings.ErrorActionFailed);
+        }
     }
 
+    /// <summary>Toggles the VPN session between connected and disconnected when the primary power button is clicked.</summary>
+    /// <param name="sender">Clicked power toggle button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     async void OnPowerToggleClick(object sender, RoutedEventArgs arguments)
     {
         // WPF flips ToggleButton.IsChecked before firing Click; immediately restore the real
@@ -764,7 +845,13 @@ public partial class MainWindow : Window
             Log($"UI action: PowerToggle clicked (wantsConnection={Vpn.WantsConnection}, currentState={Vpn.State})", isRun: IsLogEnabled);
             if (Vpn.WantsConnection)
             {
-                await RunSafelyAsync(_ => Vpn.DisconnectAsync(), operationName: nameof(OnPowerToggleClick));
+                OperationResult<bool> disconnectResult = await RunSafelyAsync(
+                    _ => Vpn.DisconnectAsync(),
+                    operationName: nameof(OnPowerToggleClick));
+                if (!disconnectResult.Succeeded)
+                {
+                    ShowErrorDialog(Strings.ErrorActionFailed);
+                }
             }
             else
             {
@@ -781,6 +868,7 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Flushes pending UI setting edits and starts the VPN connection supervisor.</summary>
     async Task ConnectAsync()
     {
         FlushPendingEdits(commitPendingCustomSelection: true);
@@ -791,6 +879,8 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Synchronously commits any in-progress text box or card edits to <see cref="Settings"/>.</summary>
+    /// <param name="commitPendingCustomSelection">Whether to commit a deferred empty <see cref="BridgeMode.Custom"/> selection.</param>
     void FlushPendingEdits(bool commitPendingCustomSelection = false)
     {
         if (IsLoadingControls || IsClosed)
@@ -808,6 +898,9 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Restarts the connection attempt from the primary bridge mode when Retry is clicked.</summary>
+    /// <param name="sender">Clicked Retry button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     async void OnRetryClick(object sender, RoutedEventArgs arguments)
     {
         Log($"UI action: RetryButton clicked (state={Vpn.State})", isRun: IsLogEnabled);
@@ -818,6 +911,9 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Requests a fresh Tor circuit via <c>SIGNAL NEWNYM</c> when New Circuit is clicked.</summary>
+    /// <param name="sender">Clicked New Circuit button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     async void OnNewIdentityClick(object sender, RoutedEventArgs arguments)
     {
         if (NewIdentityInFlight)
@@ -831,7 +927,13 @@ public partial class MainWindow : Window
 
         try
         {
-            await RunSafelyAsync(_ => Vpn.NewIdentityAsync(), operationName: nameof(OnNewIdentityClick));
+            OperationResult<bool> result = await RunSafelyAsync(
+                _ => Vpn.NewIdentityAsync(),
+                operationName: nameof(OnNewIdentityClick));
+            if (!result.Succeeded)
+            {
+                ShowErrorDialog(Strings.ErrorActionFailed);
+            }
         }
         finally
         {
@@ -843,23 +945,31 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Copies all currently buffered log lines in the Log tab to the Windows clipboard.</summary>
+    /// <param name="sender">Clicked Copy button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnLogCopyClick(object sender, RoutedEventArgs arguments)
     {
-        try
+        OperationResult<bool> result = RunSafely(
+            () => Clipboard.SetText(string.Join(Environment.NewLine, LogEntries.Select(static entry => entry.Display))),
+            operationName: nameof(OnLogCopyClick));
+        if (!result.Succeeded)
         {
-            Clipboard.SetText(string.Join(Environment.NewLine, LogEntries.Select(static entry => entry.Display)));
-        }
-        catch (Exception exception)
-        {
-            Log("Copying the log failed", exception, isRun: IsLogEnabled);
+            ShowErrorDialog(Strings.ErrorActionFailed);
         }
     }
 
+    /// <summary>Clears the visible in-memory log list without deleting persisted log files on disk.</summary>
+    /// <param name="sender">Clicked Clear button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnLogClearClick(object sender, RoutedEventArgs arguments) => LogEntries.Clear();
 
+    /// <summary>Opens <see cref="AppPaths.LogDir"/> in Windows Explorer.</summary>
+    /// <param name="sender">Clicked Open Folder button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnLogFolderClick(object sender, RoutedEventArgs arguments)
     {
-        try
+        OperationResult<bool> result = RunSafely(() =>
         {
             Directory.CreateDirectory(AppPaths.LogDir);
             Process.Start(new ProcessStartInfo
@@ -867,10 +977,10 @@ public partial class MainWindow : Window
                 FileName = AppPaths.LogDir,
                 UseShellExecute = true
             });
-        }
-        catch (Exception exception)
+        }, operationName: nameof(OnLogFolderClick));
+        if (!result.Succeeded)
         {
-            Log("Opening the log folder failed", exception, isRun: IsLogEnabled);
+            ShowErrorDialog(Strings.ErrorActionFailed);
         }
     }
 
@@ -878,6 +988,9 @@ public partial class MainWindow : Window
 
     #region Settings and Profile Handlers
 
+    /// <summary>Persists a newly selected UI language to the active profile.</summary>
+    /// <param name="sender">Language dropdown control.</param>
+    /// <param name="arguments">Selection-changed event arguments.</param>
     void OnLanguageChanged(object sender, SelectionChangedEventArgs arguments)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile || LanguageCombo.SelectedItem is not SelectionOption<string> item)
@@ -888,6 +1001,9 @@ public partial class MainWindow : Window
         RunUserAction(() => Settings.Set(SettingDefinitions.Language, item.Value));
     }
 
+    /// <summary>Persists a newly selected Tor exit country to the active profile.</summary>
+    /// <param name="sender">Exit-country dropdown control.</param>
+    /// <param name="arguments">Selection-changed event arguments.</param>
     void OnExitCountryChanged(object sender, SelectionChangedEventArgs arguments)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile || ExitCountryCombo.SelectedItem is not SelectionOption<string> item)
@@ -898,6 +1014,9 @@ public partial class MainWindow : Window
         RunUserAction(() => Settings.Set(SettingDefinitions.ExitCountry, string.IsNullOrEmpty(item.Value) ? null : item.Value));
     }
 
+    /// <summary>Updates sub-panels for the selected bridge mode and persists the change once valid.</summary>
+    /// <param name="sender">Bridge-mode dropdown control.</param>
+    /// <param name="arguments">Selection-changed event arguments.</param>
     void OnBridgeModeChanged(object sender, SelectionChangedEventArgs arguments)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile || BridgeCombo.SelectedItem is not SelectionOption<BridgeMode> item)
@@ -934,6 +1053,9 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Persists a newly selected Meek CDN front domain to the active profile.</summary>
+    /// <param name="sender">Meek-front dropdown control.</param>
+    /// <param name="arguments">Selection-changed event arguments.</param>
     void OnMeekFrontChanged(object sender, SelectionChangedEventArgs arguments)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile || MeekFrontCombo.SelectedItem is not SelectionOption<string> item)
@@ -950,8 +1072,13 @@ public partial class MainWindow : Window
         RunUserAction(() => Settings.Set(SettingDefinitions.MeekFront, front));
     }
 
+    /// <summary>Commits edited custom bridge lines when focus leaves <c>CustomBridgeBox</c>.</summary>
+    /// <param name="sender">Custom bridge text editor.</param>
+    /// <param name="arguments">Lost-focus event arguments.</param>
     void OnCustomBridgesLostFocus(object sender, RoutedEventArgs arguments) => CommitCustomBridges();
 
+    /// <summary>Parses and persists custom bridge lines, activating <see cref="BridgeMode.Custom"/> when deferred.</summary>
+    /// <param name="forceCommitSelectedCustomMode">Whether to commit a selected Custom mode even when no lines were entered.</param>
     void CommitCustomBridges(bool forceCommitSelectedCustomMode = false)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile)
@@ -980,6 +1107,9 @@ public partial class MainWindow : Window
         RunDeferredReloadUserAction(() => Settings.SetCustomBridgesAndMode([.. lines], activateCustomMode: needsModeCommit));
     }
 
+    /// <summary>Persists a boolean setting toggle bound via <see cref="FrameworkElement.Tag"/>.</summary>
+    /// <param name="sender">Toggled checkbox switch.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnSettingToggled(object sender, RoutedEventArgs arguments)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile)
@@ -993,6 +1123,9 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Commits adapter name or MTU edits when focus leaves the network text boxes.</summary>
+    /// <param name="sender">TextBox that lost focus.</param>
+    /// <param name="arguments">Lost-focus event arguments.</param>
     void OnAdvancedLostFocus(object sender, RoutedEventArgs arguments)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile)
@@ -1003,6 +1136,8 @@ public partial class MainWindow : Window
         CommitAdvancedNetworkBoxes(sender);
     }
 
+    /// <summary>Validates and persists <c>TunNameBox</c> and <c>MtuBox</c> values, normalizing displayed text afterward.</summary>
+    /// <param name="specificSender">Optional specific TextBox that triggered validation, or <c>null</c> to flush both.</param>
     void CommitAdvancedNetworkBoxes(object? specificSender = null)
     {
         if (IsLoadingControls || Settings.IsDefaultProfile)
@@ -1029,6 +1164,7 @@ public partial class MainWindow : Window
         MtuBox.Text = Settings.Values.Mtu.ToString(CultureInfo.InvariantCulture);
     }
 
+    /// <summary>Synchronizes the profile selector, profile rename editor, header badge, and read-only lock state.</summary>
     void RefreshProfileControls()
     {
         bool wasLoading = IsLoadingControls;
@@ -1055,6 +1191,7 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Applies localized labels and tooltips to the profile bar and reset-button dynamic resource.</summary>
     void ApplyProfileStrings()
     {
         ProfileLabel.Text = Strings.SettingProfile;
@@ -1065,6 +1202,9 @@ public partial class MainWindow : Window
         RefreshProfileControls();
     }
 
+    /// <summary>Flushes uncommitted edits on the current profile and activates the newly selected profile.</summary>
+    /// <param name="sender">Profile dropdown control.</param>
+    /// <param name="arguments">Selection-changed event arguments.</param>
     void OnProfileChanged(object sender, SelectionChangedEventArgs arguments)
     {
         if (IsLoadingControls || ProfileCombo.SelectedItem is not SelectionOption<string> item || item.Value == Settings.ActiveProfileName)
@@ -1078,6 +1218,9 @@ public partial class MainWindow : Window
         RunUserAction(() => Settings.SelectProfile(targetProfile));
     }
 
+    /// <summary>Creates a fresh editable profile, selects it, and focuses the profile name box for immediate renaming.</summary>
+    /// <param name="sender">Clicked New Profile button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnNewProfileClick(object sender, RoutedEventArgs arguments)
     {
         FlushPendingEdits();
@@ -1086,6 +1229,7 @@ public partial class MainWindow : Window
         ProfileNameBox.SelectAll();
     }
 
+    /// <summary>Reloads all Settings-tab controls, localized dropdowns, and profile indicators from <see cref="Settings"/>.</summary>
     void ReloadProfileSettings()
     {
         LoadSettingsIntoControls();
@@ -1093,8 +1237,14 @@ public partial class MainWindow : Window
         RefreshProfileControls();
     }
 
+    /// <summary>Commits any pending profile rename when focus leaves <c>ProfileNameBox</c>.</summary>
+    /// <param name="sender">Profile name text box.</param>
+    /// <param name="arguments">Lost-focus event arguments.</param>
     void OnProfileNameLostFocus(object sender, RoutedEventArgs arguments) => SaveProfileName();
 
+    /// <summary>Commits any pending profile rename when Enter is pressed inside <c>ProfileNameBox</c>.</summary>
+    /// <param name="sender">Profile name text box.</param>
+    /// <param name="arguments">Key-down event arguments.</param>
     void OnProfileNameKeyDown(object sender, KeyEventArgs arguments)
     {
         if (arguments.Key == Key.Enter)
@@ -1104,6 +1254,7 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Persists a modified profile display name or restores the previous name when blank.</summary>
     void SaveProfileName()
     {
         if (IsLoadingControls || Settings.IsDefaultProfile)
@@ -1133,6 +1284,9 @@ public partial class MainWindow : Window
         });
     }
 
+    /// <summary>Resets the single setting attached to <paramref name="sender"/>'s <see cref="FrameworkElement.Tag"/> back to its compiled default.</summary>
+    /// <param name="sender">Clicked reset button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnResetSettingClick(object sender, RoutedEventArgs arguments)
     {
         if (IsLoadingControls || sender is not Button { Tag: SettingDefinition setting })
@@ -1140,9 +1294,18 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (ReferenceEquals(setting, SettingDefinitions.BridgeMode))
+        {
+            PendingCustomModeWithoutLines = false;
+            PendingCustomModeProfile = null;
+        }
+
         RunUserAction(() => Settings.ResetSetting(setting));
+        ReloadProfileSettings();
     }
 
+    /// <summary>Refreshes localized strings or profile controls on the UI thread after a settings commit.</summary>
+    /// <param name="effect">Subsystem flags affected by the committed change.</param>
     void OnSettingsChanged(SettingsEffect effect)
     {
         void ApplyOnUi()
@@ -1152,15 +1315,18 @@ public partial class MainWindow : Window
                 return;
             }
 
-            if (effect.HasFlag(SettingsEffect.Language))
+            _ = RunSafely(() =>
             {
-                LocManager.Apply(Settings.Values.Language);
-                LoadSettingsIntoControls();
-            }
-            else
-            {
-                ReloadProfileSettings();
-            }
+                if (effect.HasFlag(SettingsEffect.Language))
+                {
+                    LocManager.Apply(Settings.Values.Language);
+                    LoadSettingsIntoControls();
+                }
+                else
+                {
+                    ReloadProfileSettings();
+                }
+            }, operationName: nameof(OnSettingsChanged));
         }
 
         if (Dispatcher.CheckAccess() && DeferSettingsReloadDepth == 0)
@@ -1173,6 +1339,9 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Executes <paramref name="action"/> while deferring synchronous UI reloads until focus-change processing completes.</summary>
+    /// <param name="action">Settings mutation to execute.</param>
+    /// <param name="operationName">Caller member name for diagnostic logging.</param>
     void RunDeferredReloadUserAction(Action action, [CallerMemberName] string operationName = "")
     {
         DeferSettingsReloadDepth++;
@@ -1186,6 +1355,9 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Executes a user settings mutation inside <c>RunSafely</c>, restoring UI state and showing an error dialog on failure.</summary>
+    /// <param name="action">Settings mutation to execute.</param>
+    /// <param name="operationName">Caller member name for diagnostic logging.</param>
     void RunUserAction(Action action, [CallerMemberName] string operationName = "")
     {
         OperationResult<bool> result = RunSafely(action, operationName: operationName);
@@ -1196,6 +1368,8 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Displays a localized error message box parented to this window when visible.</summary>
+    /// <param name="message">Localized error message text.</param>
     void ShowErrorDialog(string message)
     {
         if (IsVisible && IsLoaded)
@@ -1208,9 +1382,11 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Formats the active profile name with an uppercase leading text element for headers and shortcuts.</summary>
+    /// <returns>Capitalized active profile display name.</returns>
     string DisplayProfileName()
     {
-        string name = ProfileNameBox.Text;
+        string name = Settings.ActiveProfileName.Trim();
         if (string.IsNullOrEmpty(name))
         {
             return name;
@@ -1220,22 +1396,24 @@ public partial class MainWindow : Window
         return firstElement.ToUpper(CultureInfo.CurrentCulture) + name[firstElement.Length..];
     }
 
+    /// <summary>Creates a <c>.lnk</c> shortcut targeting the active profile, copies it to the clipboard file drop list, and shows a confirmation toast.</summary>
+    /// <param name="sender">Clicked shortcut button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnProfileShortcutClick(object sender, RoutedEventArgs arguments)
     {
         OperationResult<bool> result = RunSafely(() =>
         {
             SaveProfileName();
-            string name = DisplayProfileName();
-            char[] invalidChars = Path.GetInvalidFileNameChars();
-            string safeName = string.Concat(name.Select(character => invalidChars.Contains(character) ? '_' : character));
+            string safeName = SanitizeShortcutBaseName(DisplayProfileName());
             string shortcutPath = Path.Combine(AppPaths.ShortcutsDir, safeName + ".lnk");
             string executable = Environment.ProcessPath ?? throw new InvalidOperationException("Executable path unavailable.");
             WindowChromeHelper.CreateShortcut(
                 shortcutPath,
                 executable,
-                $"{AppConstants.ProfileSwitch} {QuoteProfileArgument(ProfileNameBox.Text)}");
+                $"{AppConstants.ProfileSwitch} {QuoteProfileArgument(Settings.ActiveProfileName)}");
             Clipboard.SetFileDropList(new StringCollection { shortcutPath });
-            ShortcutToastText.Text = string.Format(Strings.ProfileShortcutCopied, Path.GetFileName(shortcutPath));
+            LastShortcutFileName = Path.GetFileName(shortcutPath);
+            ShortcutToastText.Text = string.Format(Strings.ProfileShortcutCopied, LastShortcutFileName);
             ShortcutToast.Visibility = Visibility.Visible;
             ShortcutToastTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(ShortcutToastDurationSeconds) };
             ShortcutToastTimer.Stop();
@@ -1250,14 +1428,40 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Sanitizes a profile name into a valid Windows shortcut base filename free of invalid characters and reserved device names.</summary>
+    /// <param name="displayName">Candidate profile display name.</param>
+    /// <returns>Safe non-empty base filename without extension.</returns>
+    static string SanitizeShortcutBaseName(string displayName)
+    {
+        char[] invalidChars = Path.GetInvalidFileNameChars();
+        string sanitized = string.Concat(displayName.Select(character => invalidChars.Contains(character) ? '_' : character))
+            .Trim(' ', '.');
+        if (sanitized.Length == 0)
+        {
+            sanitized = AppConstants.FallbackProfileBaseName;
+        }
+
+        string stem = sanitized.Split('.')[0];
+        return ReservedWindowsDeviceNames.Contains(stem) ? "_" + sanitized : sanitized;
+    }
+
+    /// <summary>Hides the floating shortcut-copied toast notification and stops its auto-dismiss timer.</summary>
+    /// <param name="sender">Timer or toast border source.</param>
+    /// <param name="arguments">Event arguments.</param>
     void HideShortcutToast(object? sender, EventArgs arguments)
     {
         ShortcutToastTimer?.Stop();
         ShortcutToast.Visibility = Visibility.Collapsed;
     }
 
+    /// <summary>Dismisses the floating shortcut-copied toast immediately when clicked.</summary>
+    /// <param name="sender">Clicked toast border.</param>
+    /// <param name="arguments">Mouse button event arguments.</param>
     void OnShortcutToastClick(object sender, MouseButtonEventArgs arguments) => HideShortcutToast(sender, arguments);
 
+    /// <summary>Quotes a profile argument according to Win32 <c>CommandLineToArgvW</c> escaping rules.</summary>
+    /// <param name="name">Raw profile name argument.</param>
+    /// <returns>Command-line quoted string preserving embedded quotes and trailing backslashes.</returns>
     static string QuoteProfileArgument(string name) => "\"" +
         Regex.Replace(name, @"(\\*)(""|$)", static match =>
             new string('\\', (match.Groups[1].Length * 2) + (match.Groups[2].Value == "\"" ? 1 : 0)) +
@@ -1267,6 +1471,7 @@ public partial class MainWindow : Window
 
     #region Lifetime and Tray
 
+    /// <summary>Restores and activates the window from the notification tray.</summary>
     void ShowFromTray()
     {
         if (IsClosed)
@@ -1279,6 +1484,7 @@ public partial class MainWindow : Window
         Activate();
     }
 
+    /// <summary>Initiates a real application exit bypassing minimize-to-tray when Exit is chosen in the tray menu.</summary>
     void RequestExitFromTray()
     {
         if (IsClosed)
@@ -1335,18 +1541,7 @@ public partial class MainWindow : Window
                 }
             }
 
-            // Detach UI listeners first, then flush pending edits synchronously before shutdown.
-            Settings.Changed -= OnSettingsChanged;
-            FlushPendingEdits();
-
-            IsClosed = true;
-            StageClockTimer.Stop();
-            ShortcutToastTimer?.Stop();
-            Logger.Entry -= OnLogEntry;
-            LocManager.LanguageChanged -= ApplyStrings;
-            Vpn.StatusChanged -= OnStatusChanged;
-            Vpn.TrafficChanged -= OnTrafficChanged;
-            Tray.Dispose();
+            ShutdownUiForExit();
 
             base.OnClosing(arguments);
             Application.Current.Shutdown();

@@ -61,6 +61,7 @@ public sealed partial class TorRunner : IAsyncDisposable
     volatile bool StateFileCorrupt;
     volatile bool PathLyrebirdFailed;
     volatile bool StopRequested;
+    volatile bool ImmediateStopRequested;
     volatile bool SuppressExitNotifications;
     volatile int LastReportedProgress = -1;
 
@@ -72,7 +73,20 @@ public sealed partial class TorRunner : IAsyncDisposable
     public SessionEndpoints? Endpoints { get; private set; }
 
     /// <summary>OS process identifier of the launched <c>tor.exe</c>, or <c>null</c> when stopped.</summary>
-    public int? ProcessId => ActiveProcess?.Id;
+    public int? ProcessId
+    {
+        get
+        {
+            try
+            {
+                return ActiveProcess?.Id;
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException)
+            {
+                return null;
+            }
+        }
+    }
 
     /// <summary>Authenticated Tor control client, or <c>null</c> prior to authentication or after stop.</summary>
     public TorControlClient? Control => ActiveControl;
@@ -84,7 +98,7 @@ public sealed partial class TorRunner : IAsyncDisposable
     public BridgeMode EffectiveBridgeMode { get; private set; }
 
     /// <summary>Whether the spawned <c>tor.exe</c> process is currently alive.</summary>
-    public bool IsRunning => ActiveProcess is { HasExited: false };
+    public bool IsRunning => !ChildProcess.TryGetExitCode(ActiveProcess, out _);
 
     /// <summary>Whether <see cref="StartAsync"/> successfully authenticated to the local control port.</summary>
     public bool ControlPortAuthenticated { get; private set; }
@@ -128,7 +142,6 @@ public sealed partial class TorRunner : IAsyncDisposable
                 throw new FileNotFoundException($"tor.exe is missing at {torExecutable}.", torExecutable);
             }
 
-            AppPaths.EnsureDirectories();
             foreach (string directory in (string[])[AppPaths.TorData, AppPaths.TorCache, AppPaths.SessionDir])
             {
                 Directory.CreateDirectory(directory);
@@ -384,8 +397,7 @@ public sealed partial class TorRunner : IAsyncDisposable
             }
 
             using CancellationTokenRegistration registration = cancellationToken.Register(
-                static state => ((TaskCompletionSource)state!).TrySetCanceled(),
-                completion);
+                () => completion.TrySetCanceled(cancellationToken));
 
             Task<string>? earlyFailure = EarlyBridgeFailure?.Task;
             Task<string>? fatalTransport = FatalTransportFailure?.Task;
@@ -450,6 +462,7 @@ public sealed partial class TorRunner : IAsyncDisposable
     public void RequestImmediateStop()
     {
         StopRequested = true;
+        ImmediateStopRequested = true;
         ChildProcess.KillImmediately(ActiveProcess, TorLabel);
     }
 
@@ -460,27 +473,40 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         TorControlClient? control = Interlocked.Exchange(ref ActiveControl, null);
         Process? process = Interlocked.Exchange(ref ActiveProcess, null);
-        bool halted = false;
-
-        if (control is not null)
+        if (control is null && process is null)
         {
-            if (control.IsConnected && !ChildProcess.TryGetExitCode(process, out _))
-            {
-                using var haltCancellation = new CancellationTokenSource(ChildProcess.GracefulStopTimeout);
-                halted = await control.SignalHaltAsync(haltCancellation.Token).ConfigureAwait(false);
-            }
-
-            try
-            {
-                await control.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                Log("Closing the control connection failed", exception, isRun: IsLogEnabled);
-            }
+            return;
         }
 
-        await ChildProcess.StopAsync(Job, process, halted).ConfigureAwait(false);
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        try
+        {
+            bool halted = false;
+            if (control is not null)
+            {
+                if (!ImmediateStopRequested && control.IsConnected && !ChildProcess.TryGetExitCode(process, out _))
+                {
+                    using var haltCancellation = new CancellationTokenSource(ChildProcess.GracefulStopTimeout);
+                    halted = await control.SignalHaltAsync(haltCancellation.Token).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    await control.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    Log("Closing the control connection failed", exception, isRun: IsLogEnabled);
+                }
+            }
+
+            await ChildProcess.StopAsync(Job, process, halted).ConfigureAwait(false);
+        }
+        finally
+        {
+            stopwatch.Stop();
+            Log($"TorRunner.StopAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
+        }
     }
 
     /// <summary>
@@ -514,7 +540,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
 
         Match orMatch = OrProxyFailurePattern().Match(line);
-        return orMatch.Success ? orMatch.Groups[1].Value : null;
+        return orMatch.Success ? TrimEndpointPunctuation(orMatch.Groups[1].Value) : null;
     }
 
     /// <summary>Stops <c>tor.exe</c> and releases the control connection.</summary>
@@ -522,11 +548,16 @@ public sealed partial class TorRunner : IAsyncDisposable
 
     #region Internal Launch And Failure Correlation
 
+    /// <summary>Spawns <paramref name="torExecutable"/>, waits for its control port listener, and authenticates <see cref="ActiveControl"/>.</summary>
+    /// <param name="torExecutable">Resolved <c>tor.exe</c> path to execute.</param>
+    /// <param name="cookiePath">Path to <c>control_auth_cookie</c> written by Tor.</param>
+    /// <param name="cancellationToken">Cancellation token aborting startup.</param>
     async Task LaunchAndConnectControlAsync(string torExecutable, string cookiePath, CancellationToken cancellationToken)
     {
         ProcessStartInfo startInfo = ChildProcess.CreateHeadlessStartInfo(torExecutable, "-f", AppPaths.TorRcFile);
 
         StopRequested = false;
+        ImmediateStopRequested = false;
         LastReportedProgress = -1;
         ActiveProcess = ChildProcess.Start(Job, startInfo, OnOutput, OnExited);
 
@@ -537,7 +568,9 @@ public sealed partial class TorRunner : IAsyncDisposable
             await ProcessStarted(ActiveProcess.Id).ConfigureAwait(false);
         }
 
-        await WaitForControlPortAsync(Endpoints!.ControlPort, cancellationToken).ConfigureAwait(false);
+        SessionEndpoints endpoints = Endpoints
+            ?? throw new InvalidOperationException("Tor session endpoints were not allocated.");
+        await WaitForControlPortAsync(endpoints.ControlPort, cancellationToken).ConfigureAwait(false);
 
         ActiveControl = new TorControlClient();
         ActiveControl.BootstrapChanged += ReportBootstrap;
@@ -552,10 +585,13 @@ public sealed partial class TorRunner : IAsyncDisposable
             Log(line, source: LogSource.Tor, isRun: IsLogEnabled);
         };
 
-        await ActiveControl.ConnectAsync(Endpoints.ControlPort, cookiePath, cancellationToken).ConfigureAwait(false);
+        await ActiveControl.ConnectAsync(endpoints.ControlPort, cookiePath, cancellationToken).ConfigureAwait(false);
         ControlPortAuthenticated = true;
     }
 
+    /// <summary>Polls <c>GETINFO status/bootstrap-phase</c> and returns <c>true</c> once progress reaches 100%.</summary>
+    /// <param name="cancellationToken">Cancellation token aborting the control query.</param>
+    /// <returns><c>true</c> when Tor reports 100% bootstrap progress; otherwise <c>false</c>.</returns>
     async Task<bool> IsBootstrappedAsync(CancellationToken cancellationToken)
     {
         if (ActiveControl is null)
@@ -585,6 +621,11 @@ public sealed partial class TorRunner : IAsyncDisposable
         return progress >= FullBootstrapProgress;
     }
 
+    /// <summary>Allocates three distinct free loopback ports and a conflict-free virtual onion IPv4 range.</summary>
+    /// <param name="settings">Profile port preferences and TUN adapter name.</param>
+    /// <param name="forceDynamicPorts">Whether to ignore configured static ports after a bind conflict.</param>
+    /// <param name="rejectedPorts">Optional ports that failed to bind on an earlier attempt.</param>
+    /// <returns>Allocated <see cref="SessionEndpoints"/> for this Tor launch.</returns>
     static SessionEndpoints ResolveEndpoints(
         SettingsValues settings,
         bool forceDynamicPorts = false,
@@ -607,6 +648,8 @@ public sealed partial class TorRunner : IAsyncDisposable
         return new SessionEndpoints(socksPort, dnsPort, controlPort, onionRange);
     }
 
+    /// <summary>Deletes a leftover <c>control_auth_cookie</c> file before launching a new Tor instance.</summary>
+    /// <param name="cookiePath">Cookie file path to remove if present.</param>
     static void TryDeleteStaleCookie(string cookiePath)
     {
         try
@@ -622,6 +665,9 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
     }
 
+    /// <summary>Polls active OS TCP listeners until Tor opens its loopback <paramref name="port"/> or exits prematurely.</summary>
+    /// <param name="port">Expected loopback control port.</param>
+    /// <param name="cancellationToken">Cancellation token aborting the poll.</param>
     async Task WaitForControlPortAsync(int port, CancellationToken cancellationToken)
     {
         TimeSpan timeout = ControlPortTimeout;
@@ -654,6 +700,8 @@ public sealed partial class TorRunner : IAsyncDisposable
             $"Tor did not open its control port on {AppConstants.LoopbackIpv4}:{port} within {timeout.TotalSeconds:0.#} seconds.");
     }
 
+    /// <summary>Publishes strictly increasing bootstrap percentages to <see cref="BootstrapChanged"/> subscribers.</summary>
+    /// <param name="status">Observed bootstrap status snapshot.</param>
     void ReportBootstrap(BootstrapStatus status)
     {
         lock (ProgressGate)
@@ -676,6 +724,9 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
     }
 
+    /// <summary>Processes stdout/stderr lines from <c>tor.exe</c> to detect bind/state/transport errors and early bridge failures.</summary>
+    /// <param name="sender">Originating <see cref="Process"/> instance.</param>
+    /// <param name="eventArgs">Received line payload.</param>
     void OnOutput(object sender, DataReceivedEventArgs eventArgs)
     {
         if (string.IsNullOrWhiteSpace(eventArgs.Data))
@@ -685,6 +736,11 @@ public sealed partial class TorRunner : IAsyncDisposable
 
         string line = eventArgs.Data;
         Log(line, source: LogSource.Tor, isRun: IsLogEnabled);
+
+        if (StopRequested)
+        {
+            return;
+        }
 
         if (line.Contains("Could not bind to ", StringComparison.OrdinalIgnoreCase))
         {
@@ -731,6 +787,8 @@ public sealed partial class TorRunner : IAsyncDisposable
         NoteBridgeFailure(line);
     }
 
+    /// <summary>Records bridge dial and OR proxy failure lines and signals <see cref="EarlyBridgeFailure"/> when all configured bridges fail early.</summary>
+    /// <param name="line">Single Tor or pluggable-transport output line.</param>
     void NoteBridgeFailure(string line)
     {
         int totalBridges = BridgeLines.Count;
@@ -775,6 +833,9 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
     }
 
+    /// <summary>Parses <paramref name="bridgeLines"/> into indexed <see cref="BridgeFailureDescriptor"/> entries for log correlation.</summary>
+    /// <param name="bridgeLines">Active session bridge lines.</param>
+    /// <returns>Parsed failure descriptors for valid bridge lines.</returns>
     static IReadOnlyList<BridgeFailureDescriptor> BuildBridgeDescriptors(IReadOnlyList<string> bridgeLines)
     {
         List<BridgeFailureDescriptor> descriptors = new(bridgeLines.Count);
@@ -789,6 +850,11 @@ public sealed partial class TorRunner : IAsyncDisposable
         return descriptors;
     }
 
+    /// <summary>Matches one Tor or <c>lyrebird</c> failure line against <paramref name="descriptors"/> and records matching indices.</summary>
+    /// <param name="descriptors">Precomputed bridge failure descriptors.</param>
+    /// <param name="failedIndices">Set receiving 0-based failed bridge indices.</param>
+    /// <param name="line">Log line to evaluate.</param>
+    /// <returns><c>true</c> when <paramref name="line"/> matched at least one configured bridge; otherwise <c>false</c>.</returns>
     static bool RecordBridgeFailureOnDescriptors(
         IReadOnlyList<BridgeFailureDescriptor> descriptors,
         HashSet<int> failedIndices,
@@ -828,7 +894,7 @@ public sealed partial class TorRunner : IAsyncDisposable
         Match orMatch = OrProxyFailurePattern().Match(line);
         if (orMatch.Success)
         {
-            string endpoint = orMatch.Groups[1].Value;
+            string endpoint = TrimEndpointPunctuation(orMatch.Groups[1].Value);
             Match fingerprintMatch = OrIdentityFingerprintPattern().Match(line);
             if (fingerprintMatch.Success)
             {
@@ -871,6 +937,15 @@ public sealed partial class TorRunner : IAsyncDisposable
         return false;
     }
 
+    /// <summary>Strips trailing sentence punctuation from an extracted OR connection endpoint token without corrupting port numbers.</summary>
+    /// <param name="rawEndpoint">Captured endpoint token.</param>
+    /// <returns>Clean <c>host:port</c> or <c>[ipv6]:port</c> token.</returns>
+    static string TrimEndpointPunctuation(string rawEndpoint) =>
+        rawEndpoint.TrimEnd(',', '.', ';', ')');
+
+    /// <summary>Extracts the unbracketed host portion from a <c>host:port</c> or <c>[ipv6]:port</c> endpoint string.</summary>
+    /// <param name="endpoint">Endpoint token to split.</param>
+    /// <returns>Unbracketed host literal.</returns>
     static string ExtractHostPart(string endpoint)
     {
         if (NetworkProbe.TrySplitHostPort(endpoint, out string parsedHost, out _))
@@ -887,6 +962,9 @@ public sealed partial class TorRunner : IAsyncDisposable
         return endpoint;
     }
 
+    /// <summary>Logs <c>tor.exe</c> termination and notifies <see cref="Exited"/> unless shutdown or startup retry suppressed it.</summary>
+    /// <param name="sender">Terminated <see cref="Process"/> instance.</param>
+    /// <param name="eventArgs">Process exit event arguments.</param>
     void OnExited(object? sender, EventArgs eventArgs)
     {
         int exitCode = -1;
@@ -916,21 +994,33 @@ public sealed partial class TorRunner : IAsyncDisposable
         }
     }
 
+    /// <summary>Matches stdout <c>Bootstrapped N%: summary</c> notices printed by Tor.</summary>
+    /// <returns>Compiled bootstrap stdout regular expression.</returns>
     [GeneratedRegex(@"Bootstrapped (\d+)%(?:\s*\([^)]*\))?(?::\s*(.*))?")]
     private static partial Regex StdoutBootstrapPattern();
 
+    /// <summary>Matches <c>PROGRESS=N</c> fields in control-port bootstrap responses.</summary>
+    /// <returns>Compiled progress-percentage regular expression.</returns>
     [GeneratedRegex(@"PROGRESS=(\d+)")]
     private static partial Regex BootstrapProgressPattern();
 
+    /// <summary>Matches <c>SUMMARY="..."</c> fields in control-port bootstrap responses.</summary>
+    /// <returns>Compiled summary regular expression.</returns>
     [GeneratedRegex("SUMMARY=\"([^\"]*)\"")]
     private static partial Regex SummaryPattern();
 
+    /// <summary>Matches <c>lyrebird</c> <c>error dialing host:port</c> log lines including bracketed IPv6 literals.</summary>
+    /// <returns>Compiled dial-error regular expression.</returns>
     [GeneratedRegex(@"error dialing\s+(\[[0-9a-fA-F:]+\]:\d+|[^\s:]+:\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex DialFailurePattern();
 
+    /// <summary>Matches Tor <c>unable to connect OR connection ... with endpoint</c> failure lines.</summary>
+    /// <returns>Compiled OR-connection failure regular expression.</returns>
     [GeneratedRegex(@"unable to connect OR connection\b.*?\bwith\s+([^\s]+)", RegexOptions.IgnoreCase)]
     private static partial Regex OrProxyFailurePattern();
 
+    /// <summary>Matches 40-hex <c>ID=</c> or <c>RSA_ID=</c> relay identity tokens in Tor OR connection warnings.</summary>
+    /// <returns>Compiled relay-fingerprint regular expression.</returns>
     [GeneratedRegex(@"\b(?:RSA_)?ID=([0-9A-Fa-f]{40})\b")]
     private static partial Regex OrIdentityFingerprintPattern();
 

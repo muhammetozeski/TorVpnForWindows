@@ -22,18 +22,6 @@ public sealed class TrayIcon : IDisposable
     readonly ToolStripMenuItem ExitItem;
     bool Disposed;
 
-    /// <summary>Raised when the user asks to restore or focus the main window from the tray.</summary>
-    public event Action? ShowRequested;
-
-    /// <summary>Raised when the user selects Connect from the tray menu.</summary>
-    public event Action? ConnectRequested;
-
-    /// <summary>Raised when the user selects Disconnect from the tray menu.</summary>
-    public event Action? DisconnectRequested;
-
-    /// <summary>Raised when the user selects Exit from the tray menu.</summary>
-    public event Action? ExitRequested;
-
     /// <summary>Creates the tray icon, builds its context menu, and displays it in the notification area.</summary>
     public TrayIcon()
     {
@@ -67,6 +55,18 @@ public sealed class TrayIcon : IDisposable
 
         Icon.DoubleClick += (_, _) => DispatchTrayAction("DoubleClickShow", ShowRequested);
     }
+
+    /// <summary>Raised when the user asks to restore or focus the main window from the tray.</summary>
+    public event Action? ShowRequested;
+
+    /// <summary>Raised when the user selects Connect from the tray menu.</summary>
+    public event Action? ConnectRequested;
+
+    /// <summary>Raised when the user selects Disconnect from the tray menu.</summary>
+    public event Action? DisconnectRequested;
+
+    /// <summary>Raised when the user selects Exit from the tray menu.</summary>
+    public event Action? ExitRequested;
 
     #region Public Operations
 
@@ -147,6 +147,9 @@ public sealed class TrayIcon : IDisposable
 
     #endregion
 
+    /// <summary>Invokes a tray menu or double-click event callback inside <c>RunSafely</c> when not disposed.</summary>
+    /// <param name="actionName">Short diagnostic name logged for the tray gesture.</param>
+    /// <param name="handler">Event delegate to invoke.</param>
     void DispatchTrayAction(string actionName, Action? handler)
     {
         if (Disposed)

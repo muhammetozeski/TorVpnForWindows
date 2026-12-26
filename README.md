@@ -199,6 +199,7 @@ have separate reset buttons.
 | `UserData\tor-data\` | Persistent Tor state, including guard selection. |
 | `AppCache\logs\app.log` | The application's log plus everything Tor and sing-box print. Error records retain inner exceptions and stack traces. |
 | `AppCache\session\` | The generated `torrc`, `sing-box.json` and child process records. |
+| `AppCache\shortcuts\` | Generated `.lnk` profile shortcuts copied to the clipboard. |
 | `UserCache\bridges-cache.json` | Downloaded built-in bridges, recreated when needed. |
 | `UserCache\tor\` | Tor's replaceable descriptor caches and active `.new` journals. |
 | `AppData\Tools\` | Helper binaries opened from the signed application's embedded archive. |
@@ -247,8 +248,9 @@ One verification project references the actual application instead of compiling 
 separate copies. It covers immutable profiles, failed-save atomicity, legacy migration, protected
 defaults, typed routing/DNS rules, PATH precedence, linked executable locations, shell shortcuts
 and Tor control replies with interleaved asynchronous events. Fixtures and logs stay in the supplied
-temporary directories. Live verification additionally observes the computer's own DNS packets
-and exercises ordinary and forced-interface connections.
+temporary directories. Host verification additionally validates generated configurations with
+`sing-box check`, probes live adapter CIDR ranges without collisions, and exercises isolated
+registry and shell-shortcut recovery.
 
 ## What this does not do
 

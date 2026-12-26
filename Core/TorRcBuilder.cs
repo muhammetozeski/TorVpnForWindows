@@ -85,10 +85,11 @@ public static class TorRcBuilder
         builder.AppendLine($"VirtualAddrNetworkIPv4 {endpoints.EffectiveOnionMapRange}");
         builder.AppendLine();
 
-        if (!string.IsNullOrWhiteSpace(settings.ExitCountry))
+        string sanitizedExitCountry = SanitizeExitCountryTokens(settings.ExitCountry);
+        if (sanitizedExitCountry.Length > 0)
         {
             builder.AppendLine("# Exit country chosen by the user.");
-            builder.AppendLine($"ExitNodes {{{settings.ExitCountry}}}");
+            builder.AppendLine($"ExitNodes {{{sanitizedExitCountry}}}");
             builder.AppendLine("StrictNodes 1");
             builder.AppendLine();
         }
@@ -113,7 +114,11 @@ public static class TorRcBuilder
 
             foreach (string cleanBridge in cleanBridges)
             {
-                builder.AppendLine($"Bridge {cleanBridge}");
+                string singleLineBridge = cleanBridge.Replace('\r', ' ').Replace('\n', ' ').Trim();
+                if (singleLineBridge.Length > 0)
+                {
+                    builder.AppendLine($"Bridge {singleLineBridge}");
+                }
             }
 
             builder.AppendLine();
@@ -151,9 +156,34 @@ public static class TorRcBuilder
         return path;
     }
 
+    /// <summary>Quotes and escapes a Windows file-system path for safe inclusion in a <c>torrc</c> directive.</summary>
+    /// <param name="path">Target directory or file path.</param>
+    /// <returns>Double-quoted, backslash-escaped <c>torrc</c> string literal.</returns>
     static string Quote(string path) =>
         "\"" + path.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
 
+    /// <summary>Filters a configured exit-country string down to comma-separated two-letter ASCII ISO codes, preventing <c>torrc</c> injection.</summary>
+    /// <param name="rawCountry">Configured exit-country text.</param>
+    /// <returns>Comma-separated lowercase two-letter country tokens, or empty string when none are valid.</returns>
+    static string SanitizeExitCountryTokens(string? rawCountry)
+    {
+        if (string.IsNullOrWhiteSpace(rawCountry))
+        {
+            return string.Empty;
+        }
+
+        string[] validCodes = rawCountry
+            .Split([',', ';', ' ', '\t', '\r', '\n', '{', '}'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(static token => token.Length == 2 && char.IsAsciiLetter(token[0]) && char.IsAsciiLetter(token[1]))
+            .Select(static token => token.ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        return string.Join(',', validCodes);
+    }
+
+    /// <summary>Stages a directory symbolic link or verified file copy under a space-free staging root for <paramref name="sourceExecutable"/>.</summary>
+    /// <param name="sourceExecutable">Existing pluggable-transport executable whose path contains spaces.</param>
+    /// <returns>Space-free alias path pointing to the same executable contents, or <c>null</c> on failure.</returns>
     static string? TryEnsureSpaceFreeTransportPath(string sourceExecutable)
     {
         try
@@ -220,6 +250,10 @@ public static class TorRcBuilder
                     {
                         Directory.Delete(linkDirectory);
                     }
+                    else
+                    {
+                        Directory.Delete(linkDirectory, recursive: true);
+                    }
                 }
 
                 if (!Directory.Exists(linkDirectory))
@@ -227,7 +261,7 @@ public static class TorRcBuilder
                     Directory.CreateSymbolicLink(linkDirectory, sourceDirectory);
                 }
 
-                if (File.Exists(linkedExecutable))
+                if (File.Exists(linkedExecutable) && ExecutablePaths.SameFile(linkedExecutable, sourceExecutable))
                 {
                     return linkedExecutable;
                 }
@@ -246,7 +280,19 @@ public static class TorRcBuilder
                 destinationInfo.Length != sourceInfo.Length ||
                 destinationInfo.LastWriteTimeUtc != sourceInfo.LastWriteTimeUtc)
             {
-                AtomicFile.WriteAllBytes(stagedExecutable, File.ReadAllBytes(sourceExecutable));
+                string tempStaged = stagedExecutable + ".tmp";
+                try
+                {
+                    AtomicFile.ClearReadOnlyIfPresent(tempStaged);
+                    File.Copy(sourceExecutable, tempStaged, overwrite: true);
+                    AtomicFile.ClearReadOnlyIfPresent(stagedExecutable);
+                    File.Move(tempStaged, stagedExecutable, overwrite: true);
+                }
+                finally
+                {
+                    AtomicFile.TryDeleteTempFile(tempStaged);
+                }
+
                 File.SetLastWriteTimeUtc(stagedExecutable, sourceInfo.LastWriteTimeUtc);
             }
 

@@ -38,6 +38,9 @@ public partial class AdvancedSettingsCard : UserControl
     bool IsBuilt;
     bool IsBinding;
 
+    /// <summary>Initializes the Advanced Settings card XAML layout.</summary>
+    public AdvancedSettingsCard() => InitializeComponent();
+
     /// <summary>Raised when the user submits a validated value for an advanced setting.</summary>
     public event Action<ShowInUIEntry, object>? ValueSubmitted;
 
@@ -46,9 +49,6 @@ public partial class AdvancedSettingsCard : UserControl
 
     /// <summary>Raised when the user resets every advanced override on the active profile.</summary>
     public event Action? ResetAllRequested;
-
-    /// <summary>Initializes the Advanced Settings card XAML layout.</summary>
-    public AdvancedSettingsCard() => InitializeComponent();
 
     #region Public Operations
 
@@ -122,6 +122,7 @@ public partial class AdvancedSettingsCard : UserControl
 
     #region Layout Construction and Binding
 
+    /// <summary>Updates the expand chevron, modified-count pill badge, and Reset All button visibility.</summary>
     void UpdateHeaderIndicators()
     {
         ChevronText.Text = IsExpanded ? "\u25BE" : "\u25B8";
@@ -144,6 +145,7 @@ public partial class AdvancedSettingsCard : UserControl
         }
     }
 
+    /// <summary>Lazily builds all section headers and setting rows from <see cref="ShowInUIRegistry.Entries"/> on first expand.</summary>
     void BuildReflectedControls()
     {
         if (IsBuilt)
@@ -194,6 +196,13 @@ public partial class AdvancedSettingsCard : UserControl
         }
     }
 
+    /// <summary>Constructs one setting row containing localized title, technical key, typed editor, unit label, and reset button.</summary>
+    /// <param name="entry">Reflected <see cref="ShowInUIEntry"/> metadata.</param>
+    /// <param name="monoFont">Monospace font family for technical keys and values.</param>
+    /// <param name="mutedStyle">Muted secondary <see cref="TextBlock"/> style.</param>
+    /// <param name="switchStyle">Toggle switch <see cref="CheckBox"/> style.</param>
+    /// <param name="resetButtonStyle">Single-setting reset <see cref="Button"/> style.</param>
+    /// <returns>Bound <see cref="RowBinding"/> view tuple.</returns>
     RowBinding BuildRow(
         ShowInUIEntry entry,
         FontFamily monoFont,
@@ -288,6 +297,11 @@ public partial class AdvancedSettingsCard : UserControl
         return binding;
     }
 
+    /// <summary>Creates a switch, enum dropdown, or monospace text editor matching <paramref name="entry"/>'s CLR type.</summary>
+    /// <param name="entry">Reflected setting entry metadata.</param>
+    /// <param name="monoFont">Monospace font family for text inputs.</param>
+    /// <param name="switchStyle">Toggle switch style for boolean entries.</param>
+    /// <returns>Configured editor <see cref="FrameworkElement"/>.</returns>
     FrameworkElement CreateEditorControl(ShowInUIEntry entry, FontFamily monoFont, Style switchStyle)
     {
         if (entry.ValueType == typeof(bool))
@@ -383,6 +397,9 @@ public partial class AdvancedSettingsCard : UserControl
         return textBox;
     }
 
+    /// <summary>Parses, clamps, formats, and submits a text-box edit for <paramref name="entry"/>, reverting invalid input.</summary>
+    /// <param name="entry">Target reflected setting entry.</param>
+    /// <param name="textBox">Edited text box control.</param>
     void CommitTextBox(ShowInUIEntry entry, TextBox textBox)
     {
         if (IsBinding || !IsEditable)
@@ -409,8 +426,9 @@ public partial class AdvancedSettingsCard : UserControl
         IsBinding = true;
         try
         {
-            textBox.Text = entry.FormatValue(parsed);
-            textBox.ToolTip = textBox.Text;
+            string formatted = entry.FormatValue(parsed);
+            textBox.Text = formatted;
+            textBox.ToolTip = formatted.Length > TooltipLengthThreshold ? formatted : null;
         }
         finally
         {
@@ -428,6 +446,7 @@ public partial class AdvancedSettingsCard : UserControl
         ValueSubmitted?.Invoke(entry, parsed);
     }
 
+    /// <summary>Pushes effective values, override tinting, and reset button states onto every built row.</summary>
     void RefreshRowValues()
     {
         IsBinding = true;
@@ -437,7 +456,7 @@ public partial class AdvancedSettingsCard : UserControl
             {
                 ShowInUIEntry entry = row.Entry;
                 object effective = Values.Advanced.GetEffectiveValue(entry);
-                bool isOverridden = Values.Advanced.HasOverride(entry.Key);
+                bool isOverridden = Values.Advanced.Entries.ContainsKey(entry.Key);
 
                 if (row.Editor is CheckBox toggle)
                 {
@@ -473,6 +492,8 @@ public partial class AdvancedSettingsCard : UserControl
         }
     }
 
+    /// <summary>Populates <paramref name="row"/>'s tooltip with its technical key, compiled default, and valid numeric bounds.</summary>
+    /// <param name="row">Row view binding to update.</param>
     static void UpdateRowTooltip(RowBinding row)
     {
         ShowInUIEntry entry = row.Entry;
@@ -499,37 +520,44 @@ public partial class AdvancedSettingsCard : UserControl
 
     #region Event Handlers and Search
 
-    void OnHeaderMouseUp(object sender, MouseButtonEventArgs arguments)
-    {
-        if (arguments.OriginalSource is DependencyObject source && IsInsideButton(source))
+    /// <summary>Expands or collapses the Advanced Settings body, lazily constructing reflected controls on first expand.</summary>
+    /// <param name="sender">Header grid surface.</param>
+    /// <param name="arguments">Mouse button up event arguments.</param>
+    void OnHeaderMouseUp(object sender, MouseButtonEventArgs arguments) =>
+        RunSafely(() =>
         {
-            return;
-        }
+            if (arguments.OriginalSource is DependencyObject source && IsInsideButton(source))
+            {
+                return;
+            }
 
-        if (IsExpanded)
-        {
-            FlushPendingEdits();
-        }
+            if (IsExpanded)
+            {
+                FlushPendingEdits();
+            }
 
-        IsExpanded = !IsExpanded;
-        if (IsExpanded && !IsBuilt)
-        {
-            BuildReflectedControls();
-        }
+            IsExpanded = !IsExpanded;
+            if (IsExpanded && !IsBuilt)
+            {
+                BuildReflectedControls();
+            }
 
-        BodyPanel.Visibility = IsExpanded ? Visibility.Visible : Visibility.Collapsed;
-        UpdateHeaderIndicators();
+            BodyPanel.Visibility = IsExpanded ? Visibility.Visible : Visibility.Collapsed;
+            UpdateHeaderIndicators();
 
-        if (IsExpanded)
-        {
-            RefreshRowValues();
-        }
+            if (IsExpanded)
+            {
+                RefreshRowValues();
+            }
 
-        Log(
-            $"UI action: AdvancedSettingsCard {(IsExpanded ? "expanded" : "collapsed")} (entries={Rows.Count}, overrides={Values.Advanced.Count})",
-            isRun: IsLogEnabled);
-    }
+            Log(
+                $"UI action: AdvancedSettingsCard {(IsExpanded ? "expanded" : "collapsed")} (entries={Rows.Count}, overrides={Values.Advanced.Count})",
+                isRun: IsLogEnabled);
+        }, operationName: nameof(OnHeaderMouseUp));
 
+    /// <summary>Checks whether <paramref name="node"/> is inside a clickable <see cref="ButtonBase"/> ancestor.</summary>
+    /// <param name="node">Hit-tested visual element.</param>
+    /// <returns><c>true</c> when inside a button (for example <c>ResetAllButton</c>).</returns>
     static bool IsInsideButton(DependencyObject? node)
     {
         while (node is not null)
@@ -545,6 +573,9 @@ public partial class AdvancedSettingsCard : UserControl
         return false;
     }
 
+    /// <summary>Raises <see cref="ResetAllRequested"/> when the Reset All header button is clicked.</summary>
+    /// <param name="sender">Clicked Reset All button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnResetAllClick(object sender, RoutedEventArgs arguments)
     {
         arguments.Handled = true;
@@ -557,6 +588,9 @@ public partial class AdvancedSettingsCard : UserControl
         ResetAllRequested?.Invoke();
     }
 
+    /// <summary>Toggles search placeholder/clear adornments and filters visible rows as the search query changes.</summary>
+    /// <param name="sender">Search text box.</param>
+    /// <param name="arguments">Text-changed event arguments.</param>
     void OnSearchTextChanged(object sender, TextChangedEventArgs arguments)
     {
         bool hasText = SearchBox.Text.Length > 0;
@@ -565,6 +599,9 @@ public partial class AdvancedSettingsCard : UserControl
         ApplySearchFilter();
     }
 
+    /// <summary>Clears the search query when Escape is pressed inside <c>SearchBox</c>.</summary>
+    /// <param name="sender">Search text box.</param>
+    /// <param name="arguments">Key-down event arguments.</param>
     void OnSearchKeyDown(object sender, KeyEventArgs arguments)
     {
         if (arguments.Key == Key.Escape && SearchBox.Text.Length > 0)
@@ -574,12 +611,16 @@ public partial class AdvancedSettingsCard : UserControl
         }
     }
 
+    /// <summary>Clears the search box and returns keyboard focus to it.</summary>
+    /// <param name="sender">Clear-search button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnClearSearchClick(object sender, RoutedEventArgs arguments)
     {
         SearchBox.Clear();
         SearchBox.Focus();
     }
 
+    /// <summary>Filters sections and setting rows against <c>SearchBox.Text</c> across localized titles, keys, and English fallbacks.</summary>
     void ApplySearchFilter()
     {
         if (!IsBuilt)
@@ -624,6 +665,9 @@ public partial class AdvancedSettingsCard : UserControl
         EmptyMatchText.Visibility = anyVisible ? Visibility.Collapsed : Visibility.Visible;
     }
 
+    /// <summary>Returns the localized section heading for <paramref name="section"/>.</summary>
+    /// <param name="section">Logical advanced settings section.</param>
+    /// <returns>Localized section header text.</returns>
     static string SectionTitle(AdvancedSection section) => section switch
     {
         AdvancedSection.ConnectionAndResilience => Strings.AdvancedSectionConnection,
@@ -634,14 +678,33 @@ public partial class AdvancedSettingsCard : UserControl
 
     #endregion
 
+    /// <summary>Holds the header, row container, and child row bindings for one rendered <see cref="AdvancedSection"/>.</summary>
+    /// <param name="section">Section identifier.</param>
+    /// <param name="header">Section heading text block.</param>
+    /// <param name="container">Stack panel containing the section's setting rows.</param>
     sealed class SectionBlock(AdvancedSection section, TextBlock header, StackPanel container)
     {
+        /// <summary>Logical section enum value.</summary>
         public readonly AdvancedSection Section = section;
+
+        /// <summary>Section heading control.</summary>
         public readonly TextBlock Header = header;
+
+        /// <summary>Stack panel hosting the rows in this section.</summary>
         public readonly StackPanel Container = container;
+
+        /// <summary>Row bindings belonging to this section.</summary>
         public readonly List<RowBinding> Rows = [];
     }
 
+    /// <summary>Associates one reflected <see cref="ShowInUIEntry"/> with its rendered WPF row controls.</summary>
+    /// <param name="entry">Reflected setting entry metadata.</param>
+    /// <param name="rowBorder">Outer row border used for modified tinting and search visibility.</param>
+    /// <param name="titleBlock">Localized setting label control.</param>
+    /// <param name="keyBlock">Technical <c>TypeName.MemberName</c> subtitle control.</param>
+    /// <param name="unitBlock">Localized unit suffix control.</param>
+    /// <param name="editor">Typed value editor control.</param>
+    /// <param name="resetButton">Single-setting reset button.</param>
     sealed class RowBinding(
         ShowInUIEntry entry,
         Border rowBorder,
@@ -651,12 +714,25 @@ public partial class AdvancedSettingsCard : UserControl
         FrameworkElement editor,
         Button resetButton)
     {
+        /// <summary>Reflected setting entry metadata.</summary>
         public readonly ShowInUIEntry Entry = entry;
+
+        /// <summary>Outer row border container.</summary>
         public readonly Border RowBorder = rowBorder;
+
+        /// <summary>Localized display title block.</summary>
         public readonly TextBlock TitleBlock = titleBlock;
+
+        /// <summary>Monospace technical key block.</summary>
         public readonly TextBlock KeyBlock = keyBlock;
+
+        /// <summary>Unit suffix block.</summary>
         public readonly TextBlock UnitBlock = unitBlock;
+
+        /// <summary>Interactive value editor control.</summary>
         public readonly FrameworkElement Editor = editor;
+
+        /// <summary>Single-row reset button.</summary>
         public readonly Button ResetButton = resetButton;
     }
 }

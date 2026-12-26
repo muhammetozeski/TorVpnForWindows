@@ -17,26 +17,89 @@ public partial class ProgramListWindow : Window
 {
     const bool IsLogEnabled = true;
 
+    /// <summary>Read-only view of the normalized executable paths stored in this editor.</summary>
+    public readonly IReadOnlyList<string> Entries;
+
     readonly List<string> EntryPaths;
+    readonly Func<(string Title, string Description)>? HeaderProvider;
     readonly HashSet<string> ListedIdentities = new(StringComparer.OrdinalIgnoreCase);
     readonly ObservableCollection<ProgramRow> ListedRows = [];
     readonly ObservableCollection<ProgramRow> RunningRows = [];
     IReadOnlyList<RunningProgram> AllRunningPrograms = [];
     bool IsLoadingRunning;
+    bool IsWindowClosed;
 
     /// <summary>Initializes the modal window with a working copy of <paramref name="entries"/>.</summary>
     /// <param name="title">Window and section title.</param>
     /// <param name="description">Explanatory text describing how this list affects traffic.</param>
     /// <param name="entries">Initial list of executable paths.</param>
-    public ProgramListWindow(string title, string description, IEnumerable<string> entries)
+    /// <param name="headerProvider">Optional callback refreshing localized title and description on language switches.</param>
+    public ProgramListWindow(
+        string title,
+        string description,
+        IEnumerable<string> entries,
+        Func<(string Title, string Description)>? headerProvider = null)
     {
         InitializeComponent();
 
         EntryPaths = entries.ToList();
+        Entries = EntryPaths.AsReadOnly();
+        HeaderProvider = headerProvider;
 
         Title = title;
         TitleText.Text = title;
         DescriptionText.Text = description;
+
+        ListedBox.ItemsSource = ListedRows;
+        RunningBox.ItemsSource = RunningRows;
+
+        ApplyStrings();
+        LocManager.LanguageChanged += OnLanguageChanged;
+        Loaded += OnWindowLoaded;
+        SourceInitialized += (_, _) => WindowChromeHelper.UseDarkTitleBar(this);
+    }
+
+    /// <summary>Whether the user added or removed at least one entry during this session.</summary>
+    public bool Changed { get; private set; }
+
+    /// <summary>Detaches localization notifications and marks the dialog closed.</summary>
+    /// <param name="arguments">Event arguments.</param>
+    protected override void OnClosed(EventArgs arguments)
+    {
+        IsWindowClosed = true;
+        LocManager.LanguageChanged -= OnLanguageChanged;
+        base.OnClosed(arguments);
+    }
+
+    #region List Management
+
+    /// <summary>Marshals live language-change notifications onto the dialog's dispatcher thread.</summary>
+    void OnLanguageChanged() => Dispatcher.BeginInvoke(() =>
+    {
+        if (!IsWindowClosed)
+        {
+            _ = RunSafely(ApplyStrings, operationName: nameof(ApplyStrings));
+        }
+    });
+
+    /// <summary>Applies localized headings, labels, button captions, and row action texts.</summary>
+    void ApplyStrings()
+    {
+        if (HeaderProvider is not null)
+        {
+            (string refreshedTitle, string refreshedDescription) = HeaderProvider();
+            if (!string.IsNullOrEmpty(refreshedTitle))
+            {
+                Title = refreshedTitle;
+                TitleText.Text = refreshedTitle;
+            }
+
+            if (!string.IsNullOrEmpty(refreshedDescription))
+            {
+                DescriptionText.Text = refreshedDescription;
+            }
+        }
+
         MatchNoteText.Text = Strings.ListWindowMatchNote;
         ListedHeader.Text = Strings.ListWindowListed;
         RunningHeader.Text = Strings.ListWindowRunning;
@@ -45,24 +108,15 @@ public partial class ProgramListWindow : Window
         BrowseButton.Content = Strings.ListWindowBrowse;
         CloseButton.Content = Strings.ListWindowClose;
         ListedEmpty.Text = Strings.ListWindowEmpty;
-
-        ListedBox.ItemsSource = ListedRows;
-        RunningBox.ItemsSource = RunningRows;
+        if (IsLoadingRunning)
+        {
+            RunningEmpty.Text = Strings.ListWindowLoading;
+        }
 
         RebuildListed();
-
-        Loaded += OnWindowLoaded;
-        SourceInitialized += (_, _) => WindowChromeHelper.UseDarkTitleBar(this);
     }
 
-    /// <summary>Whether the user added or removed at least one entry during this session.</summary>
-    public bool Changed { get; private set; }
-
-    /// <summary>Current normalized executable paths stored in this editor.</summary>
-    public IReadOnlyList<string> Entries => EntryPaths;
-
-    #region List Management
-
+    /// <summary>Rebuilds <see cref="ListedRows"/> and <see cref="ListedIdentities"/> from <see cref="EntryPaths"/> and refreshes running rows.</summary>
     void RebuildListed()
     {
         ListedRows.Clear();
@@ -99,9 +153,10 @@ public partial class ProgramListWindow : Window
         ApplySearch();
     }
 
+    /// <summary>Enumerates active user-facing processes on a worker thread and updates <see cref="RunningRows"/>.</summary>
     async Task RefreshRunningAsync()
     {
-        if (IsLoadingRunning)
+        if (IsLoadingRunning || IsWindowClosed)
         {
             return;
         }
@@ -113,7 +168,11 @@ public partial class ProgramListWindow : Window
 
         try
         {
-            AllRunningPrograms = await Task.Run(RunningPrograms.Enumerate);
+            IReadOnlyList<RunningProgram> snapshot = await Task.Run(RunningPrograms.Enumerate);
+            if (!IsWindowClosed)
+            {
+                AllRunningPrograms = snapshot;
+            }
         }
         catch (Exception exception)
         {
@@ -123,12 +182,19 @@ public partial class ProgramListWindow : Window
         finally
         {
             IsLoadingRunning = false;
-            RefreshButton.IsEnabled = true;
+            if (!IsWindowClosed)
+            {
+                RefreshButton.IsEnabled = true;
+            }
         }
 
-        ApplySearch();
+        if (!IsWindowClosed)
+        {
+            ApplySearch();
+        }
     }
 
+    /// <summary>Filters <see cref="AllRunningPrograms"/> against <c>SearchBox.Text</c> and populates <see cref="RunningRows"/>.</summary>
     void ApplySearch()
     {
         if (IsLoadingRunning)
@@ -164,10 +230,15 @@ public partial class ProgramListWindow : Window
         RunningEmpty.Visibility = RunningRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    /// <summary>Checks whether <paramref name="path"/> or its canonicalized target is already present in <see cref="ListedIdentities"/>.</summary>
+    /// <param name="path">Candidate executable path.</param>
+    /// <returns><c>true</c> when already covered by the saved list.</returns>
     bool IsListed(string path) =>
         ListedIdentities.Contains(path) ||
         (ExecutablePaths.Canonicalize(path) is string resolved && ListedIdentities.Contains(resolved));
 
+    /// <summary>Normalizes and appends <paramref name="path"/> to <see cref="EntryPaths"/>, showing a warning if unresolvable.</summary>
+    /// <param name="path">Selected or running executable path.</param>
     void Add(string path)
     {
         string? normalized = ExecutablePaths.NormalizeForList(path);
@@ -194,6 +265,8 @@ public partial class ProgramListWindow : Window
         RebuildListed();
     }
 
+    /// <summary>Removes <paramref name="path"/> from <see cref="EntryPaths"/> case-insensitively and refreshes the view.</summary>
+    /// <param name="path">Stored executable path to remove.</param>
     void Remove(string path)
     {
         int removedCount = EntryPaths.RemoveAll(entry => entry.Equals(path, StringComparison.OrdinalIgnoreCase));
@@ -212,52 +285,73 @@ public partial class ProgramListWindow : Window
 
     #region Event Handlers
 
+    /// <summary>Populates the running-programs list asynchronously once the dialog finishes loading.</summary>
+    /// <param name="sender">Dialog window.</param>
+    /// <param name="arguments">Loaded routed event arguments.</param>
     async void OnWindowLoaded(object sender, RoutedEventArgs arguments) =>
         await RunSafelyAsync(_ => RefreshRunningAsync(), operationName: nameof(OnWindowLoaded));
 
-    void OnRowActionClick(object sender, RoutedEventArgs arguments)
-    {
-        if ((sender as FrameworkElement)?.DataContext is not ProgramRow row)
+    /// <summary>Adds or removes the clicked row's executable path depending on <see cref="ProgramRow.IsListed"/>.</summary>
+    /// <param name="sender">Clicked row action button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
+    void OnRowActionClick(object sender, RoutedEventArgs arguments) =>
+        RunSafely(() =>
         {
-            return;
-        }
+            if ((sender as FrameworkElement)?.DataContext is not ProgramRow row)
+            {
+                return;
+            }
 
-        if (row.IsListed)
-        {
-            Remove(row.Path);
-        }
-        else
-        {
-            Add(row.Path);
-        }
-    }
+            if (row.IsListed)
+            {
+                Remove(row.Path);
+            }
+            else
+            {
+                Add(row.Path);
+            }
+        }, operationName: nameof(OnRowActionClick));
 
-    void OnSearchChanged(object sender, TextChangedEventArgs arguments) => ApplySearch();
+    /// <summary>Filters the running-programs list whenever the search box text changes.</summary>
+    /// <param name="sender">Search text box.</param>
+    /// <param name="arguments">Text-changed event arguments.</param>
+    void OnSearchChanged(object sender, TextChangedEventArgs arguments) =>
+        RunSafely(ApplySearch, operationName: nameof(OnSearchChanged));
 
+    /// <summary>Re-enumerates active user-facing processes when Refresh is clicked.</summary>
+    /// <param name="sender">Clicked Refresh button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     async void OnRefreshClick(object sender, RoutedEventArgs arguments) =>
         await RunSafelyAsync(_ => RefreshRunningAsync(), operationName: nameof(OnRefreshClick));
 
-    void OnBrowseClick(object sender, RoutedEventArgs arguments)
-    {
-        var dialog = new OpenFileDialog
+    /// <summary>Opens a file picker allowing the user to add one or more <c>.exe</c> files from disk.</summary>
+    /// <param name="sender">Clicked Browse button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
+    void OnBrowseClick(object sender, RoutedEventArgs arguments) =>
+        RunSafely(() =>
         {
-            Filter = Strings.ListWindowFileFilter,
-            Multiselect = true,
-            CheckFileExists = true,
-            DereferenceLinks = true
-        };
+            var dialog = new OpenFileDialog
+            {
+                Filter = Strings.ListWindowFileFilter,
+                Multiselect = true,
+                CheckFileExists = true,
+                DereferenceLinks = true
+            };
 
-        if (dialog.ShowDialog(this) != true)
-        {
-            return;
-        }
+            if (dialog.ShowDialog(this) != true)
+            {
+                return;
+            }
 
-        foreach (string filePath in dialog.FileNames)
-        {
-            Add(filePath);
-        }
-    }
+            foreach (string filePath in dialog.FileNames)
+            {
+                Add(filePath);
+            }
+        }, operationName: nameof(OnBrowseClick));
 
+    /// <summary>Closes the modal program list editor dialog.</summary>
+    /// <param name="sender">Clicked Close button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnCloseClick(object sender, RoutedEventArgs arguments) => Close();
 
     #endregion
@@ -279,6 +373,9 @@ public partial class ProgramListWindow : Window
         bool actionEnabled,
         bool isListed)
     {
+        /// <summary><c>true</c> for entries already in the saved list; <c>false</c> for running candidates.</summary>
+        public readonly bool IsListed = isListed;
+
         /// <summary>Executable file path.</summary>
         public string Path { get; } = path;
 
@@ -299,8 +396,5 @@ public partial class ProgramListWindow : Window
 
         /// <summary>Whether the row action button is currently enabled.</summary>
         public bool ActionEnabled { get; } = actionEnabled;
-
-        /// <summary><c>true</c> for entries already in the saved list; <c>false</c> for running candidates.</summary>
-        public bool IsListed { get; } = isListed;
     }
 }

@@ -65,6 +65,7 @@ public static class BridgeProvider
     const string BuiltinUrl = "https://bridges.torproject.org/moat/circumvention/builtin";
     const int CacheStaleMergeMultiplier = 3;
     const int RefreshRetryCount = 1;
+    const int RefreshTotalTimeoutPaddingSeconds = 5;
 
     /// <summary>How long a cached Moat bridge list remains fresh before refreshing through Tor.</summary>
     [ShowInUI(nameof(TimeSpan.FromDays), Min = 0.1, Max = 90, Order = 1)]
@@ -151,14 +152,6 @@ public static class BridgeProvider
         return new BridgePlan(stages, rule.EndAction, terminalStayMode);
     }
 
-    /// <summary>
-    /// Trims whitespace and strips an optional leading <c>Bridge </c> directive pasted from <c>torrc</c>
-    /// or Tor Browser via <see cref="TorBridgeLine.StripDirective"/>.
-    /// </summary>
-    /// <param name="rawLine">Raw bridge line text.</param>
-    /// <returns>Directive-free trimmed bridge body, or empty string when blank.</returns>
-    public static string StripBridgeDirective(string? rawLine) => TorBridgeLine.StripDirective(rawLine);
-
     /// <summary>Normalizes raw bridge lines by stripping directives, empty lines, and <c>#</c> comments.</summary>
     /// <param name="lines">Raw candidate lines.</param>
     /// <returns>Cleaned non-comment bridge lines.</returns>
@@ -172,7 +165,7 @@ public static class BridgeProvider
         List<string> cleaned = [];
         foreach (string? rawLine in lines)
         {
-            string stripped = StripBridgeDirective(rawLine);
+            string stripped = TorBridgeLine.StripDirective(rawLine);
             if (stripped.Length > 0 && !stripped.StartsWith('#'))
             {
                 cleaned.Add(stripped);
@@ -238,11 +231,34 @@ public static class BridgeProvider
         int fallbackAttempt = 0,
         BridgeMode? explicitMode = null)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<BridgeSet>(cancellationToken);
+        }
 
+        try
+        {
+            return Task.FromResult(ResolveCore(settings, fallbackAttempt, explicitMode));
+        }
+        catch (Exception exception)
+        {
+            return Task.FromException<BridgeSet>(exception);
+        }
+    }
+
+    /// <summary>Synchronously resolves bridge lines for <paramref name="settings"/> from user input, cache, or compiled defaults.</summary>
+    /// <param name="settings">Effective profile preferences.</param>
+    /// <param name="fallbackAttempt">Zero-based retry index within the current stage.</param>
+    /// <param name="explicitMode">Optional explicit stage mode overriding candidate indexing.</param>
+    /// <returns>Resolved <see cref="BridgeSet"/>.</returns>
+    static BridgeSet ResolveCore(
+        SettingsValues settings,
+        int fallbackAttempt,
+        BridgeMode? explicitMode)
+    {
         if (settings.BridgeMode == BridgeMode.None)
         {
-            return Task.FromResult(new BridgeSet([], BridgeOrigin.User, null, BridgeMode.None));
+            return new BridgeSet([], BridgeOrigin.User, null, BridgeMode.None);
         }
 
         BridgeMode selectedMode;
@@ -269,7 +285,7 @@ public static class BridgeProvider
                     "Custom bridge mode requires at least one bridge; no direct Tor connection will be started.");
             }
 
-            return Task.FromResult(new BridgeSet(lines, BridgeOrigin.User, null, BridgeMode.Custom));
+            return new BridgeSet(lines, BridgeOrigin.User, null, BridgeMode.Custom);
         }
 
         if (isFallback)
@@ -309,22 +325,22 @@ public static class BridgeProvider
                     $"({age.TotalDays:0.#} day(s) old, {effectiveLines.Count} line(s))",
                     isRun: IsLogEnabled);
 
-                return Task.FromResult(new BridgeSet(
+                return new BridgeSet(
                     WithChosenFront(effectiveLines, selectedMode, meekFront),
                     BridgeOrigin.Cached,
                     cache.FetchedAt,
-                    selectedMode));
+                    selectedMode);
             }
         }
 
         Log($"No cached {selectedMode} bridge list yet; using the built-in one until a connection can refresh it", isRun: IsLogEnabled);
 
         List<string> embeddedLines = [.. BuiltInBridges.For(selectedMode)];
-        return Task.FromResult(new BridgeSet(
+        return new BridgeSet(
             WithChosenFront(embeddedLines, selectedMode, meekFront),
             BridgeOrigin.Embedded,
             null,
-            selectedMode));
+            selectedMode);
     }
 
     /// <summary>
@@ -378,11 +394,18 @@ public static class BridgeProvider
         }
     }
 
+    /// <summary>Downloads and parses the Tor Project Moat built-in bridge JSON document over Tor SOCKS5.</summary>
+    /// <param name="socksPort">Local Tor SOCKS5 port.</param>
+    /// <param name="cancellationToken">Cancellation token aborting the fetch.</param>
+    /// <returns>Parsed <see cref="BridgeCache"/> when non-empty; otherwise <c>null</c>.</returns>
     static async Task<BridgeCache?> FetchThroughTorAsync(int socksPort, CancellationToken cancellationToken)
     {
         try
         {
-            TimeSpan totalTimeout = RefreshRequestTimeout + RefreshRequestTimeout + TimeSpan.FromSeconds(5);
+            TimeSpan totalTimeout =
+                (RefreshRequestTimeout * (RefreshRetryCount + 1)) +
+                Resilience.AsyncRetryDelay +
+                TimeSpan.FromSeconds(RefreshTotalTimeoutPaddingSeconds);
             string json = await ExecuteResilientlyAsync(
                 async token =>
                 {
@@ -434,9 +457,18 @@ public static class BridgeProvider
         }
     }
 
+    /// <summary>Applies <paramref name="meekFront"/> when <paramref name="mode"/> is <see cref="BridgeMode.Meek"/>; otherwise copies <paramref name="lines"/>.</summary>
+    /// <param name="lines">Candidate bridge lines.</param>
+    /// <param name="mode">Selected bridge transport mode.</param>
+    /// <param name="meekFront">Chosen Meek front domain or <see cref="MeekFronts.Mixed"/>.</param>
+    /// <returns>Bridge lines ready for <c>torrc</c> emission.</returns>
     static List<string> WithChosenFront(IReadOnlyList<string> lines, BridgeMode mode, string? meekFront) =>
         mode == BridgeMode.Meek ? MeekFronts.ApplyTo(lines, meekFront) : [.. lines];
 
+    /// <summary>Extracts cached bridge lines matching <paramref name="mode"/> from <paramref name="cache"/>.</summary>
+    /// <param name="cache">Deserialized Moat bridge cache.</param>
+    /// <param name="mode">Target bridge transport mode.</param>
+    /// <returns>Matching bridge lines, or an empty list when absent.</returns>
     static List<string> Select(BridgeCache cache, BridgeMode mode)
     {
         string[] transportKeys = mode switch
@@ -458,6 +490,8 @@ public static class BridgeProvider
         return [];
     }
 
+    /// <summary>Loads and sanitizes <see cref="AppPaths.BridgesCacheFile"/> from disk, returning <c>null</c> if missing or invalid.</summary>
+    /// <returns>Validated <see cref="BridgeCache"/> or <c>null</c>.</returns>
     static BridgeCache? ReadCache()
     {
         try
@@ -502,6 +536,8 @@ public static class BridgeProvider
         }
     }
 
+    /// <summary>Atomically writes <paramref name="cache"/> to <see cref="AppPaths.BridgesCacheFile"/>.</summary>
+    /// <param name="cache">Populated bridge cache snapshot to persist.</param>
     static void WriteCache(BridgeCache cache)
     {
         try
@@ -514,9 +550,13 @@ public static class BridgeProvider
         }
     }
 
+    /// <summary>JSON serialization model for <c>UserCache\tor\bridges.json</c>.</summary>
     sealed class BridgeCache
     {
+        /// <summary>UTC timestamp when the Moat bridge payload was fetched.</summary>
         public DateTimeOffset FetchedAt { get; set; }
+
+        /// <summary>Case-insensitive map from Moat transport key to cleaned bridge lines.</summary>
         public Dictionary<string, List<string>> Transports { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

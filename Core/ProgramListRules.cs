@@ -65,18 +65,21 @@ public static class ProgramListRules
     /// <returns>Spellings with all infrastructure binaries removed.</returns>
     public static IReadOnlyList<string> WithoutInfrastructure(IReadOnlyList<string> spellings, Binaries binaries)
     {
-        HashSet<string> infrastructure = binaries.InfrastructurePaths
-            .Concat([
-                binaries.Tor.Path,
-                binaries.Lyrebird.Path,
-                binaries.SingBox.Path,
-                AppPaths.BundledTorExe,
-                AppPaths.BundledLyrebirdExe,
-                AppPaths.BundledSingBoxExe,
-                Environment.ProcessPath
-            ])
-            .Where(static path => !string.IsNullOrEmpty(path))
-            .SelectMany(static path => SpellingsOf([path!]))
+        string?[] rawInfrastructure =
+        [
+            .. binaries.InfrastructurePaths,
+            binaries.Tor.Path,
+            binaries.Lyrebird.Path,
+            binaries.SingBox.Path,
+            AppPaths.BundledTorExe,
+            AppPaths.BundledLyrebirdExe,
+            AppPaths.BundledSingBoxExe,
+            Environment.ProcessPath
+        ];
+        HashSet<string> infrastructure = rawInfrastructure
+            .OfType<string>()
+            .Where(static path => path.Length > 0)
+            .SelectMany(static path => SpellingsOf([path]))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         List<string> kept = [];
@@ -105,6 +108,9 @@ public static class ProgramListRules
         _ => $"{name}: off"
     };
 
+    /// <summary>Appends <paramref name="spelling"/> and its unprefixed Win32 form (when distinct) to <paramref name="spellings"/>.</summary>
+    /// <param name="spellings">Accumulator receiving distinct executable path spellings.</param>
+    /// <param name="spelling">Candidate path spelling to record.</param>
     static void AddWithUnprefixedWin32Form(List<string> spellings, string spelling)
     {
         AddExact(spellings, spelling);
@@ -116,6 +122,9 @@ public static class ProgramListRules
         }
     }
 
+    /// <summary>Appends <paramref name="spelling"/> to <paramref name="spellings"/> when non-blank and not already present ignoring case.</summary>
+    /// <param name="spellings">Accumulator receiving distinct executable path spellings.</param>
+    /// <param name="spelling">Exact path string to append.</param>
     static void AddExact(List<string> spellings, string spelling)
     {
         if (!string.IsNullOrWhiteSpace(spelling) &&

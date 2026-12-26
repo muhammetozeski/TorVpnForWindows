@@ -175,6 +175,10 @@ public static class EntryNodeChecker
         return null;
     }
 
+    /// <summary>Extracts the numeric IP host portion of <paramref name="address"/> when it represents a valid IP literal.</summary>
+    /// <param name="address">Endpoint string (<c>IP:port</c> or bare IP) to inspect.</param>
+    /// <param name="host">Unbracketed numeric IP literal when <paramref name="address"/> contains an IP.</param>
+    /// <returns><c>true</c> when <paramref name="host"/> is a valid IPv4 or IPv6 address; otherwise <c>false</c>.</returns>
     static bool TryHostOf(string address, out string host)
     {
         if (NetworkProbe.TrySplitHostPort(address, out host, out _))

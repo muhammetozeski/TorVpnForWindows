@@ -45,7 +45,7 @@ public sealed class NetworkWatcher : IDisposable
         SettleTimer = new Timer(OnSettled, null, Timeout.Infinite, Timeout.Infinite);
 
         NetworkChange.NetworkAddressChanged += OnNetworkEvent;
-        NetworkChange.NetworkAvailabilityChanged += OnAvailabilityEvent;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkEvent;
     }
 
     /// <summary>Whether any active non-tunnel adapter currently carries an internet-capable address and gateway or PPP link.</summary>
@@ -88,13 +88,13 @@ public sealed class NetworkWatcher : IDisposable
         }
 
         NetworkChange.NetworkAddressChanged -= OnNetworkEvent;
-        NetworkChange.NetworkAvailabilityChanged -= OnAvailabilityEvent;
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkEvent;
         SettleTimer.Dispose();
     }
 
-    void OnAvailabilityEvent(object? sender, NetworkAvailabilityEventArgs eventArgs) =>
-        OnNetworkEvent(sender, eventArgs);
-
+    /// <summary>Records any transient adapter/gateway loss and resets the settle debounce timer on OS network notifications.</summary>
+    /// <param name="sender">Event source.</param>
+    /// <param name="eventArgs">Network address or availability change arguments.</param>
     void OnNetworkEvent(object? sender, EventArgs eventArgs)
     {
         try
@@ -125,6 +125,8 @@ public sealed class NetworkWatcher : IDisposable
         }
     }
 
+    /// <summary>Evaluates the post-debounce network snapshot and raises <see cref="Changed"/> when usable connectivity arrived or dropped.</summary>
+    /// <param name="state">Unused timer callback state.</param>
     void OnSettled(object? state)
     {
         bool hasChanged;
@@ -180,6 +182,8 @@ public sealed class NetworkWatcher : IDisposable
         }
     }
 
+    /// <summary>Captures the set of usable physical adapter addresses and gateways currently online.</summary>
+    /// <returns>Set of <c>Adapter|address|IP</c> and <c>Adapter|gateway|IP</c> atoms representing live connectivity.</returns>
     HashSet<string> Snapshot()
     {
         IReadOnlySet<string> excludedTunnels = TunnelNames();
@@ -202,7 +206,7 @@ public sealed class NetworkWatcher : IDisposable
             {
                 if (adapter.OperationalStatus != OperationalStatus.Up ||
                     adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                    excludedTunnels.Contains(adapter.Name))
+                    excludedTunnels.Any(excluded => excluded.Equals(adapter.Name, StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
@@ -221,7 +225,7 @@ public sealed class NetworkWatcher : IDisposable
 
                 IPAddress[] ipv4Addresses = properties.UnicastAddresses
                     .Select(static unicast => unicast.Address)
-                    .Where(static address => address.AddressFamily == AddressFamily.InterNetwork)
+                    .Where(IsRoutableIpv4Address)
                     .ToArray();
 
                 bool hasGlobalIpv6 = properties.UnicastAddresses
@@ -272,6 +276,25 @@ public sealed class NetworkWatcher : IDisposable
         return atoms;
     }
 
+    /// <summary>Checks whether <paramref name="address"/> is a non-zero, non-loopback, non-APIPA IPv4 unicast address.</summary>
+    /// <param name="address">Candidate unicast address.</param>
+    /// <returns><c>true</c> when <paramref name="address"/> can carry routed IPv4 traffic; otherwise <c>false</c>.</returns>
+    static bool IsRoutableIpv4Address(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork ||
+            address.Equals(IPAddress.Any) ||
+            IPAddress.IsLoopback(address))
+        {
+            return false;
+        }
+
+        byte[] octets = address.GetAddressBytes();
+        return octets[0] != 0 && !(octets[0] == 169 && octets[1] == 254);
+    }
+
+    /// <summary>Formats a network snapshot atom set into a readable comma-separated diagnostic string.</summary>
+    /// <param name="atoms">Captured adapter address and gateway atoms.</param>
+    /// <returns>Human-readable network state description.</returns>
     static string Describe(HashSet<string> atoms) => atoms.Count == 0
         ? "no network"
         : string.Join(", ", atoms.Order(StringComparer.Ordinal).Select(static atom => atom.Replace('|', ' ')));

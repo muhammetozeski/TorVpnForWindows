@@ -28,19 +28,32 @@ public static class NetworkProbe
     const int MaxPortNumber = 65535;
     const int Ipv6ByteLength = 16;
 
+    internal const string UnspecifiedIpv4Cidr = "0.0.0.0/8";
+    internal const string LoopbackIpv4Cidr = "127.0.0.0/8";
+    internal const string PrivateClassACidr = "10.0.0.0/8";
+    internal const string PrivateClassBCidr = "172.16.0.0/12";
+    internal const string PrivateClassCCidr = "192.168.0.0/16";
+    internal const string LinkLocalIpv4Cidr = "169.254.0.0/16";
+    internal const string MulticastIpv4Cidr = "224.0.0.0/4";
+    internal const string ReservedClassECidr = "240.0.0.0/4";
+    internal const string BroadcastIpv4Cidr = "255.255.255.255/32";
+    internal const string UniqueLocalIpv6Cidr = "fc00::/7";
+    internal const string LinkLocalIpv6Cidr = "fe80::/10";
+    internal const string MulticastIpv6Cidr = "ff00::/8";
+
     /// <summary>Polling interval while waiting for a previous Wintun adapter to disappear before recreating it.</summary>
     [ShowInUI(nameof(TimeSpan.FromMilliseconds), Min = 50, Max = 5000, Order = 1)]
     public static TimeSpan AdapterGonePollInterval = TimeSpan.FromMilliseconds(500);
 
     static readonly string[] ReservedNonTunIpv4Blocks =
     [
-        "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"
+        UnspecifiedIpv4Cidr, LoopbackIpv4Cidr, LinkLocalIpv4Cidr, MulticastIpv4Cidr, ReservedClassECidr
     ];
 
     static readonly string[] ProhibitedOnionIpv4Blocks =
     [
-        "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
-        "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"
+        UnspecifiedIpv4Cidr, PrivateClassACidr, LoopbackIpv4Cidr, LinkLocalIpv4Cidr,
+        PrivateClassBCidr, PrivateClassCCidr, MulticastIpv4Cidr, ReservedClassECidr
     ];
 
     static readonly string[] CandidateUlaPrefixes = ["fdfe:dcba:9876", "fdfd:746f:7276", "fdfa:546f:7256"];
@@ -624,7 +637,7 @@ public static class NetworkProbe
             ? SessionEndpoints.DefaultOnionMapRange
             : preferredRange.Trim();
 
-        if (IsValidOnionMapRange(effectivePreferred, out int preferredPrefixLength, out uint preferredStart, out uint preferredEnd) &&
+        if (TryParseOnionRangeBounds(effectivePreferred, out int preferredPrefixLength, out uint preferredStart, out uint preferredEnd) &&
             FindOverlap(preferredStart, preferredEnd, prohibited) is null)
         {
             return $"{Ipv4FromUInt32(preferredStart)}/{preferredPrefixLength}";
@@ -632,8 +645,7 @@ public static class NetworkProbe
 
         foreach (string candidate in EnumerateCandidateOnionMapRanges())
         {
-            if (IsValidOnionMapRange(candidate, out int candidatePrefixLength, out uint candidateStart, out uint candidateEnd) &&
-                candidatePrefixLength <= MaxOnionPrefixLength &&
+            if (TryParseOnionRangeBounds(candidate, out int candidatePrefixLength, out uint candidateStart, out uint candidateEnd) &&
                 FindOverlap(candidateStart, candidateEnd, prohibited) is null)
             {
                 Log($"Tor OnionMapRange '{effectivePreferred}' was unavailable or conflicted with a local network; selected '{candidate}'", isRun: IsLogEnabled);
@@ -641,6 +653,7 @@ public static class NetworkProbe
             }
         }
 
+        Log($"Every candidate Tor OnionMapRange conflicted with local networks; falling back to '{SessionEndpoints.DefaultOnionMapRange}'", isRun: IsLogEnabled);
         return SessionEndpoints.DefaultOnionMapRange;
     }
 
@@ -656,12 +669,7 @@ public static class NetworkProbe
         out uint networkStart,
         out uint networkEnd)
     {
-        prefixLength = 0;
-        networkStart = 0;
-        networkEnd = 0;
-
-        if (!TryParseIpv4Cidr(cidr ?? string.Empty, out _, out prefixLength, out networkStart, out networkEnd) ||
-            prefixLength is < MinOnionPrefixLength or > MaxOnionPrefixLength)
+        if (!TryParseOnionRangeBounds(cidr, out prefixLength, out networkStart, out networkEnd))
         {
             return false;
         }
@@ -927,6 +935,28 @@ public static class NetworkProbe
         return true;
     }
 
+    /// <summary>Validates that <paramref name="cidr"/> is a usable non-loopback, non-link-local, non-multicast IPv6 host CIDR for a Wintun interface.</summary>
+    /// <param name="cidr">Candidate IPv6 CIDR string.</param>
+    /// <returns><c>true</c> when suitable as a Wintun IPv6 interface address.</returns>
+    public static bool IsValidTunIpv6HostCidr(string? cidr)
+    {
+        if (string.IsNullOrWhiteSpace(cidr) ||
+            !TryParseIpv6Cidr(cidr, out UInt128 hostAddress, out int prefixLength, out UInt128 networkStart, out UInt128 networkEnd) ||
+            prefixLength is < DefaultIpv6PrefixLength or > 126 ||
+            hostAddress == networkStart ||
+            hostAddress == networkEnd)
+        {
+            return false;
+        }
+
+        string hostPart = cidr.Trim().Split('/')[0].Trim('[', ']');
+        return IPAddress.TryParse(hostPart, out IPAddress? parsedIp) &&
+               !IPAddress.IsLoopback(parsedIp) &&
+               !parsedIp.Equals(IPAddress.IPv6Any) &&
+               !parsedIp.IsIPv6LinkLocal &&
+               !parsedIp.IsIPv6Multicast;
+    }
+
     /// <summary>Validates that <paramref name="cidr"/> is a usable non-reserved IPv4 host CIDR for a Wintun interface.</summary>
     /// <param name="cidr">Candidate IPv4 CIDR string.</param>
     /// <param name="hostAddress">Parsed host IPv4 address.</param>
@@ -1113,6 +1143,30 @@ public static class NetworkProbe
 
     #region Internal Helpers
 
+    /// <summary>Parses <paramref name="cidr"/> and verifies its prefix length lies within <c>/8../16</c> for Tor virtual onion pools.</summary>
+    /// <param name="cidr">Candidate IPv4 CIDR string.</param>
+    /// <param name="prefixLength">Parsed prefix length.</param>
+    /// <param name="networkStart">Inclusive start address.</param>
+    /// <param name="networkEnd">Inclusive end address.</param>
+    /// <returns><c>true</c> when syntactically valid within <c>/8../16</c>; otherwise <c>false</c>.</returns>
+    static bool TryParseOnionRangeBounds(
+        string? cidr,
+        out int prefixLength,
+        out uint networkStart,
+        out uint networkEnd)
+    {
+        prefixLength = 0;
+        networkStart = 0;
+        networkEnd = 0;
+        return TryParseIpv4Cidr(cidr ?? string.Empty, out _, out prefixLength, out networkStart, out networkEnd) &&
+               prefixLength is >= MinOnionPrefixLength and <= MaxOnionPrefixLength;
+    }
+
+    /// <summary>Checks whether <paramref name="adapterName"/> matches the primary or any additional excluded tunnel adapter name.</summary>
+    /// <param name="adapterName">Adapter name being inspected.</param>
+    /// <param name="excludeAdapterName">Primary excluded tunnel name.</param>
+    /// <param name="additionalExcludedNames">Optional additional excluded tunnel names.</param>
+    /// <returns><c>true</c> when <paramref name="adapterName"/> belongs to the excluded set.</returns>
     static bool IsExcludedAdapter(
         string adapterName,
         string? excludeAdapterName,
@@ -1122,6 +1176,8 @@ public static class NetworkProbe
         (additionalExcludedNames is not null &&
          additionalExcludedNames.Any(excluded => excluded.Equals(adapterName, StringComparison.OrdinalIgnoreCase)));
 
+    /// <summary>Returns the first configured IPv4 DoH resolver in network byte order for <c>GetBestInterface</c> route probing.</summary>
+    /// <returns>32-bit IPv4 destination address in network byte order.</returns>
     static uint GetProbeDestinationIpv4NetworkOrder()
     {
         foreach (string resolver in EncryptedDns.ResolverAddresses)
@@ -1136,6 +1192,11 @@ public static class NetworkProbe
         return FallbackQuad9NetworkOrder;
     }
 
+    /// <summary>Inspects active physical gateway and point-to-point adapters for usable or globally routable IPv6 connectivity.</summary>
+    /// <param name="excludeAdapterName">Primary tunnel adapter name to exclude.</param>
+    /// <param name="requireGlobalRoute">Whether an IPv6 gateway/PPP link and global unicast address are required.</param>
+    /// <param name="additionalExcludedNames">Optional additional tunnel adapter names to exclude.</param>
+    /// <returns><c>true</c> when a qualifying physical IPv6 adapter is active.</returns>
     static bool ProbePhysicalIpv6(
         string? excludeAdapterName,
         bool requireGlobalRoute,
@@ -1201,6 +1262,9 @@ public static class NetworkProbe
         return false;
     }
 
+    /// <summary>Combines <paramref name="adapterOccupied"/> with RFC 1918, reserved, and user-configured private blocks prohibited for onion mapping.</summary>
+    /// <param name="adapterOccupied">Subnets currently occupied on local network adapters.</param>
+    /// <returns>Combined list of prohibited IPv4 ranges.</returns>
     static List<OccupiedIpv4Range> BuildProhibitedOnionRanges(IReadOnlyList<OccupiedIpv4Range> adapterOccupied)
     {
         List<OccupiedIpv4Range> prohibited = new(adapterOccupied.Count + 12);
@@ -1216,6 +1280,8 @@ public static class NetworkProbe
         return prohibited;
     }
 
+    /// <summary>Yields candidate non-RFC1918 IPv4 blocks (RFC 2544 and RFC 6598 CGNAT) for Tor's virtual onion pool.</summary>
+    /// <returns>Ordered sequence of candidate onion CIDR strings.</returns>
     static IEnumerable<string> EnumerateCandidateOnionMapRanges()
     {
         yield return "198.18.0.0/15";
@@ -1238,6 +1304,10 @@ public static class NetworkProbe
         }
     }
 
+    /// <summary>Parses a strict four-octet decimal IPv4 literal, rejecting leading zeros and shorthand forms.</summary>
+    /// <param name="text">Dotted-quad IPv4 text.</param>
+    /// <param name="address">Parsed <see cref="IPAddress"/> when valid.</param>
+    /// <returns><c>true</c> when <paramref name="text"/> is a canonical four-octet IPv4 literal.</returns>
     static bool TryParseStrictDottedIpv4(string text, out IPAddress address)
     {
         address = IPAddress.None;
@@ -1262,6 +1332,8 @@ public static class NetworkProbe
         return true;
     }
 
+    /// <summary>Yields candidate private and CGNAT <c>/30</c> host CIDRs for automatic Wintun subnet relocation.</summary>
+    /// <returns>Ordered sequence of candidate <c>/30</c> host CIDR strings.</returns>
     static IEnumerable<string> EnumerateCandidateTunIpv4Cidrs()
     {
         for (int secondOctet = 19; secondOctet <= 31; secondOctet++)
@@ -1326,6 +1398,11 @@ public static class NetworkProbe
         }
     }
 
+    /// <summary>Returns the first occupied IPv4 range overlapping <c>[start, end]</c>, or <c>null</c> when free.</summary>
+    /// <param name="start">Candidate range start in host byte order.</param>
+    /// <param name="end">Candidate range end in host byte order.</param>
+    /// <param name="occupied">Occupied IPv4 ranges to test against.</param>
+    /// <returns>First overlapping <see cref="OccupiedIpv4Range"/>, or <c>null</c>.</returns>
     static OccupiedIpv4Range? FindOverlap(uint start, uint end, IReadOnlyList<OccupiedIpv4Range> occupied)
     {
         foreach (OccupiedIpv4Range range in occupied)
@@ -1339,12 +1416,18 @@ public static class NetworkProbe
         return null;
     }
 
+    /// <summary>Converts an IPv4 <see cref="IPAddress"/> into a 32-bit unsigned integer in host byte order.</summary>
+    /// <param name="address">IPv4 address to convert.</param>
+    /// <returns>32-bit host-order IPv4 value.</returns>
     static uint ToUInt32(IPAddress address)
     {
         byte[] bytes = address.GetAddressBytes();
         return ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
     }
 
+    /// <summary>Counts set bits in an IPv4 subnet mask, defaulting to <c>/32</c> when null or zero.</summary>
+    /// <param name="mask">IPv4 subnet mask.</param>
+    /// <returns>Prefix length in <c>1..32</c>.</returns>
     static int MaskToPrefixLength(IPAddress? mask)
     {
         if (mask is null || mask.AddressFamily != AddressFamily.InterNetwork)
@@ -1356,6 +1439,10 @@ public static class NetworkProbe
         return bits == 0 ? MaxIpv4PrefixLength : BitOperations.PopCount(bits);
     }
 
+    /// <summary>Computes the inclusive network start and broadcast end addresses for an IPv4 address and prefix length.</summary>
+    /// <param name="address">Host-order IPv4 address.</param>
+    /// <param name="prefixLength">CIDR prefix length (<c>0..32</c>).</param>
+    /// <returns>Inclusive start and end host-order IPv4 values.</returns>
     static (uint Start, uint End) ComputeRange(uint address, int prefixLength)
     {
         if (prefixLength >= MaxIpv4PrefixLength)
@@ -1369,6 +1456,9 @@ public static class NetworkProbe
         return (start, end);
     }
 
+    /// <summary>Converts a 16-byte IPv6 <see cref="IPAddress"/> into a big-endian <see cref="UInt128"/> value.</summary>
+    /// <param name="address">IPv6 address to convert.</param>
+    /// <returns>128-bit unsigned integer representation.</returns>
     static UInt128 ToUInt128(IPAddress address)
     {
         byte[] bytes = address.GetAddressBytes();
@@ -1381,6 +1471,10 @@ public static class NetworkProbe
         return result;
     }
 
+    /// <summary>Computes the inclusive start and end addresses for an IPv6 address and prefix length.</summary>
+    /// <param name="address">128-bit IPv6 address value.</param>
+    /// <param name="prefixLength">CIDR prefix length (<c>0..128</c>).</param>
+    /// <returns>Inclusive 128-bit subnet start and end values.</returns>
     static (UInt128 Start, UInt128 End) ComputeRangeV6(UInt128 address, int prefixLength)
     {
         if (prefixLength >= MaxIpv6PrefixLength)
@@ -1394,6 +1488,13 @@ public static class NetworkProbe
         return (start, end);
     }
 
+    /// <summary>Finds the name of the active physical adapter owning <paramref name="targetIndex"/>.</summary>
+    /// <param name="interfaces">Enumerated OS network interfaces.</param>
+    /// <param name="targetIndex">Kernel interface index returned by <c>GetBestInterface</c> or <c>GetBestInterfaceEx</c>.</param>
+    /// <param name="isIpv6">Whether <paramref name="targetIndex"/> is an IPv6 interface index.</param>
+    /// <param name="excludeAdapterName">Primary tunnel adapter name to ignore.</param>
+    /// <param name="additionalExcludedNames">Optional additional tunnel adapter names to ignore.</param>
+    /// <returns>Matching physical adapter name, or <c>null</c> when none matches.</returns>
     static string? TryFindMatchingInterfaceName(
         NetworkInterface[] interfaces,
         uint targetIndex,
@@ -1430,6 +1531,9 @@ public static class NetworkProbe
         return null;
     }
 
+    /// <summary>Reads the IPv4 (or fallback IPv6) OS interface index of <paramref name="properties"/>.</summary>
+    /// <param name="properties">Adapter IP properties to query.</param>
+    /// <returns>Interface index, or <c>int.MaxValue - 1</c> when unavailable.</returns>
     static int TryGetInterfaceIndex(IPInterfaceProperties properties)
     {
         try
@@ -1451,6 +1555,9 @@ public static class NetworkProbe
         }
     }
 
+    /// <summary>Queries Windows <c>GetBestInterfaceEx</c> across configured IPv6 DoH destinations for the best IPv6 egress index.</summary>
+    /// <param name="bestInterfaceIndex">Resolved IPv6 interface index when successful.</param>
+    /// <returns><c>true</c> when Windows selected a route to at least one configured IPv6 resolver; otherwise <c>false</c>.</returns>
     static unsafe bool TryGetBestIpv6InterfaceIndex(out uint bestInterfaceIndex)
     {
         bestInterfaceIndex = 0;
@@ -1469,7 +1576,10 @@ public static class NetworkProbe
             };
             parsedIp.GetAddressBytes().CopyTo(destination.sin6_addr.u.Byte.AsSpan());
 
-            return PInvoke.GetBestInterfaceEx(in *(SOCKADDR*)&destination, out bestInterfaceIndex) == (uint)WIN32_ERROR.NO_ERROR;
+            if (PInvoke.GetBestInterfaceEx(in *(SOCKADDR*)&destination, out bestInterfaceIndex) == (uint)WIN32_ERROR.NO_ERROR)
+            {
+                return true;
+            }
         }
 
         return false;

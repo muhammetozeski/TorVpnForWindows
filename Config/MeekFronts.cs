@@ -34,10 +34,39 @@ public static class MeekFronts
 
     /// <summary>Checks whether <paramref name="domain"/> is present in <see cref="All"/>.</summary>
     /// <param name="domain">Candidate front hostname.</param>
-    /// <returns><c>true</c> when <paramref name="domain"/> matches a verified front ignoring case.</returns>
+    /// <returns><c>true</c> when <paramref name="domain"/> matches a verified front ignoring case and outer whitespace.</returns>
     public static bool IsKnown(string? domain) =>
-        !string.IsNullOrWhiteSpace(domain) &&
-        All.Any(front => front.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase));
+        TryGetCanonical(domain) is { } canonical && canonical != Mixed;
+
+    /// <summary>
+    /// Resolves <paramref name="domain"/> to its canonical lowercase <see cref="All"/> spelling or
+    /// <see cref="Mixed"/>, returning <c>null</c> when blank or unrecognized.
+    /// </summary>
+    /// <param name="domain">Candidate front hostname or <c>"mixed"</c> selection.</param>
+    /// <returns>Canonical front domain, <see cref="Mixed"/>, or <c>null</c>.</returns>
+    public static string? TryGetCanonical(string? domain)
+    {
+        if (string.IsNullOrWhiteSpace(domain))
+        {
+            return null;
+        }
+
+        string trimmed = domain.Trim();
+        if (trimmed.Equals(Mixed, StringComparison.OrdinalIgnoreCase))
+        {
+            return Mixed;
+        }
+
+        foreach (MeekFront front in All)
+        {
+            if (front.Domain.Equals(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return front.Domain;
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// Rewrites Meek lines in <paramref name="bridgeLines"/> to use the chosen front or all verified
@@ -53,10 +82,11 @@ public static class MeekFronts
             return [.. bridgeLines];
         }
 
-        List<string> fronts = selection.Equals(Mixed, StringComparison.OrdinalIgnoreCase)
+        string? canonical = TryGetCanonical(selection);
+        List<string> fronts = canonical == Mixed
             ? All.Select(static front => front.Domain).ToList()
-            : IsKnown(selection)
-                ? [selection]
+            : canonical is not null
+                ? [canonical]
                 : [];
 
         if (fronts.Count == 0)
@@ -74,6 +104,10 @@ public static class MeekFronts
         return rewritten;
     }
 
+    /// <summary>Rewrites a single Meek bridge line to carry <paramref name="fronts"/>, leaving non-Meek lines untouched.</summary>
+    /// <param name="line">Single bridge line to inspect.</param>
+    /// <param name="fronts">Ordered CDN front hostnames to apply.</param>
+    /// <returns>Formatted bridge line with updated front arguments, or the original line when non-Meek.</returns>
     static string Rewrite(string line, IReadOnlyList<string> fronts)
     {
         if (!TorBridgeLine.TryParse(line, out TorBridgeLine? parsedLine) || parsedLine is null || !parsedLine.IsMeek)

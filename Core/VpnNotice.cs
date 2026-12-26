@@ -103,6 +103,9 @@ public sealed record VpnNotice(
         _ => "Connection attempt failed."
     };
 
+    /// <summary>Formats the detected VPN client list with localized or technical active-adapter suffixes.</summary>
+    /// <param name="localized">Whether to use the active UI language (<c>true</c>) or neutral English (<c>false</c>).</param>
+    /// <returns>Comma-separated client summary string.</returns>
     string FormatClientList(bool localized) => string.Join(
         ", ",
         (Clients ?? []).Select(client =>

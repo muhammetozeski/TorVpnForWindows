@@ -30,10 +30,19 @@ public static class WindowChromeHelper
         {
             shellLink.SetPath(executable);
             shellLink.SetArguments(arguments);
-            shellLink.SetWorkingDirectory(Path.GetDirectoryName(executable)!);
+            string? workingDirectory = Path.GetDirectoryName(executable);
+            if (!string.IsNullOrEmpty(workingDirectory))
+            {
+                shellLink.SetWorkingDirectory(workingDirectory);
+            }
+
             shellLink.SetIconLocation(executable, 0);
 
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            string? destinationDirectory = Path.GetDirectoryName(destination);
+            if (!string.IsNullOrEmpty(destinationDirectory))
+            {
+                Directory.CreateDirectory(destinationDirectory);
+            }
             string temporaryPath = destination + PendingShortcutSuffix;
             try
             {

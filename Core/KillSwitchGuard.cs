@@ -48,8 +48,15 @@ public sealed class KillSwitchGuard : IDisposable
     /// <returns>Existing, deduplicated executable paths permitted outside the tunnel.</returns>
     public static List<string> BuildPermitList(Binaries binaries, IReadOnlyList<string> tunnelBypassPaths)
     {
+        HashSet<string> selfSpellings = Environment.ProcessPath is { Length: > 0 } currentProcessPath
+            ? ProgramListRules.SpellingsOf([currentProcessPath]).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         List<string> permittedPaths = [.. binaries.InfrastructurePaths, .. tunnelBypassPaths];
-        return permittedPaths.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return permittedPaths
+            .Where(path => !selfSpellings.Contains(path) && File.Exists(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     /// <summary>
@@ -331,15 +338,14 @@ public sealed class KillSwitchGuard : IDisposable
                 Log("Disarming the kill switch failed", exception, isRun: IsLogEnabled);
             }
         }
-
-        GC.SuppressFinalize(this);
     }
-
-    /// <summary>Ensures the dynamic WFP session is closed if <see cref="Dispose"/> was not called.</summary>
-    ~KillSwitchGuard() => Dispose();
 
     #region Internal Helpers
 
+    /// <summary>Builds a canonical cache key capturing permitted paths, tunnel-only paths, DoH resolvers, and host path existence.</summary>
+    /// <param name="permitted">Executables permitted outside the tunnel.</param>
+    /// <param name="blockOnly">Optional tunnel-whitelist executables pinned to the tunnel.</param>
+    /// <returns>Order-independent configuration fingerprint string.</returns>
     static string DescribeConfiguration(IReadOnlyList<string> permitted, IReadOnlyList<string>? blockOnly) =>
         string.Join("|", permitted.Select(static path => $"{path.ToUpperInvariant()}:{File.Exists(path)}").Order(StringComparer.Ordinal)) + "#" +
         (blockOnly is null
@@ -348,6 +354,8 @@ public sealed class KillSwitchGuard : IDisposable
         string.Join("|", EncryptedDns.ResolverAddresses.Select(static resolver => resolver.ToUpperInvariant()).Order(StringComparer.Ordinal)) + "#" +
         (Environment.ProcessPath?.ToUpperInvariant() ?? string.Empty);
 
+    /// <summary>Deletes every active tunnel-interface and direct-when-connected filter recorded in <see cref="TunnelFilterIds"/>.</summary>
+    /// <returns><c>true</c> when at least one tunnel filter was removed; otherwise <c>false</c>.</returns>
     bool CloseTunnelCore()
     {
         if (TunnelFilterIds.Count == 0 || Session is null)
@@ -355,15 +363,26 @@ public sealed class KillSwitchGuard : IDisposable
             return false;
         }
 
+        List<ulong> remainingFilterIds = [];
+        bool removedAny = false;
         foreach (ulong filterId in TunnelFilterIds)
         {
-            Session.DeleteFilter(filterId);
+            if (Session.DeleteFilter(filterId))
+            {
+                removedAny = true;
+            }
+            else
+            {
+                remainingFilterIds.Add(filterId);
+            }
         }
 
         TunnelFilterIds.Clear();
-        return true;
+        TunnelFilterIds.AddRange(remainingFilterIds);
+        return removedAny;
     }
 
+    /// <summary>Clears tracked session state and disposes the active <see cref="WfpSession"/> (caller holds <see cref="Gate"/>).</summary>
     void DisarmCore()
     {
         TunnelFilterIds.Clear();

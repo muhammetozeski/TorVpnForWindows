@@ -42,7 +42,7 @@ internal static class ControlCases
             await control.ConnectAsync(port, cookiePath, CancellationToken.None);
 
             IReadOnlyList<string> circuits = await control.GetCircuitStatusLinesAsync();
-            Say($"circuit-status: {string.Join(" | ", circuits)}");
+            Console.WriteLine($"circuit-status: {string.Join(" | ", circuits)}");
 
             Check("a data block keeps every line, including one that starts with a three digit number",
                 circuits.Count == 3 && circuits[1].StartsWith("123 BUILT", StringComparison.Ordinal));
@@ -111,6 +111,9 @@ internal static class ControlCases
             Check("cookie-rotation immediate socket close (IOException) retries cleanly with fresh cookie",
                 await VerifyCookieRotationAuthRetryAsync(folder, dropConnectionWithoutReply: true));
 
+            Check("command timeout closes stalled control connection and clears pending state cleanly",
+                await VerifyCommandTimeoutClosesStalledConnectionAsync(folder));
+
             Check("SOCKS5 client connects with remote domain resolution (ATYP 0x03)",
                 await VerifySocks5DomainHandshakeAsync());
         }
@@ -135,10 +138,13 @@ internal static class ControlCases
             Directory.Delete(folder, recursive: true);
         }
 
-        Say(Failures == 0 ? "RESULT: ALL CHECKS PASSED" : $"RESULT: {Failures} CHECK(S) FAILED");
+        Console.WriteLine(Failures == 0 ? "RESULT: ALL CHECKS PASSED" : $"RESULT: {Failures} CHECK(S) FAILED");
         return Failures == 0 ? 0 : 1;
     }
 
+    /// <summary>Serves canned Tor control-protocol replies and interleaved asynchronous <c>650</c> events on loopback.</summary>
+    /// <param name="listener">Bound loopback listener accepting one control connection.</param>
+    /// <param name="cancellationToken">Token stopping the mock server when verification completes.</param>
     static async Task ServeAsync(TcpListener listener, CancellationToken cancellationToken)
     {
         using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
@@ -186,6 +192,8 @@ internal static class ControlCases
         }
     }
 
+    /// <summary>Verifies that <see cref="ExitIpChecker"/> negotiates SOCKS5 remote domain resolution (<c>ATYP 0x03</c>) without local DNS leakage.</summary>
+    /// <returns><c>true</c> when the SOCKS5 client sends <c>ATYP 0x03</c> for <c>check.torproject.org</c>.</returns>
     static async Task<bool> VerifySocks5DomainHandshakeAsync()
     {
         using var socksListener = new TcpListener(IPAddress.Loopback, 0);
@@ -198,14 +206,15 @@ internal static class ControlCases
             {
                 using TcpClient client = await socksListener.AcceptTcpClientAsync();
                 using NetworkStream stream = client.GetStream();
-                byte[] greeting = new byte[16];
-                int bytesRead = await stream.ReadAsync(greeting.AsMemory(0, 3));
-                if (bytesRead < 3 || greeting[0] != 0x05)
+                byte[] greeting = new byte[3];
+                await stream.ReadExactlyAsync(greeting);
+                if (greeting[0] != 0x05)
                 {
                     return (AddressType: (byte)0, Host: string.Empty);
                 }
 
-                await stream.WriteAsync(new byte[] { 0x05, 0x00 });
+                byte[] methodReply = [0x05, 0x00];
+                await stream.WriteAsync(methodReply);
                 byte[] header = new byte[5];
                 await stream.ReadExactlyAsync(header);
                 byte addressType = header[3];
@@ -230,6 +239,10 @@ internal static class ControlCases
                string.Equals(host, "check.torproject.org", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Verifies that <see cref="TorControlClient.ConnectAsync"/> recovers when Tor rotates <c>control_auth_cookie</c> mid-handshake.</summary>
+    /// <param name="folder">Temporary folder holding the rotating cookie file.</param>
+    /// <param name="dropConnectionWithoutReply">Whether the mock server drops the first socket immediately instead of sending <c>515</c>.</param>
+    /// <returns><c>true</c> when the retry authenticates with the fresh cookie and completes subsequent commands.</returns>
     static async Task<bool> VerifyCookieRotationAuthRetryAsync(string folder, bool dropConnectionWithoutReply)
     {
         string cookieFileName = dropConnectionWithoutReply ? "retry_drop_cookie" : "retry_515_cookie";
@@ -296,22 +309,80 @@ internal static class ControlCases
         return serverSucceeded && established;
     }
 
+    /// <summary>Verifies that an expired <see cref="TorControlClient.CommandTimeout"/> closes a wedged socket instead of leaking pending replies.</summary>
+    /// <param name="folder">Temporary folder holding the synthetic cookie file.</param>
+    /// <returns><c>true</c> when the stalled command faults with <see cref="TimeoutException"/> and marks the client disconnected.</returns>
+    static async Task<bool> VerifyCommandTimeoutClosesStalledConnectionAsync(string folder)
+    {
+        string cookiePath = Path.Combine(folder, "stalled_cookie");
+        await File.WriteAllBytesAsync(cookiePath, new byte[CookieLengthBytes]);
+
+        using var stalledListener = new TcpListener(IPAddress.Loopback, 0);
+        stalledListener.Start();
+        int port = ((IPEndPoint)stalledListener.LocalEndpoint).Port;
+        using var releaseStalledServer = new CancellationTokenSource();
+
+        Task serverTask = Task.Run(async () =>
+        {
+            using TcpClient client = await stalledListener.AcceptTcpClientAsync(releaseStalledServer.Token);
+            await using NetworkStream stream = client.GetStream();
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            await using var writer = new StreamWriter(stream, Encoding.ASCII) { AutoFlush = true, NewLine = "\r\n" };
+
+            _ = await reader.ReadLineAsync(releaseStalledServer.Token);
+            await writer.WriteLineAsync("250 OK");
+            _ = await reader.ReadLineAsync(releaseStalledServer.Token);
+            await writer.WriteLineAsync("250 OK");
+            _ = await reader.ReadLineAsync(releaseStalledServer.Token);
+            await Task.Delay(TimeSpan.FromSeconds(HandshakeTimeoutSeconds), releaseStalledServer.Token);
+        });
+
+        TimeSpan savedTimeout = TorControlClient.CommandTimeout;
+        TorControlClient.CommandTimeout = TimeSpan.FromMilliseconds(250);
+        try
+        {
+            await using var client = new TorControlClient();
+            await client.ConnectAsync(port, cookiePath, CancellationToken.None);
+            bool timedOut = false;
+            try
+            {
+                _ = await client.SendAsync("GETINFO status/circuit-established", CancellationToken.None);
+            }
+            catch (TimeoutException)
+            {
+                timedOut = true;
+            }
+
+            return timedOut && !client.IsConnected;
+        }
+        finally
+        {
+            TorControlClient.CommandTimeout = savedTimeout;
+            await releaseStalledServer.CancelAsync();
+            stalledListener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    /// <summary>Records a passing or failing assertion result to standard output.</summary>
+    /// <param name="name">Assertion description.</param>
+    /// <param name="passed">Whether the assertion condition held.</param>
     static void Check(string name, bool passed)
     {
         if (passed)
         {
-            Say($"PASS  {name}");
+            Console.WriteLine($"PASS  {name}");
             return;
         }
 
         Fail(name);
     }
 
+    /// <summary>Increments <see cref="Failures"/> and prints a failure line to standard output.</summary>
+    /// <param name="name">Failed assertion description.</param>
     static void Fail(string name)
     {
         Failures++;
-        Say($"FAIL  {name}");
+        Console.WriteLine($"FAIL  {name}");
     }
-
-    static void Say(string line) => Console.WriteLine(line);
 }

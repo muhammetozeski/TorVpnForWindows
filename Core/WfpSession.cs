@@ -71,6 +71,8 @@ internal sealed unsafe class WfpSession : IDisposable
     readonly Guid SubLayerKey = Guid.NewGuid();
     FwpmEngineClose0SafeHandle? EngineHandle;
 
+    /// <summary>Initializes an unopened session wrapper carrying <paramref name="displayName"/>.</summary>
+    /// <param name="displayName">Display label attached to the WFP session, sublayer, and filters.</param>
     WfpSession(string displayName) => DisplayName = displayName;
 
     /// <summary>
@@ -334,11 +336,7 @@ internal sealed unsafe class WfpSession : IDisposable
     {
         FwpmEngineClose0SafeHandle? engineHandle = Interlocked.Exchange(ref EngineHandle, null);
         engineHandle?.Dispose();
-        GC.SuppressFinalize(this);
     }
-
-    /// <summary>Releases the dynamic WFP engine handle if <see cref="Dispose"/> was not called.</summary>
-    ~WfpSession() => Dispose();
 
     #endregion
 
@@ -347,8 +345,11 @@ internal sealed unsafe class WfpSession : IDisposable
     /// <summary>Immutable wrapper around a single generated <see cref="FWPM_FILTER_CONDITION0"/> value.</summary>
     public readonly struct Condition
     {
+        /// <summary>Underlying CsWin32 WFP filter condition structure.</summary>
         internal readonly FWPM_FILTER_CONDITION0 Native;
 
+        /// <summary>Wraps a populated native <see cref="FWPM_FILTER_CONDITION0"/> value.</summary>
+        /// <param name="native">Native WFP condition value.</param>
         internal Condition(FWPM_FILTER_CONDITION0 native) => Native = native;
     }
 
@@ -460,6 +461,11 @@ internal sealed unsafe class WfpSession : IDisposable
         {
             get
             {
+                if (NativeBuffer is null)
+                {
+                    throw new ObjectDisposedException(nameof(AddressV6));
+                }
+
                 var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_BYTE_ARRAY16_TYPE };
                 value.Anonymous.byteArray16 = NativeBuffer;
                 return new Condition(new FWPM_FILTER_CONDITION0
@@ -491,6 +497,8 @@ internal sealed unsafe class WfpSession : IDisposable
         const bool IsLogEnabled = true;
         FWP_BYTE_BLOB* Blob;
 
+        /// <summary>Takes ownership of a native WFP application-ID byte blob allocated by Windows.</summary>
+        /// <param name="blob">Native <see cref="FWP_BYTE_BLOB"/> pointer to free on disposal.</param>
         AppId(FWP_BYTE_BLOB* blob) => Blob = blob;
 
         /// <summary>Builds a WFP application identifier for an existing executable file.</summary>
@@ -518,6 +526,11 @@ internal sealed unsafe class WfpSession : IDisposable
         {
             get
             {
+                if (Blob is null)
+                {
+                    throw new ObjectDisposedException(nameof(AppId));
+                }
+
                 var value = new FWP_CONDITION_VALUE0 { type = FWP_DATA_TYPE.FWP_BYTE_BLOB_TYPE };
                 value.Anonymous.byteBlob = Blob;
                 return new Condition(new FWPM_FILTER_CONDITION0
@@ -545,6 +558,11 @@ internal sealed unsafe class WfpSession : IDisposable
 
     #region Internal Engine Setup
 
+    /// <summary>Adds IPv4 and IPv6 TCP/UDP port 443 permit filters for <paramref name="appId"/> across <paramref name="resolverAddresses"/>.</summary>
+    /// <param name="appId">WFP application identifier receiving encrypted DNS permits.</param>
+    /// <param name="resolverAddresses">Numeric IPv4/IPv6 DoH resolver literals.</param>
+    /// <param name="weight">Sublayer weight for the installed permit filters.</param>
+    /// <param name="subjectLabel">Short diagnostic label included in filter descriptions.</param>
     void PermitEncryptedDnsResolversCore(
         AppId appId,
         IEnumerable<string> resolverAddresses,
@@ -585,6 +603,8 @@ internal sealed unsafe class WfpSession : IDisposable
         }
     }
 
+    /// <summary>Opens the dynamic WFP engine handle with bounded transaction retries on transient lock contention.</summary>
+    /// <param name="description">Human-readable description attached to the WFP dynamic session.</param>
     void OpenEngine(string description)
     {
         uint timeoutMilliseconds = (uint)Math.Clamp(
@@ -617,6 +637,11 @@ internal sealed unsafe class WfpSession : IDisposable
                 if (result != (uint)WIN32_ERROR.NO_ERROR)
                 {
                     engineHandle.Dispose();
+                    if (result == (uint)WIN32_ERROR.ERROR_ACCESS_DENIED)
+                    {
+                        throw new UnauthorizedAccessException($"FwpmEngineOpen0 failed with 0x{result:X8}.");
+                    }
+
                     throw new InvalidOperationException($"FwpmEngineOpen0 failed with 0x{result:X8}.");
                 }
 
@@ -626,6 +651,8 @@ internal sealed unsafe class WfpSession : IDisposable
         }, static error => error is InvalidOperationException);
     }
 
+    /// <summary>Installs this session's dedicated maximum-weight WFP sublayer.</summary>
+    /// <param name="description">Human-readable description attached to the WFP sublayer.</param>
     void AddSubLayer(string description)
     {
         FwpmEngineClose0SafeHandle engineHandle = EngineHandle

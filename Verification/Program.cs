@@ -62,6 +62,8 @@ internal static class Program
         }
     }
 
+    /// <summary>Verifies multi-profile creation, case-insensitive uniqueness, read-only Default protection, atomic save failure rollback, and legacy migration.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
     static void Profiles(string folder)
     {
         string file = Path.Combine(folder, "settings.json");
@@ -189,7 +191,23 @@ internal static class Program
             "Switching between deserialized profiles with identical CustomBridges emits no false Connection reconnect");
     }
 
+    /// <summary>Verifies <see cref="ShowInUIAttribute"/> reflection discovery, sparse JSON persistence, unit clamping, and profile isolation.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
     static void SparseAndAdvancedSettings(string folder)
+    {
+        try
+        {
+            SparseAndAdvancedSettingsCore(folder);
+        }
+        finally
+        {
+            ShowInUIRegistry.Apply(AdvancedSettings.Empty);
+        }
+    }
+
+    /// <summary>Executes the body of <see cref="SparseAndAdvancedSettings"/> while global <see cref="ShowInUIRegistry"/> restoration is guaranteed by the caller.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
+    static void SparseAndAdvancedSettingsCore(string folder)
     {
         IReadOnlyList<ShowInUIEntry> entries = ShowInUIRegistry.Entries;
         Check(entries.Count >= 65, $"[ShowInUI] reflection discovers all {entries.Count} central settings across classes");
@@ -214,10 +232,12 @@ internal static class Program
             sectionTypes.Length >= 10 && sectionTypes.Any(static type => type == typeof(VpnService)),
             $"[ShowInUISection] attributes decorate {sectionTypes.Length} configuration-owning classes including VpnService");
 
-        using (Stream englishStream = typeof(App).Assembly.GetManifestResourceStream(AppConstants.EnglishLanguageResourceName)!)
+        using (Stream englishStream = OpenRequiredResource(AppConstants.EnglishLanguageResourceName))
         {
             XDocument englishDocument = XDocument.Load(englishStream);
-            HashSet<string> englishNames = englishDocument.Root!.Elements("s")
+            XElement englishRoot = englishDocument.Root
+                ?? throw new InvalidOperationException("Embedded lang.en.xml has no root element.");
+            HashSet<string> englishNames = englishRoot.Elements("s")
                 .Select(static element => element.Attribute("name")?.Value ?? string.Empty)
                 .ToHashSet(StringComparer.Ordinal);
             Check(
@@ -253,11 +273,11 @@ internal static class Program
             Check(!profileSettings.TryGetProperty("KillSwitch", out _), "Restoring a preference to its compiled default deletes it from settings.json");
         }
 
-        ShowInUIEntry settleEntry = ShowInUIRegistry.Find("NetworkWatcher.SettleTime")!;
-        ShowInUIEntry asyncDelayEntry = ShowInUIRegistry.Find("Resilience.AsyncRetryDelay")!;
-        ShowInUIEntry cacheLifeEntry = ShowInUIRegistry.Find("BridgeProvider.CacheLifetime")!;
-        ShowInUIEntry backoffEntry = ShowInUIRegistry.Find("VpnService.RetryBackoffSeconds")!;
-        ShowInUIEntry tunIpv4Entry = ShowInUIRegistry.Find("SingBoxConfigBuilder.TunIpv4")!;
+        ShowInUIEntry settleEntry = RequireEntry("NetworkWatcher.SettleTime");
+        ShowInUIEntry asyncDelayEntry = RequireEntry("Resilience.AsyncRetryDelay");
+        ShowInUIEntry cacheLifeEntry = RequireEntry("BridgeProvider.CacheLifetime");
+        ShowInUIEntry backoffEntry = RequireEntry("VpnService.RetryBackoffSeconds");
+        ShowInUIEntry tunIpv4Entry = RequireEntry("SingBoxConfigBuilder.TunIpv4");
 
         SettingsEffect observedEffect = SettingsEffect.None;
         settings.Changed += currentEffect => observedEffect = currentEffect;
@@ -338,17 +358,34 @@ internal static class Program
                 "ResetAllAdvanced restores every live static field and omits the Advanced block from settings.json");
         }
 
-        ShowInUIEntry attemptTimeoutEntry = ShowInUIRegistry.Find("Resilience.DefaultAttemptTimeout")!;
+        ShowInUIEntry attemptTimeoutEntry = RequireEntry("Resilience.DefaultAttemptTimeout");
         var clampedMinTimeout = (TimeSpan)attemptTimeoutEntry.NormalizeObject(TimeSpan.FromSeconds(-5));
         using JsonDocument hugeJson = JsonDocument.Parse("1e100");
         bool parsedHuge = attemptTimeoutEntry.TryDeserializeJson(hugeJson.RootElement, out object clampedMaxTimeout);
+        using JsonDocument hugeDaysJson = JsonDocument.Parse("1e100");
+        bool parsedHugeDays = cacheLifeEntry.TryDeserializeJson(hugeDaysJson.RootElement, out object clampedMaxDays);
         Check(
             clampedMinTimeout >= TimeSpan.FromSeconds(1) &&
-            parsedHuge && (TimeSpan)clampedMaxTimeout <= TimeSpan.FromDays(365),
-            "[ShowInUI] out-of-range TimeSpan normalization honours Attribute.Min/Max without overflow or TimeSpan.Zero");
+            parsedHuge && (TimeSpan)clampedMaxTimeout <= TimeSpan.FromDays(365) &&
+            parsedHugeDays && (TimeSpan)clampedMaxDays == TimeSpan.FromDays(90),
+            "[ShowInUI] out-of-range TimeSpan normalization honours Attribute.Min/Max across seconds and days without overflow");
     }
 
+    /// <summary>Verifies TR/EN key and placeholder parity, live <see cref="VpnNotice"/> translation, and <see cref="UiTheme"/> XAML single-source-of-truth invariants.</summary>
     static void LocalizationAndThemeContracts()
+    {
+        try
+        {
+            LocalizationAndThemeContractsCore();
+        }
+        finally
+        {
+            LocManager.Apply(LocManager.SystemLanguage);
+        }
+    }
+
+    /// <summary>Executes the body of <see cref="LocalizationAndThemeContracts"/> while <see cref="LocManager"/> restoration is guaranteed by the caller.</summary>
+    static void LocalizationAndThemeContractsCore()
     {
         // 1. Verify 100% key and format-placeholder parity between Strings.cs and embedded lang.en.xml.
         FieldInfo[] stringFields = typeof(Strings).GetFields(BindingFlags.Public | BindingFlags.Static)
@@ -356,17 +393,21 @@ internal static class Program
             .ToArray();
         Dictionary<string, string> turkishDefaults = stringFields.ToDictionary(
             static field => field.Name,
-            static field => (string)field.GetValue(null)!,
+            static field => field.GetValue(null) as string ?? string.Empty,
             StringComparer.Ordinal);
 
-        using Stream englishStream = typeof(App).Assembly.GetManifestResourceStream(AppConstants.EnglishLanguageResourceName)!;
+        using Stream englishStream = OpenRequiredResource(AppConstants.EnglishLanguageResourceName);
         XDocument englishDocument = XDocument.Load(englishStream);
-        Dictionary<string, string> englishEntries = englishDocument.Root!.Elements("s")
-            .Where(static element => element.Attribute("name")?.Value is { Length: > 0 })
-            .ToDictionary(
-                static element => element.Attribute("name")!.Value,
-                static element => element.Value,
-                StringComparer.Ordinal);
+        XElement englishRoot = englishDocument.Root
+            ?? throw new InvalidOperationException("Embedded lang.en.xml has no root element.");
+        Dictionary<string, string> englishEntries = [];
+        foreach (XElement element in englishRoot.Elements("s"))
+        {
+            if (element.Attribute("name")?.Value is { Length: > 0 } keyName)
+            {
+                englishEntries[keyName] = element.Value;
+            }
+        }
 
         string[] missingInEnglish = turkishDefaults.Keys.Where(key => !englishEntries.ContainsKey(key)).ToArray();
         string[] extraInEnglish = englishEntries.Keys.Where(key => !turkishDefaults.ContainsKey(key)).ToArray();
@@ -409,26 +450,42 @@ internal static class Program
             technicalInEnglish.Contains("(connected)", StringComparison.Ordinal),
             "VpnNotice re-translates immediately on live TR/EN language switches while keeping FormatTechnical neutral English");
 
-        // 3. Verify UiTheme dictionary publishing and App.xaml resource key parity.
-        var resources = new ResourceDictionary();
-        UiTheme.ApplyTo(resources);
+        // 3. Verify ThemeResourceDictionary publishes UiTheme as the sole color/brush source and no XAML file contains hex/literal colors.
+        var resources = new ThemeResourceDictionary();
         Check(
-            UiTheme.PaletteColors.Keys.All(resources.Contains) &&
-            UiTheme.PaletteBrushes.Keys.All(resources.Contains) &&
-            UiTheme.PaletteBrushes.Values.All(static brush => brush.IsFrozen),
-            $"UiTheme publishes all {UiTheme.PaletteColors.Count} colors and {UiTheme.PaletteBrushes.Count} frozen brushes");
+            UiTheme.PaletteColors.All(pair => resources.Contains(pair.Key) && Equals(resources[pair.Key], pair.Value)) &&
+            UiTheme.PaletteBrushes.All(pair => resources.Contains(pair.Key) && ReferenceEquals(resources[pair.Key], pair.Value)) &&
+            UiTheme.PaletteBrushes.Values.All(static brush => brush.IsFrozen) &&
+            UiTheme.AccentSoftTintColor.R == UiTheme.AccentColor.R &&
+            UiTheme.ModifiedRowTintColor.G == UiTheme.AccentColor.G &&
+            UiTheme.ModifiedRowBorderColor.B == UiTheme.AccentColor.B,
+            $"ThemeResourceDictionary publishes all {UiTheme.PaletteColors.Count} colors and {UiTheme.PaletteBrushes.Count} frozen UiTheme brushes with AccentColor-derived tints");
 
         string? appXamlPath = FindRepoFile("App.xaml");
         if (appXamlPath is not null)
         {
+            string repoRoot = Path.GetDirectoryName(appXamlPath)
+                ?? throw new InvalidOperationException("Repository root directory unavailable.");
+            string[] xamlFiles = Directory.GetFiles(repoRoot, "*.xaml", SearchOption.AllDirectories)
+                .Where(static path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
+                                      !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
             string appXamlText = File.ReadAllText(appXamlPath);
-            bool allThemeKeysDeclared = UiTheme.PaletteColors.Keys
-                .Concat(UiTheme.PaletteBrushes.Keys)
-                .All(key => appXamlText.Contains($"x:Key=\"{key}\"", StringComparison.Ordinal));
-            Check(allThemeKeysDeclared, "App.xaml declares every color and brush resource key owned by UiTheme");
+            bool usesThemeDictionary = appXamlText.Contains("<ui:ThemeResourceDictionary", StringComparison.Ordinal);
+            bool allXamlClean = xamlFiles.All(static path =>
+            {
+                string content = File.ReadAllText(path);
+                return !Regex.IsMatch(content, @"#[0-9A-Fa-f]{6,8}\b") &&
+                       !Regex.IsMatch(content, @"\b(Foreground|Background|BorderBrush|Stroke|Fill|Color)=""(White|Black)""");
+            });
+            Check(
+                usesThemeDictionary && allXamlClean,
+                $"All {xamlFiles.Length} XAML files resolve every color and brush exclusively through UiTheme/ThemeResourceDictionary");
         }
     }
 
+    /// <summary>Verifies <c>torrc</c> and <c>sing-box</c> configuration generation, <c>.onion</c> route precedence, and dynamic conflict-free TUN subnet selection.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
     static void Routing(string folder)
     {
         var endpoints = new SessionEndpoints(9250, 9253, 9251);
@@ -475,7 +532,8 @@ internal static class Program
                 selfDropRule.GetProperty("action").GetString() == "reject" &&
                 selfDropRule.GetProperty("method").GetString() == "drop" &&
                 selfDropRule.GetProperty("process_path_regex").EnumerateArray()
-                    .Any(static item => Regex.IsMatch(@"C:\Tools\sing-box.exe", item.GetString()!, RegexOptions.CultureInvariant)),
+                    .Any(static item => item.GetString() is string pattern &&
+                                        Regex.IsMatch(@"C:\Tools\sing-box.exe", pattern, RegexOptions.CultureInvariant)),
                 $"{mode}: first route rule drops any self-routed sing-box.exe packet entering tun-in");
             int multicastDropIndex = Array.FindIndex(routeRules, static rule =>
                 rule.GetProperty("action").GetString() == "reject" &&
@@ -489,7 +547,8 @@ internal static class Program
             Check(
                 !routeRules.Where(static rule => rule.TryGetProperty("outbound", out JsonElement outbound) && outbound.GetString() == "direct-out" && rule.TryGetProperty("process_path_regex", out _))
                     .SelectMany(static rule => rule.GetProperty("process_path_regex").EnumerateArray())
-                    .Any(static item => Regex.IsMatch(@"C:\Tools\sing-box.exe", item.GetString()!, RegexOptions.CultureInvariant)),
+                    .Any(static item => item.GetString() is string pattern &&
+                                        Regex.IsMatch(@"C:\Tools\sing-box.exe", pattern, RegexOptions.CultureInvariant)),
                 $"{mode}: sing-box.exe never matches a direct-out route rule");
             Check(
                 routeRules.Any(static rule => rule.GetProperty("action").GetString() == "reject" &&
@@ -562,23 +621,32 @@ internal static class Program
                 !NetworkPolicy.PathPatterns(policy.InfrastructurePaths).Any(static pattern => Regex.IsMatch(@"C:\Untrusted\tor.exe", pattern)),
                 $"{mode}: a copied tor.exe name grants no permission");
 
+            int onionRouteIndex = Array.FindIndex(routeRules, static rule =>
+                rule.TryGetProperty("outbound", out JsonElement outbound) && outbound.GetString() == "tor-out" &&
+                rule.TryGetProperty("ip_cidr", out JsonElement cidrs) &&
+                cidrs.EnumerateArray().Select(static cidr => cidr.GetString()).SequenceEqual(["198.18.0.0/15"]));
+            int firstUserDirectOutIndex = Array.FindIndex(routeRules, static rule =>
+                rule.TryGetProperty("outbound", out JsonElement outbound) && outbound.GetString() == "direct-out" &&
+                rule.TryGetProperty("process_path_regex", out JsonElement regexes) &&
+                regexes.EnumerateArray().Any(static item => item.GetString() is string pattern &&
+                    Regex.IsMatch(@"C:\Programs\direct.exe", pattern, RegexOptions.CultureInvariant)));
+            Check(
+                onionRouteIndex >= 0 && (firstUserDirectOutIndex < 0 || onionRouteIndex < firstUserDirectOutIndex),
+                $"{mode}: .onion virtual CIDR route precedes user direct-out process rules so .onion addresses never leak directly");
+
             if (singBoxExe is not null)
             {
-                foreach ((string variantName, string variantJson) in new[] { ("linklocal6", json), ("ipv4only", ipv4OnlyJson), ("dualstack", dualStackJson) })
+                (string VariantName, string VariantJson)[] variants =
+                [
+                    ("linklocal6", json),
+                    ("ipv4only", ipv4OnlyJson),
+                    ("dualstack", dualStackJson)
+                ];
+                foreach ((string variantName, string variantJson) in variants)
                 {
                     string configPath = Path.Combine(folder, $"sing-box-{mode}-{variantName}.json");
                     File.WriteAllText(configPath, variantJson);
-                    using Process process = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = singBoxExe,
-                        ArgumentList = { "check", "-c", configPath },
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardError = true
-                    })!;
-                    string errorOutput = process.StandardError.ReadToEnd();
-                    process.WaitForExit(10000);
-                    Check(process.ExitCode == 0, $"{mode} ({variantName}): sing-box check accepted generated configuration ({errorOutput.Trim()})");
+                    VerifySingBoxConfig(singBoxExe, configPath, $"{mode} ({variantName}): sing-box check accepted generated configuration");
                 }
             }
         }
@@ -733,20 +801,11 @@ internal static class Program
                 interfaceNameOverride: "TorVPN2");
             string relocatedPath = Path.Combine(folder, "sing-box-relocated.json");
             File.WriteAllText(relocatedPath, relocatedJson);
-            using Process process = Process.Start(new ProcessStartInfo
-            {
-                FileName = singBoxExe,
-                ArgumentList = { "check", "-c", relocatedPath },
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardError = true
-            })!;
-            string errorOutput = process.StandardError.ReadToEnd();
-            process.WaitForExit(10000);
-            Check(process.ExitCode == 0, $"sing-box check accepts relocated TUN subnet + fallback adapter configuration ({errorOutput.Trim()})");
+            VerifySingBoxConfig(singBoxExe, relocatedPath, "sing-box check accepts relocated TUN subnet + fallback adapter configuration");
         }
     }
 
+    /// <summary>Verifies bridge line parsing, DoH wireformat parsing and validation, conditional fallback plans, and hostname filtering.</summary>
     static void Bridges()
     {
         // Shared TorBridgeLine parser, directive stripping, and transport classification contracts:
@@ -936,10 +995,18 @@ internal static class Program
 
         byte[] servfailPacket = (byte[])response.Clone();
         servfailPacket[3] = 0x82;
+        byte[] queryEchoPacket = (byte[])response.Clone();
+        queryEchoPacket[2] = 0x01;
+        byte[] truncatedFlagPacket = (byte[])response.Clone();
+        truncatedFlagPacket[2] = 0x83;
+        byte[] truncatedPayloadPacket = response[..^2];
         Check(
             EncryptedDns.ParseWireAnswerRecordsWithRcode(response).Rcode == 0 &&
-            EncryptedDns.ParseWireAnswerRecordsWithRcode(servfailPacket).Rcode == 2,
-            "DNS wireformat parser distinguishes authoritative NOERROR (0) from SERVFAIL (2) so resolver fallback continues");
+            EncryptedDns.ParseWireAnswerRecordsWithRcode(servfailPacket).Rcode == 2 &&
+            EncryptedDns.ParseWireAnswerRecordsWithRcode(queryEchoPacket).Rcode == -1 &&
+            EncryptedDns.ParseWireAnswerRecordsWithRcode(truncatedFlagPacket).Rcode == -1 &&
+            EncryptedDns.ParseWireAnswerRecordsWithRcode(truncatedPayloadPacket).Rcode == -1,
+            "DNS wireformat parser distinguishes NOERROR/SERVFAIL and rejects QR=0 query echoes, TC=1 truncation, and truncated RDATA");
 
         var prefixedCustom = new SettingsValues
         {
@@ -1077,6 +1144,8 @@ internal static class Program
             "BridgeNameResolver blocks unresolved single-label hostnames from leaking to corporate DNS/LLMNR and parses bare/IPv6 STUN endpoints");
     }
 
+    /// <summary>Locates <c>sing-box.exe</c> either alongside the executable or inside the repository's <c>AppData\Tools</c> tree.</summary>
+    /// <returns>Full path to <c>sing-box.exe</c>, or <c>null</c> when unavailable.</returns>
     static string? FindRepoSingBox()
     {
         if (File.Exists(AppPaths.BundledSingBoxExe))
@@ -1087,9 +1156,13 @@ internal static class Program
         return FindRepoFile(Path.Combine("AppData", "Tools", "sing-box", "sing-box.exe"));
     }
 
+    /// <summary>Walks parent directories from the executable and working directories to find <paramref name="relativePath"/>.</summary>
+    /// <param name="relativePath">Repository-relative file path.</param>
+    /// <returns>Resolved full path when found; otherwise <c>null</c>.</returns>
     static string? FindRepoFile(string relativePath)
     {
-        foreach (string start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
+        string[] searchRoots = [AppContext.BaseDirectory, Environment.CurrentDirectory];
+        foreach (string start in searchRoots)
         {
             for (DirectoryInfo? directory = new(start); directory is not null; directory = directory.Parent)
             {
@@ -1104,6 +1177,79 @@ internal static class Program
         return null;
     }
 
+    /// <summary>Validates a generated <c>sing-box</c> JSON configuration file by invoking <c>sing-box check -c</c> with a bounded timeout.</summary>
+    /// <param name="singBoxExe">Path to <c>sing-box.exe</c>.</param>
+    /// <param name="configPath">Generated configuration JSON path.</param>
+    /// <param name="description">Assertion label reported on pass or failure.</param>
+    static void VerifySingBoxConfig(string singBoxExe, string configPath, string description)
+    {
+        using Process process = Process.Start(new ProcessStartInfo
+        {
+            FileName = singBoxExe,
+            ArgumentList = { "check", "-c", configPath },
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true
+        }) ?? throw new InvalidOperationException($"Failed to start {singBoxExe}.");
+        string errorOutput = process.StandardError.ReadToEnd();
+        if (!process.WaitForExit(10000))
+        {
+            process.Kill(entireProcessTree: true);
+            throw new TimeoutException($"sing-box check timed out for {configPath}.");
+        }
+
+        Check(process.ExitCode == 0, $"{description} ({errorOutput.Trim()})");
+    }
+
+    /// <summary>Opens a required embedded manifest resource from the main application assembly.</summary>
+    /// <param name="resourceName">Logical embedded resource name.</param>
+    /// <returns>Readable resource stream.</returns>
+    static Stream OpenRequiredResource(string resourceName) =>
+        typeof(App).Assembly.GetManifestResourceStream(resourceName)
+        ?? throw new InvalidOperationException($"Missing required manifest resource: {resourceName}");
+
+    /// <summary>Looks up a required <see cref="ShowInUIEntry"/> by key or throws if absent.</summary>
+    /// <param name="key">Expected <c>TypeName.MemberName</c> setting key.</param>
+    /// <returns>Matching <see cref="ShowInUIEntry"/>.</returns>
+    static ShowInUIEntry RequireEntry(string key) =>
+        ShowInUIRegistry.Find(key)
+        ?? throw new InvalidOperationException($"Missing expected [ShowInUI] entry: {key}");
+
+    /// <summary>Canonicalizes <paramref name="path"/> and throws if resolution returns <c>null</c>.</summary>
+    /// <param name="path">Target filesystem path.</param>
+    /// <returns>Canonicalized filesystem path.</returns>
+    static string RequireCanonicalPath(string path) =>
+        ExecutablePaths.Canonicalize(path)
+        ?? throw new InvalidOperationException($"Could not canonicalize path: {path}");
+
+    /// <summary>Creates or opens a writable subkey under <paramref name="parent"/>, throwing if Windows returns <c>null</c>.</summary>
+    /// <param name="parent">Parent registry key.</param>
+    /// <param name="subKeyPath">Relative subkey path.</param>
+    /// <returns>Writable <see cref="RegistryKey"/> handle.</returns>
+    static RegistryKey RequireCreatedSubKey(RegistryKey parent, string subKeyPath) =>
+        parent.CreateSubKey(subKeyPath, writable: true)
+        ?? throw new InvalidOperationException($"Could not create registry subkey: {subKeyPath}");
+
+    /// <summary>Opens an existing read-only subkey under <paramref name="parent"/>, throwing if missing.</summary>
+    /// <param name="parent">Parent registry key.</param>
+    /// <param name="subKeyPath">Relative subkey path.</param>
+    /// <returns>Opened <see cref="RegistryKey"/> handle.</returns>
+    static RegistryKey RequireOpenedSubKey(RegistryKey parent, string subKeyPath) =>
+        parent.OpenSubKey(subKeyPath)
+        ?? throw new InvalidOperationException($"Expected registry subkey was missing: {subKeyPath}");
+
+    /// <summary>Reads a <c>DWORD</c> value from <paramref name="key"/> and throws if missing or non-integer.</summary>
+    /// <param name="key">Opened registry key.</param>
+    /// <param name="valueName">Registry value name.</param>
+    /// <returns>Integer value stored at <paramref name="valueName"/>.</returns>
+    static int RequireIntRegistryValue(RegistryKey key, string valueName) =>
+        key.GetValue(valueName) is int intValue
+            ? intValue
+            : throw new InvalidOperationException($"Missing or non-DWORD registry value: {valueName}");
+
+    /// <summary>Throws <see cref="InvalidOperationException"/> when <paramref name="condition"/> is <c>false</c>; otherwise logs <c>PASS</c>.</summary>
+    /// <param name="condition">Evaluated contract condition.</param>
+    /// <param name="message">Contract description.</param>
     static void Check(bool condition, string message)
     {
         if (!condition)
@@ -1114,6 +1260,8 @@ internal static class Program
         Console.WriteLine($"PASS {message}");
     }
 
+    /// <summary>Verifies <c>PATH</c> precedence, shim/faulty rejection, symlink/Scoop/MSIX path canonicalization, shell shortcuts, and state icons.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
     static void Paths(string folder)
     {
         string originalPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
@@ -1175,7 +1323,7 @@ internal static class Program
                 "Program-list normalization prefers a sibling current link over a versioned directory");
             string staleVersionExecutable = Path.Combine(scoopApp, "1.0.0", "bin", "tool.exe");
             Check(
-                ProgramListRules.SpellingsOf([staleVersionExecutable]).Contains(ExecutablePaths.Canonicalize(versionExecutable)!, StringComparer.OrdinalIgnoreCase),
+                ProgramListRules.SpellingsOf([staleVersionExecutable]).Contains(RequireCanonicalPath(versionExecutable), StringComparer.OrdinalIgnoreCase),
                 "Stale versioned package entry resolves through sibling current link after upgrade");
 
             string windowsApps = Path.Combine(folder, "WindowsApps");
@@ -1190,13 +1338,24 @@ internal static class Program
             string msixOldEntry = Path.Combine(windowsApps, "Vendor.App_4.0.1.65535_x64__2vrhnee42bhxm", "app", "App.exe");
             IReadOnlyList<string> msixResolved = ProgramListRules.SpellingsOf([msixOldEntry]);
             Check(
-                msixResolved.Contains(ExecutablePaths.Canonicalize(msixNewExecutable)!, StringComparer.OrdinalIgnoreCase) &&
-                !msixResolved.Contains(ExecutablePaths.Canonicalize(msixDecoyExecutable)!, StringComparer.OrdinalIgnoreCase),
+                msixResolved.Contains(RequireCanonicalPath(msixNewExecutable), StringComparer.OrdinalIgnoreCase) &&
+                !msixResolved.Contains(RequireCanonicalPath(msixDecoyExecutable), StringComparer.OrdinalIgnoreCase),
                 "Upgraded WindowsApps MSIX package resolves only within the exact publisher identity");
 
+            string currentExecutable = Environment.ProcessPath
+                ?? throw new InvalidOperationException("Current executable path is unavailable.");
             string shortcut = Path.Combine(folder, "typed.lnk");
-            WindowChromeHelper.CreateShortcut(shortcut, Environment.ProcessPath!, "--profile \"Work\"");
+            WindowChromeHelper.CreateShortcut(shortcut, currentExecutable, "--profile \"Work\"");
             Check(new FileInfo(shortcut).Length > 0, "Typed shell interface creates a real shortcut");
+
+            var permitBinaries = new Binaries(
+                new(helper, BinarySource.Bundled, null),
+                new(spacedTransport, BinarySource.Bundled, null),
+                new(fallback, BinarySource.Bundled, null));
+            IReadOnlyList<string> killSwitchPermits = KillSwitchGuard.BuildPermitList(permitBinaries, [currentExecutable]);
+            Check(
+                !killSwitchPermits.Any(path => ExecutablePaths.SameFile(path, currentExecutable)),
+                "KillSwitchGuard.BuildPermitList excludes the host executable even when present in bypass candidates");
 
             string veryLongWin32 = @"C:\" + string.Join(@"\", Enumerable.Repeat("LongDirectorySegmentName12345", 10)) + @"\App.exe";
             string extendedLong = @"\\?\" + veryLongWin32;
@@ -1228,20 +1387,22 @@ internal static class Program
         }
     }
 
+    /// <summary>Verifies <see cref="WindowsConnectivityGuard"/> baseline persistence, crash-recovery restoration, and shared-subkey value preservation in an isolated <c>HKCU</c> hive.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
     static void ConnectivityGuard(string folder)
     {
         string subKeyName = @"Software\TorVpnForWindowsVerification\" + Guid.NewGuid().ToString("N");
         string stateFile = Path.Combine(folder, "connectivity-guard.json");
-        using RegistryKey root = Registry.CurrentUser.CreateSubKey(subKeyName, writable: true)!;
+        using RegistryKey root = RequireCreatedSubKey(Registry.CurrentUser, subKeyName);
         try
         {
-            using (RegistryKey nla = root.CreateSubKey(@"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet", writable: true)!)
+            using (RegistryKey nla = RequireCreatedSubKey(root, @"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet"))
             {
                 nla.SetValue("EnableActiveProbing", 1, RegistryValueKind.DWord);
                 nla.SetValue("WebTimeout", 35, RegistryValueKind.DWord);
             }
 
-            using (RegistryKey wlan = root.CreateSubKey(@"SOFTWARE\Microsoft\Wlansvc", writable: true)!)
+            using (RegistryKey wlan = RequireCreatedSubKey(root, @"SOFTWARE\Microsoft\Wlansvc"))
             {
                 wlan.SetValue("ExistingUnrelatedSetting", 42, RegistryValueKind.DWord);
             }
@@ -1250,36 +1411,36 @@ internal static class Program
             Check(crashedRun.Engage() && crashedRun.Engage(), "Connectivity guard engages idempotently");
             Check(File.Exists(stateFile), "Connectivity guard persists baseline before applying overrides");
 
-            using (RegistryKey nla = root.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet")!)
+            using (RegistryKey nla = RequireOpenedSubKey(root, @"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet"))
             {
-                Check((int)nla.GetValue("EnableActiveProbing")! == 0, "NCSI EnableActiveProbing is suppressed while engaged");
+                Check(RequireIntRegistryValue(nla, "EnableActiveProbing") == 0, "NCSI EnableActiveProbing is suppressed while engaged");
             }
 
-            using (RegistryKey ncsi = root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator")!)
+            using (RegistryKey ncsi = RequireOpenedSubKey(root, @"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator"))
             {
-                Check((int)ncsi.GetValue("NoActiveProbe")! == 1, "NCSI NoActiveProbe policy is set while engaged");
+                Check(RequireIntRegistryValue(ncsi, "NoActiveProbe") == 1, "NCSI NoActiveProbe policy is set while engaged");
             }
 
-            using (RegistryKey wcmLocal = root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\Local")!)
+            using (RegistryKey wcmLocal = RequireOpenedSubKey(root, @"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\Local"))
             {
                 Check(
-                    (int)wcmLocal.GetValue("fMinimizeConnections")! == 0 &&
-                    (int)wcmLocal.GetValue("fSoftDisconnectConnections")! == 0,
+                    RequireIntRegistryValue(wcmLocal, "fMinimizeConnections") == 0 &&
+                    RequireIntRegistryValue(wcmLocal, "fSoftDisconnectConnections") == 0,
                     "WcmSvc Local soft-disconnect and connection-minimization overrides are set");
             }
 
-            using (RegistryKey wcmGroupPolicy = root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\GroupPolicy")!)
+            using (RegistryKey wcmGroupPolicy = RequireOpenedSubKey(root, @"SOFTWARE\Policies\Microsoft\Windows\WcmSvc\GroupPolicy"))
             {
-                Check((int)wcmGroupPolicy.GetValue("fMinimizeConnections")! == 0, "WcmSvc GroupPolicy connection-minimization override is set");
+                Check(RequireIntRegistryValue(wcmGroupPolicy, "fMinimizeConnections") == 0, "WcmSvc GroupPolicy connection-minimization override is set");
             }
 
-            using (RegistryKey wlan = root.OpenSubKey(@"SOFTWARE\Microsoft\Wlansvc")!)
+            using (RegistryKey wlan = RequireOpenedSubKey(root, @"SOFTWARE\Microsoft\Wlansvc"))
             {
                 Check(
-                    (int)wlan.GetValue("NoDisableEnableForLimitDetection")! == 1 &&
-                    (int)wlan.GetValue("NoDisconnectForLimitDetection")! == 1 &&
-                    (int)wlan.GetValue("NoWdiRoamForLimitDetection")! == 1 &&
-                    (int)wlan.GetValue("DisableDisconnectOnCapabilityNotAchieved")! == 1,
+                    RequireIntRegistryValue(wlan, "NoDisableEnableForLimitDetection") == 1 &&
+                    RequireIntRegistryValue(wlan, "NoDisconnectForLimitDetection") == 1 &&
+                    RequireIntRegistryValue(wlan, "NoWdiRoamForLimitDetection") == 1 &&
+                    RequireIntRegistryValue(wlan, "DisableDisconnectOnCapabilityNotAchieved") == 1,
                     "WlanSvc limit-detection overrides are set");
             }
 
@@ -1290,10 +1451,10 @@ internal static class Program
             }
 
             Check(!File.Exists(stateFile), "Releasing connectivity guard removes state file");
-            using (RegistryKey nla = root.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet")!)
+            using (RegistryKey nla = RequireOpenedSubKey(root, @"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet"))
             {
                 Check(
-                    (int)nla.GetValue("EnableActiveProbing")! == 1 && (int)nla.GetValue("WebTimeout")! == 35,
+                    RequireIntRegistryValue(nla, "EnableActiveProbing") == 1 && RequireIntRegistryValue(nla, "WebTimeout") == 35,
                     "Original NCSI registry values are restored after crash recovery and release");
             }
 
@@ -1302,11 +1463,11 @@ internal static class Program
                 root.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator") is null,
                 "Empty policy subkeys created solely by the guard are removed on release");
 
-            using (RegistryKey wlan = root.OpenSubKey(@"SOFTWARE\Microsoft\Wlansvc")!)
+            using (RegistryKey wlan = RequireOpenedSubKey(root, @"SOFTWARE\Microsoft\Wlansvc"))
             {
                 Check(
                     wlan.GetValue("NoDisableEnableForLimitDetection") is null &&
-                    (int)wlan.GetValue("ExistingUnrelatedSetting")! == 42,
+                    RequireIntRegistryValue(wlan, "ExistingUnrelatedSetting") == 42,
                     "Guard values are removed while unrelated settings in shared subkeys remain intact");
             }
         }

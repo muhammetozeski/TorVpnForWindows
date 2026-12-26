@@ -11,37 +11,48 @@ public static class ProgramIcons
 {
     const bool IsLogEnabled = true;
     static readonly Dictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
+    static readonly Lock Gate = new();
 
     /// <summary>
     /// Returns the shell icon for <paramref name="executablePath"/>, or <c>null</c> when the file is missing
-    /// or carries no icon. Must be called on the UI thread.
+    /// or carries no icon.
     /// </summary>
     /// <param name="executablePath">Full filesystem path to the executable.</param>
     /// <returns>Frozen <see cref="ImageSource"/> if available; otherwise <c>null</c>.</returns>
     public static ImageSource? For(string executablePath)
     {
-        if (Cache.TryGetValue(executablePath, out ImageSource? cached))
+        if (string.IsNullOrWhiteSpace(executablePath))
         {
-            return cached;
+            return null;
+        }
+
+        lock (Gate)
+        {
+            if (Cache.TryGetValue(executablePath, out ImageSource? cached))
+            {
+                return cached;
+            }
+        }
+
+        if (!File.Exists(executablePath))
+        {
+            return null;
         }
 
         ImageSource? image = null;
 
         try
         {
-            if (File.Exists(executablePath))
-            {
-                using DrawingIcon? icon = DrawingIcon.ExtractAssociatedIcon(executablePath);
+            using DrawingIcon? icon = DrawingIcon.ExtractAssociatedIcon(executablePath);
 
-                if (icon is not null)
-                {
-                    BitmapSource source = Imaging.CreateBitmapSourceFromHIcon(
-                        icon.Handle,
-                        Int32Rect.Empty,
-                        BitmapSizeOptions.FromEmptyOptions());
-                    source.Freeze();
-                    image = source;
-                }
+            if (icon is not null)
+            {
+                BitmapSource source = Imaging.CreateBitmapSourceFromHIcon(
+                    icon.Handle,
+                    Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                source.Freeze();
+                image = source;
             }
         }
         catch (Exception exception)
@@ -49,7 +60,11 @@ public static class ProgramIcons
             Log($"Could not read the icon of {executablePath}: {exception.GetType().Name}", isRun: IsLogEnabled);
         }
 
-        Cache[executablePath] = image;
+        lock (Gate)
+        {
+            Cache[executablePath] = image;
+        }
+
         return image;
     }
 }

@@ -25,7 +25,7 @@ internal static class Strings
     public static string ListResetMode = "Liste seçimini kapalıya sıfırla; programları koru";
     // ---- window ----
     public static string AppTitle = AppConstants.DisplayName;
-    public static string ErrorStartupFailed = "Uygulama başlatılamadı. Ayrıntılar log dosyasına kaydedildi.";
+    public static string ErrorStartupFailed = "Uygulama başlatılamadı. Ayrıntılar günlük dosyasına kaydedildi.";
     public static string ErrorActionFailed = "İşlem tamamlanamadı. Ayrıntılar günlükte; mevcut ayarlar korundu.";
     public static string ErrorSettingsCorrupt = "Ayar dosyası okunamadı ve değiştirilmeden bırakıldı; uygulama geçici kurtarma ayarlarıyla açıldı.";
     public static string AppSubtitle = "Tüm trafik Tor üzerinden";
@@ -108,7 +108,7 @@ internal static class Strings
 
     // ---- settings: exit country ----
     public static string SettingExitCountry = "Çıkış ülkesi";
-    public static string ExitCountryAny = "Farketmez";
+    public static string ExitCountryAny = "Fark etmez";
     public static string SettingExitCountryHint =
         "Tor yalnızca bu ülkedeki çıkış rölelerini kullanır. Az röle bulunan bir ülke seçmek bağlanmayı yavaşlatır, hatta engelleyebilir.";
 
@@ -281,7 +281,7 @@ internal static class Strings
     public static string AdvBridgeProviderCacheLifetime = "İndirilen köprü önbelleği geçerlilik süresi";
     public static string AdvBridgeProviderDirectPlanTimeout = "Doğrudan Tor bağlantı adım süresi";
     public static string AdvBridgeProviderRefreshConnectTimeout = "Köprü listesi yenileme bağlantı zaman aşımı";
-    public static string AdvBridgeProviderRefreshRequestTimeout = "Köprü listesi yenileme toplam zaman aşımı";
+    public static string AdvBridgeProviderRefreshRequestTimeout = "Köprü listesi yenileme istek zaman aşımı";
 
     public static string AdvBridgeNameResolverMaxConcurrentLookups = "Eşzamanlı şifreli köprü DNS sorgu sınırı";
 
@@ -311,7 +311,7 @@ internal static class Strings
     public static string AdvWfpSessionTransactionTimeout = "WFP güvenlik duvarı işlem zaman aşımı";
 
     public static string AdvExitIpCheckerConnectTimeout = "Çıkış IP kontrolü bağlantı zaman aşımı";
-    public static string AdvExitIpCheckerRequestTimeout = "Çıkış IP kontrolü toplam zaman aşımı";
+    public static string AdvExitIpCheckerRequestTimeout = "Çıkış IP kontrolü istek zaman aşımı";
 
     public static string AdvChildProcessGracefulStopTimeout = "Alt süreç nazik kapanış beklemesi";
     public static string AdvChildProcessKillAttemptTimeout = "Alt süreç zorla sonlandırma deneme süresi";

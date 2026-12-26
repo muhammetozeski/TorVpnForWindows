@@ -63,14 +63,14 @@ public static class UiTheme
     /// <summary>Deep accent color.</summary>
     public static readonly Color AccentDeepColor = Color.FromArgb(0xFF, 0x6D, 0x28, 0xD9);
 
-    /// <summary>Translucent accent pill fill color.</summary>
-    public static readonly Color AccentSoftTintColor = Color.FromArgb(0x22, 0x8B, 0x5C, 0xF6);
+    /// <summary>Translucent accent pill fill color derived from <see cref="AccentColor"/>.</summary>
+    public static readonly Color AccentSoftTintColor = Color.FromArgb(0x22, AccentColor.R, AccentColor.G, AccentColor.B);
 
-    /// <summary>Translucent accent highlight fill for modified advanced-setting rows.</summary>
-    public static readonly Color ModifiedRowTintColor = Color.FromArgb(0x1E, 0x8B, 0x5C, 0xF6);
+    /// <summary>Translucent accent highlight fill for modified advanced-setting rows derived from <see cref="AccentColor"/>.</summary>
+    public static readonly Color ModifiedRowTintColor = Color.FromArgb(0x1E, AccentColor.R, AccentColor.G, AccentColor.B);
 
-    /// <summary>Translucent accent border for modified advanced-setting rows.</summary>
-    public static readonly Color ModifiedRowBorderColor = Color.FromArgb(0x66, 0x8B, 0x5C, 0xF6);
+    /// <summary>Translucent accent border for modified advanced-setting rows derived from <see cref="AccentColor"/>.</summary>
+    public static readonly Color ModifiedRowBorderColor = Color.FromArgb(0x66, AccentColor.R, AccentColor.G, AccentColor.B);
 
     /// <summary>Connected / healthy status indicator color.</summary>
     public static readonly Color SuccessColor = Color.FromArgb(0xFF, 0x3F, 0xB9, 0x50);
@@ -101,6 +101,12 @@ public static class UiTheme
 
     /// <summary>Log line foreground color for <c>sing-box</c> process output.</summary>
     public static readonly Color LogSingBoxColor = Color.FromArgb(0xFF, 0x6F, 0xBF, 0x8B);
+
+    /// <summary>High-contrast foreground and stroke color rendered over accent surfaces and dark toast backdrops.</summary>
+    public static readonly Color ContrastTextColor = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+
+    /// <summary>Drop-shadow color rendered behind floating dropdown popups.</summary>
+    public static readonly Color PopupShadowColor = Color.FromArgb(0xFF, 0x00, 0x00, 0x00);
 
     /// <summary>Frozen brush for <see cref="BackgroundColor"/>.</summary>
     public static readonly SolidColorBrush BackgroundBrush = Freeze(BackgroundColor);
@@ -189,7 +195,13 @@ public static class UiTheme
     /// <summary>Frozen brush for <see cref="LogSingBoxColor"/>.</summary>
     public static readonly SolidColorBrush LogSingBoxBrush = Freeze(LogSingBoxColor);
 
-    /// <summary>Map of all color resource keys synchronized with <c>App.xaml</c>.</summary>
+    /// <summary>Frozen brush for <see cref="ContrastTextColor"/>.</summary>
+    public static readonly SolidColorBrush ContrastTextBrush = Freeze(ContrastTextColor);
+
+    /// <summary>Frozen brush for <see cref="PopupShadowColor"/>.</summary>
+    public static readonly SolidColorBrush PopupShadowBrush = Freeze(PopupShadowColor);
+
+    /// <summary>Map of all theme color resource keys published to WPF resource dictionaries.</summary>
     public static readonly IReadOnlyDictionary<string, Color> PaletteColors = new Dictionary<string, Color>(StringComparer.Ordinal)
     {
         [nameof(BackgroundColor)] = BackgroundColor,
@@ -220,10 +232,12 @@ public static class UiTheme
         [nameof(ToastBackdropColor)] = ToastBackdropColor,
         [nameof(LogAppColor)] = LogAppColor,
         [nameof(LogTorColor)] = LogTorColor,
-        [nameof(LogSingBoxColor)] = LogSingBoxColor
+        [nameof(LogSingBoxColor)] = LogSingBoxColor,
+        [nameof(ContrastTextColor)] = ContrastTextColor,
+        [nameof(PopupShadowColor)] = PopupShadowColor
     };
 
-    /// <summary>Map of all frozen brush resource keys synchronized with <c>App.xaml</c>.</summary>
+    /// <summary>Map of all frozen theme brush resource keys published to WPF resource dictionaries.</summary>
     public static readonly IReadOnlyDictionary<string, SolidColorBrush> PaletteBrushes = new Dictionary<string, SolidColorBrush>(StringComparer.Ordinal)
     {
         [nameof(BackgroundBrush)] = BackgroundBrush,
@@ -254,7 +268,9 @@ public static class UiTheme
         [nameof(ToastBackdropBrush)] = ToastBackdropBrush,
         [nameof(LogAppBrush)] = LogAppBrush,
         [nameof(LogTorBrush)] = LogTorBrush,
-        [nameof(LogSingBoxBrush)] = LogSingBoxBrush
+        [nameof(LogSingBoxBrush)] = LogSingBoxBrush,
+        [nameof(ContrastTextBrush)] = ContrastTextBrush,
+        [nameof(PopupShadowBrush)] = PopupShadowBrush
     };
 
     /// <summary>Publishes every color and frozen brush from <see cref="UiTheme"/> into <paramref name="resources"/>.</summary>
@@ -272,10 +288,23 @@ public static class UiTheme
         }
     }
 
+    /// <summary>Creates an immutable thread-safe <see cref="SolidColorBrush"/> for <paramref name="color"/>.</summary>
+    /// <param name="color">Source ARGB color.</param>
+    /// <returns>Frozen <see cref="SolidColorBrush"/> instance.</returns>
     static SolidColorBrush Freeze(Color color)
     {
         var brush = new SolidColorBrush(color);
         brush.Freeze();
         return brush;
     }
+}
+
+/// <summary>
+/// WPF <see cref="ResourceDictionary"/> merged at the top of <c>App.xaml</c> so every XAML
+/// <c>StaticResource</c> style resolves directly from <see cref="UiTheme"/> with zero hex duplication.
+/// </summary>
+public sealed class ThemeResourceDictionary : ResourceDictionary
+{
+    /// <summary>Populates this dictionary with every color and frozen brush defined in <see cref="UiTheme"/>.</summary>
+    public ThemeResourceDictionary() => UiTheme.ApplyTo(this);
 }

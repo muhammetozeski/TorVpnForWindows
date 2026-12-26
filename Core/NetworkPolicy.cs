@@ -37,6 +37,12 @@ public sealed class NetworkPolicy
     /// <summary>Executable spellings pinned exclusively to Tor (populated in tunnel whitelist mode, otherwise <c>null</c>).</summary>
     public readonly IReadOnlyList<string>? TunnelOnlyPaths;
 
+    /// <summary>Whether non-listed applications route through Tor by default.</summary>
+    public readonly bool DefaultUsesTor;
+
+    /// <summary>Exact executable paths permitted by <see cref="KillSwitchGuard"/> outside the TUN adapter.</summary>
+    public readonly IReadOnlyList<string> PermittedPaths;
+
     /// <summary>Captures the active program-list policy against the session's verified helper executables.</summary>
     /// <param name="settings">Effective profile network preferences.</param>
     /// <param name="binaries">Resolved helper binaries and discovered descendant images.</param>
@@ -55,19 +61,14 @@ public sealed class NetworkPolicy
             ProgramListRules.SpellingsOf(settings.TunnelLists.ActiveEntries), binaries).ToArray();
         DirectPaths = TunnelMode == ProgramListMode.Blacklist ? TunnelPaths : [];
         TunnelOnlyPaths = TunnelMode == ProgramListMode.Whitelist ? TunnelPaths : null;
+        DefaultUsesTor = TunnelMode != ProgramListMode.Whitelist;
+        PermittedPaths = InfrastructurePaths.Concat(DirectPaths).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
         Log(
             $"NetworkPolicy built; internetMode={InternetMode}; tunnelMode={TunnelMode}; " +
             $"infrastructure={InfrastructurePaths.Count}; direct={DirectPaths.Count}; tunnelOnly={TunnelOnlyPaths?.Count ?? 0}",
             isRun: IsLogEnabled);
     }
-
-    /// <summary>Whether non-listed applications route through Tor by default.</summary>
-    public bool DefaultUsesTor => TunnelMode != ProgramListMode.Whitelist;
-
-    /// <summary>Exact executable paths permitted by <see cref="KillSwitchGuard"/> outside the TUN adapter.</summary>
-    public IReadOnlyList<string> PermittedPaths => InfrastructurePaths.Concat(DirectPaths)
-        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
     /// <summary>Converts exact executable paths into anchored case-insensitive Go regexes accepted by <c>sing-box</c>.</summary>
     /// <param name="paths">Selected executable paths.</param>

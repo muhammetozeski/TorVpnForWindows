@@ -36,7 +36,6 @@ public partial class BridgeFallbacksCard : UserControl
     int PublishEpoch;
 
     Border? DraggedRow;
-    int DraggedIndex = -1;
     Point DragOriginInPanel;
     bool IsDragging;
     List<BridgeFallbackStep>? StepsBeforeDrag;
@@ -106,6 +105,7 @@ public partial class BridgeFallbacksCard : UserControl
     /// <summary>Reapplies localized labels, tooltips, and rendered rows after a language switch.</summary>
     public void ApplyStrings()
     {
+        CancelActiveDrag();
         HintText.Text = Strings.BridgeFallbackHint;
         AddStepButton.Content = Strings.BridgeFallbackAddStep;
         ResetButton.ToolTip = Strings.SettingReset;
@@ -132,6 +132,7 @@ public partial class BridgeFallbacksCard : UserControl
 
     #region Rendering and Row Construction
 
+    /// <summary>Rebuilds the card header, primary timeout box, terminal-action dropdown, and draggable step rows.</summary>
     void Render()
     {
         RenderedOnce = true;
@@ -179,6 +180,11 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Constructs one draggable fallback step row with mode selector, timeout box, enable switch, and remove button.</summary>
+    /// <param name="index">Zero-based index of <paramref name="step"/> in <see cref="Steps"/>.</param>
+    /// <param name="step">Fallback step model to render.</param>
+    /// <param name="rank">One-based active execution rank, or <c>0</c> when disabled or missing custom lines.</param>
+    /// <returns>Configured row <see cref="Border"/>.</returns>
     Border BuildStepRow(int index, BridgeFallbackStep step, int rank)
     {
         var row = new Border
@@ -380,6 +386,7 @@ public partial class BridgeFallbacksCard : UserControl
 
     #region Editing and Drag Reordering
 
+    /// <summary>Invokes every registered step timeout commit callback to flush uncommitted text edits.</summary>
     void FlushAllStepTimeouts()
     {
         if (UpdatingControls || !IsEnabled)
@@ -393,11 +400,11 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Aborts any in-progress mouse drag operation and releases mouse capture cleanly.</summary>
     void CancelActiveDrag()
     {
         Border? row = DraggedRow;
         DraggedRow = null;
-        DraggedIndex = -1;
         IsDragging = false;
         StepsBeforeDrag = null;
         if (row is { IsMouseCaptured: true })
@@ -406,8 +413,14 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Commits the primary bridge timeout when focus leaves <c>PrimaryTimeoutBox</c>.</summary>
+    /// <param name="sender">Primary timeout text box.</param>
+    /// <param name="arguments">Lost-focus event arguments.</param>
     void OnPrimaryTimeoutLostFocus(object sender, RoutedEventArgs arguments) => CommitPrimaryTimeout();
 
+    /// <summary>Commits the primary bridge timeout when Enter is pressed in <c>PrimaryTimeoutBox</c>.</summary>
+    /// <param name="sender">Primary timeout text box.</param>
+    /// <param name="arguments">Key-down event arguments.</param>
     void OnPrimaryTimeoutKeyDown(object sender, KeyEventArgs arguments)
     {
         if (arguments.Key == Key.Enter)
@@ -417,6 +430,7 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Parses, clamps, and publishes any modified value in <c>PrimaryTimeoutBox</c>.</summary>
     void CommitPrimaryTimeout()
     {
         if (UpdatingControls || !IsEnabled)
@@ -440,6 +454,9 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Appends a new fallback step choosing the first unused supported bridge mode.</summary>
+    /// <param name="sender">Clicked Add Step button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnAddStepClick(object sender, RoutedEventArgs arguments)
     {
         if (UpdatingControls || !IsEnabled || Steps.Count >= BridgeFallbackRule.MaxSteps)
@@ -461,6 +478,9 @@ public partial class BridgeFallbacksCard : UserControl
         Publish();
     }
 
+    /// <summary>Publishes a newly selected terminal fallback end-action.</summary>
+    /// <param name="sender">End-action dropdown control.</param>
+    /// <param name="arguments">Selection-changed event arguments.</param>
     void OnEndActionChanged(object sender, SelectionChangedEventArgs arguments)
     {
         if (UpdatingControls || !IsEnabled || EndActionCombo.SelectedItem is not SelectionOption<BridgeFallbackEndAction> picked)
@@ -476,6 +496,9 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Resets the active primary bridge mode's fallback chain to its compiled defaults.</summary>
+    /// <param name="sender">Clicked reset button.</param>
+    /// <param name="arguments">Click routed event arguments.</param>
     void OnResetClick(object sender, RoutedEventArgs arguments)
     {
         if (UpdatingControls || !IsEnabled)
@@ -492,15 +515,17 @@ public partial class BridgeFallbacksCard : UserControl
         Publish();
     }
 
+    /// <summary>Begins tracking a potential vertical drag reorder when the user presses on a row's non-interactive chrome.</summary>
+    /// <param name="sender">Pressed step row border.</param>
+    /// <param name="arguments">Mouse button down event arguments.</param>
     void OnRowMouseLeftButtonDown(object sender, MouseButtonEventArgs arguments)
     {
-        if (!IsEnabled || sender is not Border { Tag: int index } row || IsInteractiveChild(arguments.OriginalSource as DependencyObject, row))
+        if (!IsEnabled || sender is not Border { Tag: int } row || IsInteractiveChild(arguments.OriginalSource as DependencyObject, row))
         {
             return;
         }
 
         DraggedRow = row;
-        DraggedIndex = index;
         DragOriginInPanel = arguments.GetPosition(RowsPanel);
         IsDragging = false;
         StepsBeforeDrag = [.. Steps];
@@ -508,6 +533,9 @@ public partial class BridgeFallbacksCard : UserControl
         arguments.Handled = true;
     }
 
+    /// <summary>Translates the dragged step row vertically and swaps neighboring steps once past <see cref="DragSwapThresholdRatio"/>.</summary>
+    /// <param name="sender">Dragged step row border.</param>
+    /// <param name="arguments">Mouse move event arguments.</param>
     void OnRowMouseMove(object sender, MouseEventArgs arguments)
     {
         if (DraggedRow is null || !ReferenceEquals(sender, DraggedRow) || arguments.LeftButton != MouseButtonState.Pressed)
@@ -577,6 +605,9 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Completes and commits an active drag reorder when the left mouse button is released.</summary>
+    /// <param name="sender">Released step row border.</param>
+    /// <param name="arguments">Mouse button up event arguments.</param>
     void OnRowMouseLeftButtonUp(object sender, MouseButtonEventArgs arguments)
     {
         if (DraggedRow is not null && ReferenceEquals(sender, DraggedRow))
@@ -586,6 +617,9 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Completes an active drag reorder if Windows revokes mouse capture mid-gesture.</summary>
+    /// <param name="sender">Step row losing mouse capture.</param>
+    /// <param name="arguments">Mouse event arguments.</param>
     void OnRowLostMouseCapture(object sender, MouseEventArgs arguments)
     {
         if (DraggedRow is not null && ReferenceEquals(sender, DraggedRow))
@@ -594,6 +628,8 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Releases drag state, re-renders clean row visuals, and publishes the new step order if changed.</summary>
+    /// <param name="commit">Whether to publish reordered steps to <see cref="FallbacksChanged"/>.</param>
     void FinishDrag(bool commit)
     {
         Border? row = DraggedRow;
@@ -601,7 +637,6 @@ public partial class BridgeFallbacksCard : UserControl
         List<BridgeFallbackStep>? before = StepsBeforeDrag;
 
         DraggedRow = null;
-        DraggedIndex = -1;
         IsDragging = false;
         StepsBeforeDrag = null;
 
@@ -623,15 +658,20 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Swaps two entries in <see cref="Steps"/> during drag reordering.</summary>
+    /// <param name="first">First step index.</param>
+    /// <param name="second">Second step index.</param>
     void SwapStepIndices(int first, int second)
     {
         if (first >= 0 && first < Steps.Count && second >= 0 && second < Steps.Count && first != second)
         {
             (Steps[first], Steps[second]) = (Steps[second], Steps[first]);
-            DraggedIndex = second;
         }
     }
 
+    /// <summary>Moves a rendered row element inside <c>RowsPanel.Children</c> from <paramref name="fromIndex"/> to <paramref name="toIndex"/>.</summary>
+    /// <param name="fromIndex">Current child index.</param>
+    /// <param name="toIndex">Target child index.</param>
     void MoveVisualChild(int fromIndex, int toIndex)
     {
         UIElement element = RowsPanel.Children[fromIndex];
@@ -639,6 +679,7 @@ public partial class BridgeFallbacksCard : UserControl
         RowsPanel.Children.Insert(toIndex, element);
     }
 
+    /// <summary>Updates row <see cref="FrameworkElement.Tag"/> indices and 1-based active step rank badges in place during drag.</summary>
     void RefreshRowIndicesAndBadges()
     {
         int rank = 0;
@@ -666,6 +707,10 @@ public partial class BridgeFallbacksCard : UserControl
         }
     }
 
+    /// <summary>Checks whether <paramref name="source"/> lies inside a button, text box, or combo box within <paramref name="rowRoot"/>.</summary>
+    /// <param name="source">Hit-tested visual or logical descendant.</param>
+    /// <param name="rowRoot">Containing step row root border.</param>
+    /// <returns><c>true</c> when the click targeted an interactive child control rather than the drag surface.</returns>
     static bool IsInteractiveChild(DependencyObject? source, DependencyObject rowRoot)
     {
         while (source is not null && !ReferenceEquals(source, rowRoot))
@@ -683,6 +728,7 @@ public partial class BridgeFallbacksCard : UserControl
         return false;
     }
 
+    /// <summary>Normalizes the edited rule for <see cref="PrimaryMode"/> and raises <see cref="FallbacksChanged"/>.</summary>
     void Publish()
     {
         PublishEpoch++;

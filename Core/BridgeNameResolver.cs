@@ -71,19 +71,6 @@ public static class BridgeNameResolver
     }
 
     /// <summary>
-    /// Resolves bridge hostnames over HTTPS and writes usable mappings into the hosts file,
-    /// returning the number of distinct resolved hostnames.
-    /// </summary>
-    /// <param name="bridgeLines">Candidate bridge lines for the session.</param>
-    /// <param name="cancellationToken">Cancellation token aborting active lookups.</param>
-    /// <returns>Count of distinct hostnames mapped into the hosts file.</returns>
-    public static async Task<int> PrepareAsync(IReadOnlyList<string> bridgeLines, CancellationToken cancellationToken)
-    {
-        (_, int resolvedCount) = await PrepareFilteredAsync(bridgeLines, cancellationToken).ConfigureAwait(false);
-        return resolvedCount;
-    }
-
-    /// <summary>
     /// Resolves bridge hostnames over HTTPS, strips dead optional fronts/STUN servers or unresolvable
     /// lines without plaintext fallback, and writes required mappings into <see cref="HostsFile"/>.
     /// </summary>
@@ -295,8 +282,7 @@ public static class BridgeNameResolver
                         return false;
                     }
 
-                    AtomicFile.ClearReadOnlyIfPresent(HostsFile);
-                    File.WriteAllLines(HostsFile, kept, new UTF8Encoding(false));
+                    WriteHostsLines(kept);
                     return true;
                 }, AtomicFile.IsSharingOrAccessCollision);
 
@@ -312,6 +298,9 @@ public static class BridgeNameResolver
         }
     }
 
+    /// <summary>Replaces any existing managed block in <see cref="HostsFile"/> with <paramref name="entries"/>.</summary>
+    /// <param name="entries">Resolved hostname-to-IP pairs to write.</param>
+    /// <returns><c>true</c> when the hosts file was updated; otherwise <c>false</c>.</returns>
     static bool Write(IReadOnlyList<(string Name, IPAddress Address)> entries)
     {
         lock (HostsGate)
@@ -337,9 +326,7 @@ public static class BridgeNameResolver
                     }
 
                     lines.Add(BlockEnd);
-
-                    AtomicFile.ClearReadOnlyIfPresent(HostsFile);
-                    File.WriteAllLines(HostsFile, lines, new UTF8Encoding(false));
+                    WriteHostsLines(lines);
                     return true;
                 }, AtomicFile.IsSharingOrAccessCollision);
             }
@@ -351,6 +338,28 @@ public static class BridgeNameResolver
         }
     }
 
+    /// <summary>Writes <paramref name="lines"/> to <see cref="HostsFile"/> atomically, falling back to in-place write only if endpoint protection blocks rename-replace.</summary>
+    /// <param name="lines">Complete hosts file lines to persist.</param>
+    static void WriteHostsLines(IReadOnlyList<string> lines)
+    {
+        string content = lines.Count == 0
+            ? string.Empty
+            : string.Join(Environment.NewLine, lines) + Environment.NewLine;
+
+        try
+        {
+            AtomicFile.WriteAllText(HostsFile, content);
+        }
+        catch (Exception exception) when (AtomicFile.IsSharingOrAccessCollision(exception))
+        {
+            AtomicFile.ClearReadOnlyIfPresent(HostsFile);
+            File.WriteAllLines(HostsFile, lines, new UTF8Encoding(false));
+        }
+    }
+
+    /// <summary>Checks whether <paramref name="line"/> marks the start of a current or legacy managed hosts block.</summary>
+    /// <param name="line">Single hosts file line.</param>
+    /// <returns><c>true</c> when <paramref name="line"/> matches a managed opening marker.</returns>
     static bool IsManagedBlockStart(string line)
     {
         string trimmed = line.TrimStart();
@@ -358,6 +367,9 @@ public static class BridgeNameResolver
                trimmed.StartsWith(LegacyBlockStartPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Checks whether <paramref name="line"/> marks the end of a current or legacy managed hosts block.</summary>
+    /// <param name="line">Single hosts file line.</param>
+    /// <returns><c>true</c> when <paramref name="line"/> matches the managed closing marker.</returns>
     static bool IsManagedBlockEnd(string line)
     {
         string trimmed = line.TrimStart();
@@ -365,6 +377,10 @@ public static class BridgeNameResolver
                trimmed.StartsWith(LegacyBlockEndPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Strips all current and legacy managed routing blocks from <paramref name="lines"/> while preserving user hosts entries.</summary>
+    /// <param name="lines">Original lines read from the hosts file.</param>
+    /// <param name="removed">Set to <c>true</c> when at least one managed block was stripped.</param>
+    /// <returns>Remaining user hosts lines with trailing blank lines trimmed.</returns>
     static List<string> LinesWithoutBlock(IReadOnlyList<string> lines, out bool removed)
     {
         List<string> kept = new(lines.Count);
@@ -385,6 +401,11 @@ public static class BridgeNameResolver
                     if (IsManagedBlockEnd(lines[lookahead]))
                     {
                         hasClosingMarker = true;
+                        break;
+                    }
+
+                    if (IsManagedBlockStart(lines[lookahead]))
+                    {
                         break;
                     }
                 }

@@ -5,69 +5,12 @@
              ShutdownMode="OnExplicitShutdown">
     <Application.Resources>
         <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <!-- Single source of truth: all theme colors and frozen brushes come directly from Ui/UiTheme.cs -->
+                <ui:ThemeResourceDictionary />
+            </ResourceDictionary.MergedDictionaries>
 
             <ui:LogSourceToBrushConverter x:Key="LogSourceToBrush" />
-
-            <!-- Palette synchronized with Ui/UiTheme.cs -->
-            <Color x:Key="BackgroundColor">#FF13151A</Color>
-            <Color x:Key="SurfaceColor">#FF1B1E26</Color>
-            <Color x:Key="SurfaceRaisedColor">#FF232733</Color>
-            <Color x:Key="SurfaceHoverColor">#FF2C3140</Color>
-            <Color x:Key="SurfacePressedColor">#FF373D4E</Color>
-            <Color x:Key="SwitchTrackOffColor">#FF343A49</Color>
-            <Color x:Key="ComboHighlightColor">#FF343B4C</Color>
-            <Color x:Key="InputBackgroundColor">#FF14171E</Color>
-            <Color x:Key="ProgressTrackColor">#FF262B37</Color>
-            <Color x:Key="ScrollBarThumbColor">#FF3A4152</Color>
-            <Color x:Key="ScrollBarThumbHoverColor">#FF556180</Color>
-            <Color x:Key="BorderColor">#FF2E3342</Color>
-            <Color x:Key="TextColor">#FFE7EAF2</Color>
-            <Color x:Key="MutedColor">#FF8D96AC</Color>
-            <Color x:Key="AccentColor">#FF8B5CF6</Color>
-            <Color x:Key="AccentDeepColor">#FF6D28D9</Color>
-            <Color x:Key="AccentSoftTintColor">#228B5CF6</Color>
-            <Color x:Key="ModifiedRowTintColor">#1E8B5CF6</Color>
-            <Color x:Key="ModifiedRowBorderColor">#668B5CF6</Color>
-            <Color x:Key="SuccessColor">#FF3FB950</Color>
-            <Color x:Key="DangerColor">#FFF85149</Color>
-            <Color x:Key="WarningColor">#FFD9A441</Color>
-            <Color x:Key="MapLandFillColor">#FF2B3141</Color>
-            <Color x:Key="MapLandStrokeColor">#FF3A4256</Color>
-            <Color x:Key="LogSurfaceColor">#FF101319</Color>
-            <Color x:Key="ToastBackdropColor">#CC000000</Color>
-            <Color x:Key="LogAppColor">#FFD7DCE8</Color>
-            <Color x:Key="LogTorColor">#FFB794F6</Color>
-            <Color x:Key="LogSingBoxColor">#FF6FBF8B</Color>
-
-            <SolidColorBrush x:Key="BackgroundBrush" Color="{StaticResource BackgroundColor}" />
-            <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SurfaceColor}" />
-            <SolidColorBrush x:Key="SurfaceRaisedBrush" Color="{StaticResource SurfaceRaisedColor}" />
-            <SolidColorBrush x:Key="SurfaceHoverBrush" Color="{StaticResource SurfaceHoverColor}" />
-            <SolidColorBrush x:Key="SurfacePressedBrush" Color="{StaticResource SurfacePressedColor}" />
-            <SolidColorBrush x:Key="SwitchTrackOffBrush" Color="{StaticResource SwitchTrackOffColor}" />
-            <SolidColorBrush x:Key="ComboHighlightBrush" Color="{StaticResource ComboHighlightColor}" />
-            <SolidColorBrush x:Key="InputBackgroundBrush" Color="{StaticResource InputBackgroundColor}" />
-            <SolidColorBrush x:Key="ProgressTrackBrush" Color="{StaticResource ProgressTrackColor}" />
-            <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="{StaticResource ScrollBarThumbColor}" />
-            <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="{StaticResource ScrollBarThumbHoverColor}" />
-            <SolidColorBrush x:Key="BorderBrush" Color="{StaticResource BorderColor}" />
-            <SolidColorBrush x:Key="TextBrush" Color="{StaticResource TextColor}" />
-            <SolidColorBrush x:Key="MutedBrush" Color="{StaticResource MutedColor}" />
-            <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource AccentColor}" />
-            <SolidColorBrush x:Key="AccentDeepBrush" Color="{StaticResource AccentDeepColor}" />
-            <SolidColorBrush x:Key="AccentSoftTintBrush" Color="{StaticResource AccentSoftTintColor}" />
-            <SolidColorBrush x:Key="ModifiedRowTintBrush" Color="{StaticResource ModifiedRowTintColor}" />
-            <SolidColorBrush x:Key="ModifiedRowBorderBrush" Color="{StaticResource ModifiedRowBorderColor}" />
-            <SolidColorBrush x:Key="SuccessBrush" Color="{StaticResource SuccessColor}" />
-            <SolidColorBrush x:Key="DangerBrush" Color="{StaticResource DangerColor}" />
-            <SolidColorBrush x:Key="WarningBrush" Color="{StaticResource WarningColor}" />
-            <SolidColorBrush x:Key="MapLandFillBrush" Color="{StaticResource MapLandFillColor}" />
-            <SolidColorBrush x:Key="MapLandStrokeBrush" Color="{StaticResource MapLandStrokeColor}" />
-            <SolidColorBrush x:Key="LogSurfaceBrush" Color="{StaticResource LogSurfaceColor}" />
-            <SolidColorBrush x:Key="ToastBackdropBrush" Color="{StaticResource ToastBackdropColor}" />
-            <SolidColorBrush x:Key="LogAppBrush" Color="{StaticResource LogAppColor}" />
-            <SolidColorBrush x:Key="LogTorBrush" Color="{StaticResource LogTorColor}" />
-            <SolidColorBrush x:Key="LogSingBoxBrush" Color="{StaticResource LogSingBoxColor}" />
 
             <FontFamily x:Key="UiFont">Segoe UI Variable Text, Segoe UI</FontFamily>
             <FontFamily x:Key="MonoFont">Cascadia Mono, Consolas, Courier New</FontFamily>
@@ -235,7 +178,7 @@
                                     <Setter TargetName="Track" Property="Background" Value="{StaticResource AccentBrush}" />
                                     <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right" />
                                     <Setter TargetName="Knob" Property="Margin" Value="0,0,3,0" />
-                                    <Setter TargetName="Knob" Property="Fill" Value="White" />
+                                    <Setter TargetName="Knob" Property="Fill" Value="{StaticResource ContrastTextBrush}" />
                                 </Trigger>
                                 <Trigger Property="IsEnabled" Value="False">
                                     <Setter Property="Opacity" Value="0.45" />
@@ -268,7 +211,7 @@
                                 </Trigger>
                                 <Trigger Property="IsSelected" Value="True">
                                     <Setter TargetName="Chrome" Property="Background" Value="{StaticResource AccentBrush}" />
-                                    <Setter Property="Foreground" Value="White" />
+                                    <Setter Property="Foreground" Value="{StaticResource ContrastTextBrush}" />
                                 </Trigger>
                             </ControlTemplate.Triggers>
                         </ControlTemplate>
@@ -347,7 +290,7 @@
                                             MinWidth="{TemplateBinding ActualWidth}"
                                             MaxHeight="{TemplateBinding MaxDropDownHeight}">
                                         <Border.Effect>
-                                            <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.5" Color="Black" />
+                                            <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.5" Color="{StaticResource PopupShadowColor}" />
                                         </Border.Effect>
                                         <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="0,4">
                                             <ItemsPresenter />
