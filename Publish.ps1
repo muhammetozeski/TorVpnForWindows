@@ -43,9 +43,10 @@ $variants = @(
     [pscustomobject]@{ Name='framework-dependent'; SelfContained='false'; File='TorVpnForWindows-FrameworkDependent-RequiresNET10.exe' }
 )
 $files = @()
+$artifactsRoot = Join-Path $stage 'artifacts'
 foreach ($variant in $variants) {
     $output = Join-Path $stage $variant.Name
-    dotnet publish $project -c Release -r win-x64 --self-contained $variant.SelfContained -p:PublishSingleFile=true -o $output --nologo
+    dotnet publish $project -c Release -r win-x64 --self-contained $variant.SelfContained -p:PublishSingleFile=true "-p:ArtifactsPath=$artifactsRoot" -o $output --nologo
     if ($LASTEXITCODE -ne 0) { throw "Publish failed: $($variant.Name)." }
     $finalDirectory = Join-Path $publish $variant.Name
     New-Item -ItemType Directory -Path $finalDirectory -Force | Out-Null
@@ -73,8 +74,15 @@ if (-not $SkipLocalCopy) {
     }
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     $temporary = $destination + '.update'
-    Copy-Item -LiteralPath $files[0] -Destination $temporary -Force
-    [IO.File]::Move($temporary,$destination,$true)
+    try {
+        Copy-Item -LiteralPath $files[0] -Destination $temporary -Force
+        [IO.File]::Move($temporary,$destination,$true)
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporary) {
+            Remove-Item -LiteralPath $temporary
+        }
+    }
     if ($running.Count) { Start-Process -FilePath $destination -ArgumentList '--connect' -Verb RunAs -WindowStyle Hidden }
 }
 Get-Item -LiteralPath $files | Select-Object FullName,Length

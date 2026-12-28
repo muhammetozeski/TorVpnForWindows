@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using IoPath = System.IO.Path;
 
@@ -49,6 +50,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     const int MinProbeTimeoutMs = 1000;
     const int MaxProbeTimeoutMs = 60000;
     const int StreamDrainTimeoutMs = 2000;
+    const int ArchiveCompareBufferBytes = 65536;
 
     /// <summary>Maximum time waited for a <c>PATH</c> candidate to answer a version probe.</summary>
     [ShowInUI(Min = 1, Max = 60, Order = 1)]
@@ -187,8 +189,8 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     }
 
     /// <summary>
-    /// Verifies and unpacks the embedded <c>payload.zip</c> resource into <see cref="AppPaths.Runtime"/>
-    /// whenever any required file is missing or the archive SHA-256 stamp differs.
+    /// Verifies every file under <see cref="AppPaths.Runtime"/> byte-for-byte against the signed
+    /// executable's embedded <c>payload.zip</c> resource, extracting or repairing any missing or modified file.
     /// </summary>
     public static void EnsureExtracted()
     {
@@ -205,22 +207,6 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 using Stream payload = typeof(Binaries).Assembly.GetManifestResourceStream(AppConstants.PayloadResourceName)
                     ?? throw new InvalidDataException("The application does not contain its distributed tools.");
 
-                string digest = Convert.ToHexString(SHA256.HashData(payload));
-                payload.Position = 0;
-
-                string stampPath = AppPaths.ToolsStampFile;
-                if (RequiredFilesPresent() && File.Exists(stampPath))
-                {
-                    string existingStamp = ExecuteResiliently(
-                        () => File.ReadAllText(stampPath).Trim(),
-                        AtomicFile.IsSharingOrAccessCollision);
-                    if (existingStamp == digest)
-                    {
-                        Extracted = true;
-                        return;
-                    }
-                }
-
                 ExtractEmbeddedArchive(payload, AppPaths.Runtime);
 
                 if (!RequiredFilesPresent())
@@ -228,9 +214,8 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                     throw new InvalidDataException("Embedded tools are incomplete.");
                 }
 
-                AtomicFile.WriteAllText(stampPath, digest);
                 Extracted = true;
-                Log($"Embedded tools prepared at {AppPaths.Runtime} (elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1})", isRun: IsLogEnabled);
+                Log($"Embedded tools verified at {AppPaths.Runtime} (elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1})", isRun: IsLogEnabled);
             }
             finally
             {
@@ -656,7 +641,10 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     static void ObserveFaultedTask(Task task) =>
         _ = task.ContinueWith(static faulted => _ = faulted.Exception, TaskContinuationOptions.OnlyOnFaulted);
 
-    /// <summary>Checks whether <paramref name="destination"/> already exists with identical byte length and SHA-256 content as <paramref name="entry"/>.</summary>
+    /// <summary>
+    /// Checks whether <paramref name="destination"/> already exists with identical byte length and
+    /// exact byte-for-byte content as <paramref name="entry"/>, short-circuiting on the first mismatch.
+    /// </summary>
     /// <param name="destination">On-disk target file path.</param>
     /// <param name="entry">Embedded archive entry to compare against.</param>
     /// <returns><c>true</c> when the existing file matches <paramref name="entry"/> byte-for-byte; otherwise <c>false</c>.</returns>
@@ -669,8 +657,9 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 return false;
             }
 
+            long expectedLength = entry.Length;
             var fileInfo = new FileInfo(destination);
-            if (fileInfo.Length != entry.Length)
+            if (fileInfo.Length != expectedLength)
             {
                 return false;
             }
@@ -679,16 +668,62 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                 destination,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 1,
+                FileOptions.SequentialScan);
             using Stream entryStream = entry.Open();
-            byte[] existingHash = SHA256.HashData(existingStream);
-            byte[] entryHash = SHA256.HashData(entryStream);
-            return existingHash.AsSpan().SequenceEqual(entryHash);
+
+            byte[] diskBuffer = ArrayPool<byte>.Shared.Rent(ArchiveCompareBufferBytes);
+            byte[] entryBuffer = ArrayPool<byte>.Shared.Rent(ArchiveCompareBufferBytes);
+            try
+            {
+                long remaining = expectedLength;
+                while (remaining > 0)
+                {
+                    int chunkLength = (int)Math.Min(ArchiveCompareBufferBytes, remaining);
+                    if (!ReadExactBytes(existingStream, diskBuffer.AsSpan(0, chunkLength)) ||
+                        !ReadExactBytes(entryStream, entryBuffer.AsSpan(0, chunkLength)) ||
+                        !diskBuffer.AsSpan(0, chunkLength).SequenceEqual(entryBuffer.AsSpan(0, chunkLength)))
+                    {
+                        return false;
+                    }
+
+                    remaining -= chunkLength;
+                }
+
+                return existingStream.ReadByte() == -1 && entryStream.ReadByte() == -1;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(diskBuffer);
+                ArrayPool<byte>.Shared.Return(entryBuffer);
+            }
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>Reads exactly <paramref name="destination"/>.Length bytes from <paramref name="stream"/> unless EOF is reached early.</summary>
+    /// <param name="stream">Source stream.</param>
+    /// <param name="destination">Destination byte span to fill completely.</param>
+    /// <returns><c>true</c> if <paramref name="destination"/> was filled completely; <c>false</c> on premature EOF.</returns>
+    static bool ReadExactBytes(Stream stream, Span<byte> destination)
+    {
+        int offset = 0;
+        while (offset < destination.Length)
+        {
+            int read = stream.Read(destination[offset..]);
+            if (read <= 0)
+            {
+                return false;
+            }
+
+            offset += read;
+        }
+
+        return true;
     }
 
     /// <summary>Verifies that every required bundled helper binary and GeoIP database exists on disk and is non-empty.</summary>

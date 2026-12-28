@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <strings>
   <LanguageName>English</LanguageName>
-  <Version>2.3.2</Version>
+  <Version>2.3.3</Version>
   <s name="ErrorStartupFailed">The application could not start. Details were recorded in the log file.</s>
   <s name="ErrorActionFailed">The operation could not complete. Details are in the log; existing settings were preserved.</s>
   <s name="ErrorSettingsCorrupt">The settings file could not be read and was left untouched; the application started with temporary recovery settings.</s>

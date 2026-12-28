@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tor VPN for Windows",
-  "version": "2.3.2",
+  "version": "2.3.3",
   "description": "Toggle Tunnel blacklist (VPN exception) websites with one click or open detailed filter selection in Tor VPN for Windows.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2k8Z3ExsXuop/5trhMTf3KcZ1Yk/fiKrnHT5ljimuupkK/CmSNC06DOXO6oiBrk870PW/WvuOCOs2iJHwjglCeRA/Ulq9brrj1F2I90p42Gc664A7PkRAJlF2GxSQgoDVK4dtEMIyXrhfBhfdC3QxaQ75I6GjqRY9A/51YJMgB5ptdEvl728cDjN4LPJ8ayiDVumlSLIMBD05bBBCLP5y8O6xDaFGWsbmv3bmXR03UTlgaqVGKFpHpKxrBZE68/c6DkRMt/Wc/ScraPMfUnLjod7RqIlT4cDLqcJOw5qFLSsKCBxAe50WtLrxyhSCWSOE0f0VvAAdIo/LMGYL2P4hQIDAQAB",
   "permissions": [

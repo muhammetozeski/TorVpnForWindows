@@ -2,13 +2,14 @@
 
 `AppPaths.Root` uses the executable directory (or its parent for an AppData host), not the working
 directory. `UserData` owns the only settings document, editable languages and persistent Tor state.
-`AppCache` owns logs, generated session files, shortcuts and the embedded-tools stamp. `UserCache`
+`AppCache` owns logs, generated session files and shortcuts. `UserCache`
 owns downloaded bridges and Tor's replaceable descriptor caches, including active `.new` journals.
 See the [configuration table](../README.md#configuration) for the paths.
 
 Helpers remain inside the signed host. `Binaries.EnsureExtracted` opens the archive only beneath
-`AppData/Tools`, checks each entry against that directory boundary, replaces files atomically and
-stamps the archive digest only after all required files are present and non-empty. No ProgramData extraction is
+`AppData/Tools`, checks each entry against that directory boundary, compares existing files
+byte-for-byte in streaming chunks against the signed executable's embedded archive (short-circuiting on the
+first differing byte without relying on an on-disk stamp file), and replaces missing or modified files atomically. No ProgramData extraction is
 performed. Absolute `PATH` entries take precedence unless accompanied by a package-manager `.shim`
 sidecar (which injects conflicting flags and spawns wrapper processes), missing an adjacent
 `wintun.dll` for `sing-box.exe`, or marked faulty after a runtime or TUN startup failure, in which
@@ -39,7 +40,7 @@ succeeds before a replacement value is published.
 
 `AppSettings.Save` delegates to `AtomicFile.WriteAllBytes(..., writeThrough: true)` (`FileOptions.WriteThrough`
 and `Flush(flushToDisk: true)`), which is the shared atomic persistence path across settings, bridge cache,
-session configurations, tool stamps, child-process records, connectivity-guard snapshots and editable language files;
+session configurations, child-process records, connectivity-guard snapshots and editable language files;
 no previous/broken/recovery copy is generated next to `settings.json`. The temporary file is removed after success or
 failure. Sharing violations receive bounded retries. Save failure reaches the action's boundary
 and leaves the selected in-memory value unchanged. Unreadable settings are reported by `AppSettings.Load`

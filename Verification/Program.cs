@@ -1544,6 +1544,49 @@ internal static class Program
             WindowChromeHelper.CreateShortcut(shortcut, currentExecutable, "--profile \"Work\"");
             Check(new FileInfo(shortcut).Length > 0, "Typed shell interface creates a real shortcut");
 
+            // Byte-by-byte embedded archive verification without an on-disk SHA-256 stamp file.
+            Check(
+                typeof(AppPaths).GetField("ToolsStampFile", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) is null,
+                "AppPaths exposes no on-disk ToolsStampFile (tools.sha256) bypass");
+
+            string archiveTargetDir = Path.Combine(folder, "archive-verify");
+            byte[] authenticBytes = new byte[140_000];
+            for (int i = 0; i < authenticBytes.Length; i++)
+            {
+                authenticBytes[i] = (byte)((i * 31 + 7) & 0xFF);
+            }
+
+            using var archiveBuffer = new MemoryStream();
+            using (var writerArchive = new System.IO.Compression.ZipArchive(archiveBuffer, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+            {
+                System.IO.Compression.ZipArchiveEntry entry = writerArchive.CreateEntry("sub/tool.bin");
+                using Stream entryOut = entry.Open();
+                entryOut.Write(authenticBytes);
+            }
+
+            archiveBuffer.Position = 0;
+            Binaries.ExtractEmbeddedArchive(archiveBuffer, archiveTargetDir);
+            string extractedTool = Path.Combine(archiveTargetDir, "sub", "tool.bin");
+            DateTime untouchedStamp = new(2025, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(extractedTool, untouchedStamp);
+
+            archiveBuffer.Position = 0;
+            Binaries.ExtractEmbeddedArchive(archiveBuffer, archiveTargetDir);
+            Check(
+                File.GetLastWriteTimeUtc(extractedTool) == untouchedStamp,
+                "ExtractEmbeddedArchive skips rewriting on-disk tool when streaming byte-by-byte comparison matches");
+
+            byte[] tamperedSameSize = (byte[])authenticBytes.Clone();
+            tamperedSameSize[139_999] ^= 0x5A;
+            File.WriteAllBytes(extractedTool, tamperedSameSize);
+            File.SetLastWriteTimeUtc(extractedTool, untouchedStamp);
+
+            archiveBuffer.Position = 0;
+            Binaries.ExtractEmbeddedArchive(archiveBuffer, archiveTargetDir);
+            Check(
+                File.ReadAllBytes(extractedTool).AsSpan().SequenceEqual(authenticBytes),
+                "ExtractEmbeddedArchive detects a single-byte same-length tamper via byte-by-byte comparison and restores authentic bytes");
+
             var permitBinaries = new Binaries(
                 new(helper, BinarySource.Bundled, null),
                 new(spacedTransport, BinarySource.Bundled, null),

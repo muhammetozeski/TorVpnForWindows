@@ -17,15 +17,15 @@
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
-    <OutputPath>bin\$(Configuration)\AppData\</OutputPath>
+    <OutputPath Condition="'$(ArtifactsPath)' == ''">bin\$(Configuration)\AppData\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
 
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
-    <Version>2.3.2</Version>
-    <AssemblyVersion>2.3.2.0</AssemblyVersion>
-    <FileVersion>2.3.2.0</FileVersion>
+    <Version>2.3.3</Version>
+    <AssemblyVersion>2.3.3.0</AssemblyVersion>
+    <FileVersion>2.3.3.0</FileVersion>
     <Product>Tor VPN for Windows</Product>
     <AssemblyTitle>Tor VPN for Windows</AssemblyTitle>
     <Description>Routes all Windows traffic through the Tor network using a TUN adapter.</Description>

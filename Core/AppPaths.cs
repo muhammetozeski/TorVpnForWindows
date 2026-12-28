@@ -24,7 +24,7 @@ public static class AppPaths
     /// <summary>Portable directory containing user profiles, editable language XML files, and persistent Tor state.</summary>
     public static readonly string UserData = Path.Combine(Root, "UserData");
 
-    /// <summary>Portable directory containing disposable logs, session configs, shortcuts, and tool stamps.</summary>
+    /// <summary>Portable directory containing disposable logs, session configs, and shortcuts.</summary>
     public static readonly string AppCache = Path.Combine(Root, "AppCache");
 
     /// <summary>Portable directory containing replaceable bridge caches and Tor directory consensus caches.</summary>
@@ -68,9 +68,6 @@ public static class AppPaths
 
     /// <summary>Bundled IPv6 GeoIP database passed to Tor.</summary>
     public static readonly string GeoIpV6File = Path.Combine(Runtime, "tor", "data", "geoip6");
-
-    /// <summary>SHA-256 stamp file recording the currently unpacked embedded tools archive digest.</summary>
-    public static readonly string ToolsStampFile = Path.Combine(AppCache, "tools.sha256");
 
     /// <summary>Session record tracking spawned helper process IDs and start timestamps.</summary>
     public static readonly string ChildProcessFile = Path.Combine(SessionDir, "children.json");
