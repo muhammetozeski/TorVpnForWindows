@@ -43,13 +43,17 @@ public partial class MainWindow : Window
     /// <summary>Whether the window has completed closing and detached its UI/tray resources.</summary>
     internal volatile bool IsClosed;
 
+    /// <summary>Live bounded log entries bound to the Log tab list view.</summary>
+    internal readonly ObservableCollection<LogEntry> LogEntries = [];
+
     readonly AppSettings Settings;
     readonly VpnService Vpn;
-    readonly ObservableCollection<LogEntry> LogEntries = [];
+    readonly ConcurrentQueue<LogEntry> PendingLogEntries = new();
     readonly TrayIcon Tray;
     readonly DispatcherTimer StageClockTimer;
 
     DispatcherTimer? ShortcutToastTimer;
+    int LogDrainScheduled;
     bool IsLoadingControls;
     bool IsMapReady;
     volatile bool ReallyClosing;
@@ -130,6 +134,10 @@ public partial class MainWindow : Window
         StageClockTimer.Stop();
         ShortcutToastTimer?.Stop();
         Logger.Entry -= OnLogEntry;
+        while (PendingLogEntries.TryDequeue(out _))
+        {
+        }
+
         LocManager.LanguageChanged -= ApplyStrings;
         Vpn.StatusChanged -= OnStatusChanged;
         Vpn.TrafficChanged -= OnTrafficChanged;
@@ -367,9 +375,18 @@ public partial class MainWindow : Window
     /// <param name="status">Latest immutable VPN session status snapshot.</param>
     void OnStatusChanged(VpnStatus status) => Dispatcher.BeginInvoke(() =>
     {
-        if (!IsClosed)
+        if (IsClosed)
         {
-            _ = RunSafely(() => Render(status), operationName: nameof(OnStatusChanged));
+            return;
+        }
+
+        try
+        {
+            Render(status);
+        }
+        catch (Exception exception)
+        {
+            Log("Rendering VPN status failed", exception, isRun: IsLogEnabled);
         }
     });
 
@@ -377,9 +394,18 @@ public partial class MainWindow : Window
     /// <param name="traffic">Latest Tor bandwidth counters and rates.</param>
     void OnTrafficChanged(TrafficSnapshot traffic) => Dispatcher.BeginInvoke(() =>
     {
-        if (!IsClosed)
+        if (IsClosed)
         {
-            _ = RunSafely(() => RenderTraffic(traffic), operationName: nameof(OnTrafficChanged));
+            return;
+        }
+
+        try
+        {
+            RenderTraffic(traffic);
+        }
+        catch (Exception exception)
+        {
+            Log("Rendering traffic indicators failed", exception, isRun: IsLogEnabled);
         }
     });
 
@@ -769,30 +795,78 @@ public partial class MainWindow : Window
     /// <returns>Human-readable rate string suffixed with <c>/s</c>.</returns>
     static string FormatRate(double bytesPerSecond) => FormatBytes(bytesPerSecond) + "/s";
 
-    /// <summary>Appends a live <see cref="LogEntry"/> onto <see cref="LogEntries"/> on the UI thread, trimming oldest entries past capacity.</summary>
+    /// <summary>Enqueues a live <see cref="LogEntry"/> into the bounded UI queue and schedules at most one coalesced dispatcher drain.</summary>
     /// <param name="entry">Newly published log entry.</param>
-    void OnLogEntry(LogEntry entry) => Dispatcher.BeginInvoke(() =>
+    void OnLogEntry(LogEntry entry)
     {
         if (IsClosed)
         {
             return;
         }
 
-        _ = RunSafely(() =>
+        PendingLogEntries.Enqueue(entry);
+        int capacity = Math.Max(MinRetainedLogEntries, Logger.MaxInMemory);
+        while (PendingLogEntries.Count > capacity && PendingLogEntries.TryDequeue(out _))
         {
-            LogEntries.Add(entry);
+        }
 
-            while (LogEntries.Count > Math.Max(MinRetainedLogEntries, Logger.MaxInMemory))
+        ScheduleLogDrain();
+    }
+
+    /// <summary>Schedules a single background-priority UI drain of <see cref="PendingLogEntries"/> when none is already queued.</summary>
+    void ScheduleLogDrain()
+    {
+        if (!IsClosed && Interlocked.Exchange(ref LogDrainScheduled, 1) == 0)
+        {
+            _ = Dispatcher.BeginInvoke(DrainPendingLogEntries, DispatcherPriority.Background);
+        }
+    }
+
+    /// <summary>Drains queued <see cref="LogEntry"/> records into <see cref="LogEntries"/> without invoking <see cref="Logger.Log"/> or <see cref="RunSafely(Action, CancellationToken, string)"/>.</summary>
+    void DrainPendingLogEntries()
+    {
+        try
+        {
+            if (IsClosed)
+            {
+                while (PendingLogEntries.TryDequeue(out _))
+                {
+                }
+
+                return;
+            }
+
+            bool appended = false;
+            while (PendingLogEntries.TryDequeue(out LogEntry? entry))
+            {
+                LogEntries.Add(entry);
+                appended = true;
+            }
+
+            int capacity = Math.Max(MinRetainedLogEntries, Logger.MaxInMemory);
+            while (LogEntries.Count > capacity)
             {
                 LogEntries.RemoveAt(0);
             }
 
-            if (AutoScrollToggle.IsChecked == true && LogEntries.Count > 0)
+            if (appended && AutoScrollToggle.IsChecked == true && LogEntries.Count > 0)
             {
                 LogList.ScrollIntoView(LogEntries[^1]);
             }
-        }, operationName: nameof(OnLogEntry));
-    });
+        }
+        catch (Exception exception)
+        {
+            ReportLogFailure("Updating the live log view failed", exception);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref LogDrainScheduled, 0);
+            if (!IsClosed && !PendingLogEntries.IsEmpty)
+            {
+                ScheduleLogDrain();
+            }
+        }
+    }
 
     #endregion
 

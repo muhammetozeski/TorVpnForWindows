@@ -362,3 +362,11 @@ shutdown exit codes (`0x40010004` / `0xC000013A`) for `Binaries.MarkFaulty`. `Si
 centralizes resilient temp-file persistence across all writers, and `App` handles `SessionEnding` +
 `SystemEvents.SessionEnding` to tear down the tunnel and restore `hosts`/registry state cleanly before OS
 shutdown. Verified across 206 checks in `Verification\Program.cs` and live `v2.1.3` WebTunnel deployment.
+
+## Wrapping `MainWindow.OnLogEntry` in `RunSafely` caused an exponential 1-to-2 `Dispatcher` queue explosion (~30 GB RAM and UI freeze)
+
+**Symptom:** in `v2.2.1`, running `TorVpnForWindows.exe` for ~3.5 hours drove process memory to ~30 GB, rotated `app.log` (4 MB) every ~17 seconds with `operation=OnLogEntry; state=started/finished` lines (~2,000–2,300 lines/s), and froze the window on restore from the system tray.
+
+**Cause:** `MainWindow.OnLogEntry` subscribed to `Logger.Entry` and wrapped its `Dispatcher.BeginInvoke` body in `ExceptionBoundary.RunSafely`. Every `RunSafely` call emitted two new log records (`state=started` and `state=finished`) containing unique hexadecimal `Guid` IDs that alternated and bypassed `Logger.ShouldSuppressAsRepeat` (`\d+` normalization). Each dequeued `DispatcherOperation` therefore enqueued two new `DispatcherOperation` closures, growing the live WPF dispatcher queue by `+1` pending item per execution until tens of millions of uncollectible objects exhausted RAM and saturated the UI thread. Separately, wrapping `OnTrafficChanged` in `RunSafely` emitted two diagnostic log lines every 2 seconds while connected.
+
+**Fix:** removed `RunSafely` from `MainWindow.OnLogEntry`, `OnTrafficChanged`, and `OnStatusChanged`; replaced `OnLogEntry`'s per-line `Dispatcher.BeginInvoke` with a bounded `PendingLogEntries` queue (`MaxInMemory`) drained by at most one coalesced `DispatcherPriority.Background` invocation whose catch path writes straight to `Logger.ReportLogFailure` (`emergency.log`) without touching `Logger.Log`; added a `[ThreadStatic]` synchronous re-entrancy guard in `Logger.PublishEntry`; and added a real STA WPF `MainWindow` regression test (`MainWindowLogAndTrafficPipeline`) in `Verification\Program.cs` verifying 1:1 log emission, zero `OnTrafficChanged` log spam, and synchronous re-entrancy suppression.

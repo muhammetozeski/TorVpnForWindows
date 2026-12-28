@@ -65,6 +65,8 @@ public static partial class Logger
     static DateTime RepeatFirstAt;
     static DateTime RepeatLastAt;
     static long LastSummaryTicks;
+    [ThreadStatic]
+    static bool IsNotifyingSubscribers;
 
     /// <summary>Raised synchronously for each non-suppressed log entry so open UI views can append it.</summary>
     public static event Action<LogEntry>? Entry;
@@ -247,6 +249,13 @@ public static partial class Logger
 
         AppendToFile(entry);
 
+        if (IsNotifyingSubscribers)
+        {
+            ReportLogFailure("Suppressed synchronous recursive log subscriber notification", new InvalidOperationException(entry.Message));
+            return;
+        }
+
+        IsNotifyingSubscribers = true;
         try
         {
             Entry?.Invoke(entry);
@@ -254,6 +263,10 @@ public static partial class Logger
         catch (Exception exception)
         {
             ReportLogFailure("A log subscriber failed", exception);
+        }
+        finally
+        {
+            IsNotifyingSubscribers = false;
         }
     }
 
@@ -314,7 +327,7 @@ public static partial class Logger
     /// <summary>Writes logger sink failures directly to <see cref="AppPaths.EmergencyLogFile"/> without recursion.</summary>
     /// <param name="message">Context explaining which logging stage failed.</param>
     /// <param name="exception">Underlying I/O or subscriber exception.</param>
-    static void ReportLogFailure(string message, Exception exception)
+    internal static void ReportLogFailure(string message, Exception exception)
     {
         string text = $"{DateTime.Now:O} {message}: {exception}{Environment.NewLine}";
         try

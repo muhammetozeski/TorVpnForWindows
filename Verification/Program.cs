@@ -5,6 +5,8 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Markup;
+using System.Windows.Threading;
 using System.Xml.Linq;
 using Microsoft.Win32;
 using TorVpnForWindows.Config;
@@ -39,6 +41,7 @@ internal static class Program
             Profiles(folder);
             SparseAndAdvancedSettings(folder);
             LocalizationAndThemeContracts();
+            MainWindowLogAndTrafficPipeline(folder);
             if (settingsOnly)
             {
                 Console.WriteLine("Settings verification passed.");
@@ -482,6 +485,182 @@ internal static class Program
                 usesThemeDictionary && allXamlClean,
                 $"All {xamlFiles.Length} XAML files resolve every color and brush exclusively through UiTheme/ThemeResourceDictionary");
         }
+    }
+
+    /// <summary>Verifies <see cref="MainWindow"/> log-event draining and traffic updates never recurse or flood <see cref="Logger"/>, and that synchronous subscriber re-entrancy is suppressed.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
+    static void MainWindowLogAndTrafficPipeline(string folder)
+    {
+        Exception? staFailure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                RunMainWindowLogAndTrafficPipelineOnSta(folder);
+            }
+            catch (Exception exception)
+            {
+                staFailure = exception;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (staFailure is not null)
+        {
+            throw new InvalidOperationException("MainWindow WPF log/traffic pipeline check failed.", staFailure);
+        }
+    }
+
+    /// <summary>Executes <see cref="MainWindowLogAndTrafficPipeline"/> on a dedicated STA thread with a plain WPF <see cref="Application"/>.</summary>
+    /// <param name="folder">Disposable temporary fixture directory.</param>
+    static void RunMainWindowLogAndTrafficPipelineOnSta(string folder)
+    {
+        string appXamlPath = FindRepoFile("App.xaml")
+            ?? throw new InvalidOperationException("App.xaml was not found for WPF verification.");
+
+        XDocument appDocument = XDocument.Load(appXamlPath);
+        XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+        XNamespace localUi = "clr-namespace:TorVpnForWindows.Ui";
+        XNamespace assemblyUi = "clr-namespace:TorVpnForWindows.Ui;assembly=TorVpnForWindows";
+        XElement resourceElement = appDocument.Descendants(presentation + "ResourceDictionary").FirstOrDefault()
+            ?? throw new InvalidOperationException("App.xaml does not contain a ResourceDictionary.");
+        var standaloneDictionary = new XElement(resourceElement);
+        foreach (XElement element in standaloneDictionary.DescendantsAndSelf())
+        {
+            if (element.Name.Namespace == localUi)
+            {
+                element.Name = assemblyUi + element.Name.LocalName;
+            }
+        }
+
+        standaloneDictionary.SetAttributeValue(XNamespace.Xmlns + "x", xaml.NamespaceName);
+        standaloneDictionary.SetAttributeValue(XNamespace.Xmlns + "ui", assemblyUi.NamespaceName);
+
+        Application application = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        application.Resources = (ResourceDictionary)XamlReader.Parse(standaloneDictionary.ToString());
+
+        string settingsPath = Path.Combine(folder, "mainwindow-log-settings.json");
+        AppSettings settings = AppSettings.Load(settingsPath);
+        VpnService vpn = new(settings);
+        MainWindow window = new(settings, vpn);
+        try
+        {
+            PumpDispatcher(window.Dispatcher);
+
+            const int burstCount = 150;
+            int observedEntries = 0;
+            bool sawOnLogEntryOperation = false;
+            void ObserveEntry(LogEntry entry)
+            {
+                Interlocked.Increment(ref observedEntries);
+                if (entry.Message.Contains("operation=OnLogEntry", StringComparison.Ordinal))
+                {
+                    sawOnLogEntryOperation = true;
+                }
+            }
+
+            Logger.Entry += ObserveEntry;
+            try
+            {
+                for (int index = 0; index < burstCount; index++)
+                {
+                    char first = (char)('a' + (index / 26));
+                    char second = (char)('a' + (index % 26));
+                    Logger.Log($"ui-burst-probe-{first}{second}");
+                }
+
+                for (int pass = 0; pass < 4; pass++)
+                {
+                    PumpDispatcher(window.Dispatcher);
+                }
+            }
+            finally
+            {
+                Logger.Entry -= ObserveEntry;
+            }
+
+            Check(
+                observedEntries == burstCount &&
+                !sawOnLogEntryOperation &&
+                window.LogEntries.Any(static entry => entry.Message == "ui-burst-probe-ft"),
+                $"MainWindow.OnLogEntry drains {burstCount} distinct entries with exact 1:1 emission and zero recursive amplification");
+
+            MethodInfo onTrafficChanged = typeof(MainWindow).GetMethod(
+                "OnTrafficChanged",
+                BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException("MainWindow.OnTrafficChanged method not found.");
+            int trafficLogCount = 0;
+            void CountTrafficLogs(LogEntry _) => Interlocked.Increment(ref trafficLogCount);
+            Logger.Entry += CountTrafficLogs;
+            try
+            {
+                for (int tick = 1; tick <= 5; tick++)
+                {
+                    onTrafficChanged.Invoke(window, [new TrafficSnapshot(tick * 1024, tick * 512, tick * 4096, tick * 2048)]);
+                }
+
+                PumpDispatcher(window.Dispatcher);
+            }
+            finally
+            {
+                Logger.Entry -= CountTrafficLogs;
+            }
+
+            Check(
+                trafficLogCount == 0,
+                "MainWindow.OnTrafficChanged updates throughput controls without emitting per-tick diagnostic log spam");
+
+            int synchronousNotifications = 0;
+            void ReentrantSubscriber(LogEntry entry)
+            {
+                if (entry.Message.StartsWith("reentrant-probe-", StringComparison.Ordinal))
+                {
+                    synchronousNotifications++;
+                    Logger.Log("reentrant-probe-child");
+                }
+            }
+
+            Logger.Entry += ReentrantSubscriber;
+            try
+            {
+                Logger.Log("reentrant-probe-parent");
+            }
+            finally
+            {
+                Logger.Entry -= ReentrantSubscriber;
+            }
+
+            Check(
+                synchronousNotifications == 1,
+                "Logger.PublishEntry suppresses synchronous recursive subscriber notifications");
+        }
+        finally
+        {
+            window.ShutdownUiForExit();
+            window.Close();
+            vpn.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            PumpDispatcher(window.Dispatcher);
+            Dispatcher.CurrentDispatcher.InvokeShutdown();
+        }
+    }
+
+    /// <summary>Pumps all pending work items down to <see cref="DispatcherPriority.ApplicationIdle"/> on <paramref name="dispatcher"/>.</summary>
+    /// <param name="dispatcher">Target WPF dispatcher.</param>
+    static void PumpDispatcher(Dispatcher dispatcher)
+    {
+        var frame = new DispatcherFrame();
+        _ = dispatcher.BeginInvoke(
+            DispatcherPriority.ApplicationIdle,
+            new DispatcherOperationCallback(static state =>
+            {
+                ((DispatcherFrame)state).Continue = false;
+                return null;
+            }),
+            frame);
+        Dispatcher.PushFrame(frame);
     }
 
     /// <summary>Verifies <c>torrc</c> and <c>sing-box</c> configuration generation, <c>.onion</c> route precedence, and dynamic conflict-free TUN subnet selection.</summary>
