@@ -45,7 +45,7 @@ configure. This covers the whole machine, including programs that have no proxy 
 | **Bridges** | obfs4, Snowflake and meek, or a list you paste in. Built-in lists are fetched from the Tor Project and cached rather than compiled in. |
 | **Tunnel lists** | White and black lists for both exact executable paths and websites/IPs. A white list routes listed items through Tor; a black list routes listed items directly around Tor (VPN exception). Both switches may be active together so website exceptions override a whitelisted browser with zero tunnel restart. |
 | **Internet lists** | A firewall supporting both exact executable paths (active at all times via WFP) and websites/IPs (active while connected via DNS + TLS SNI/HTTP Host inspection across all applications, including tunnel-blacklisted ones). |
-| **Chrome extension** | Companion Manifest V3 extension: left-click toggles the active tab's website in the Tunnel black list (VPN exception); right-click toggles website rules active/passive or opens the desktop detailed filter selector. |
+| **Chrome extension** | Companion Manifest V3 extension: left-click toggles the active tab's website in the Tunnel black list (VPN exception); right-click toggles website rules active/passive or opens any of the four desktop filter editors pre-filled with the active tab's domain. |
 | **Entry and exit** | The bridge or relay the connection enters Tor through, and the address traffic leaves from. |
 | **New circuit** | Ask Tor for fresh circuits and re-check the exit address. |
 | **Live traffic** | Download and upload speed as it happens, with the session totals underneath. |
@@ -203,7 +203,7 @@ have separate reset buttons.
 | File | Purpose |
 |---|---|
 | `UserData\settings.json` | Each named profile's preferences, stored once, and the selected profile name. |
-| `UserData\extension-token.txt` | Persistent 256-bit secret token authenticating the companion Chrome extension loopback bridge. |
+| `UserData\extension-token.txt` | Persistent per-installation random loopback port and 256-bit secret token authenticating the companion Chrome extension bridge. |
 | `UserData\lang.en.xml`, `UserData\lang.tr.xml` | Interface text. Edit to change wording, or copy to `lang.<code>.xml` to add a language. |
 | `UserData\tor-data\` | Persistent Tor state, including guard selection. |
 | `AppCache\logs\app.log` | The application's log plus everything Tor and sing-box print. Error records retain inner exceptions and stack traces. |
