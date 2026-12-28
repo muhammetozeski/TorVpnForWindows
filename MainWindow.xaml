@@ -412,6 +412,7 @@
 
                         <ui:ProgramListsCard x:Name="InternetListsCard" Margin="0,4,0,0" />
                         <ui:ProgramListsCard x:Name="TunnelListsCard" Margin="0,10,0,0" />
+                        <ui:WebsiteFiltersCard x:Name="WebsiteFiltersCardControl" Margin="0,10,0,0" />
 
                         <TextBlock x:Name="SectionApplication" Style="{StaticResource SectionHeader}"
                                    Text="APPLICATION" />

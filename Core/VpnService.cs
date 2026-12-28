@@ -2175,6 +2175,11 @@ public sealed class VpnService : IAsyncDisposable
                     }
                 }
 
+                if (effect.HasFlag(SettingsEffect.Websites))
+                {
+                    ActiveSingBox?.UpdateWebsiteFilters(Settings.Values.WebsiteFilters);
+                }
+
                 if (effect.HasFlag(SettingsEffect.Connection))
                 {
                     await ApplySettingsChangesAsync(new VpnNotice(VpnNoticeKind.SettingsChanged).FormatTechnical()).ConfigureAwait(false);

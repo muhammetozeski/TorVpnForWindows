@@ -301,4 +301,47 @@
   <s name="ErrorNeedsAdmin">This program needs administrator rights to create the network adapter.</s>
   <s name="ConfirmQuitTitle">Quit</s>
   <s name="ConfirmQuitWhileConnected">The tunnel is up. Quitting will disconnect it. Continue?</s>
+
+  <s name="SettingWebsiteFilters">Website filters</s>
+  <s name="SettingWebsiteFiltersHint">Bypass Tor directly, pin to Tor, or block selected domains. Changes apply instantly without dropping the tunnel.</s>
+  <s name="WebsiteStateActive">Filtering active</s>
+  <s name="WebsiteStatePassive">Filtering paused</s>
+  <s name="WebsiteCountNone">No rules</s>
+  <s name="WebsiteCountFormat">{0} rule(s)</s>
+  <s name="WebsiteResetEnabled">Reset filtering switch to default</s>
+  <s name="WebsiteResetRules">Clear all website rules</s>
+  <s name="WebsiteExtensionButton">Chrome extension</s>
+  <s name="WebsiteExtensionHint">Copies the path and opens the folder.</s>
+  <s name="WebsiteExtensionPathCopied">Chrome extension folder copied: {0}</s>
+  <s name="WebsiteWindowTitle">Website filters</s>
+  <s name="WebsiteWindowHint">Manage domains, subdomain scope, and Chrome extension click behavior here.</s>
+  <s name="WebsiteDefaultAction">Unlisted websites</s>
+  <s name="WebsiteChromeAddAction">Chrome click rule action</s>
+  <s name="WebsiteChromeAddScope">Chrome click domain scope</s>
+  <s name="WebsiteActionDirect">Direct (VPN exception)</s>
+  <s name="WebsiteActionTor">Tor tunnel</s>
+  <s name="WebsiteActionBlock">Block</s>
+  <s name="WebsiteScopeSubdomains">Include subdomains</s>
+  <s name="WebsiteScopeExact">Exact host only</s>
+  <s name="WebsiteAddScopeSiteHost">Site host (strip www)</s>
+  <s name="WebsiteAddScopeRegistrable">Registrable root domain</s>
+  <s name="WebsiteAddScopeExact">Exact host</s>
+  <s name="WebsiteRulesHeader">SAVED RULES</s>
+  <s name="WebsiteRulesEmpty">No website rules saved yet. Add one above or click the Chrome extension icon.</s>
+  <s name="WebsiteRecentHeader">RECENT DOMAINS (IN MEMORY)</s>
+  <s name="WebsiteRecentEmpty">No domains observed yet.</s>
+  <s name="WebsiteInvalidDomain">Enter a valid domain, IP literal, or HTTP/HTTPS URL: {0}</s>
+  <s name="ExtensionReadOnlyProfile">The Default profile is read-only. Select an editable profile to make changes.</s>
+  <s name="ExtensionMenuEnabled">Website filtering active</s>
+  <s name="ExtensionTooltipDefault">Tor VPN: Site not listed (click to add)</s>
+  <s name="ExtensionTooltipDisabled">Tor VPN: Website filtering paused</s>
+  <s name="ExtensionTooltipDirect">Tor VPN: Direct bypass / VPN exception (click to remove)</s>
+  <s name="ExtensionTooltipTorRule">Tor VPN: Pinned to Tor tunnel (click to remove)</s>
+  <s name="ExtensionTooltipBlock">Tor VPN: Blocked site (click to remove)</s>
+
+  <s name="AdvDomainRouterSniffFirstByteTimeout">Domain router first-byte sniff timeout</s>
+  <s name="AdvDomainRouterSniffRecordCompletionTimeout">Fragmented TLS/HTTP sniff completion timeout</s>
+  <s name="AdvDomainRouterDnsQueryTimeout">Domain router DNS query timeout</s>
+  <s name="AdvDomainRouterRecentDomainsCapacity">In-memory recent domains capacity</s>
+  <s name="AdvExtensionBridgeServerPreferredPort">Chrome extension loopback bridge port</s>
 </strings>

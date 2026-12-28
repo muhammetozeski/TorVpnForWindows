@@ -43,6 +43,7 @@ public partial class App : Application
     AppSettings? ActiveSettings;
     MainWindow? ActiveWindow;
     VpnService? Vpn;
+    ExtensionBridgeServer? ExtensionBridge;
     volatile bool StartupCompleted;
     volatile bool ShutdownStarted;
     bool ShutdownCleanupDone;
@@ -169,6 +170,16 @@ public partial class App : Application
         WindowsConnectivityGuard.RestoreLeftovers();
 
         Vpn = new VpnService(settings);
+
+        try
+        {
+            ExtensionBridge = new ExtensionBridgeServer(settings, () => Vpn.State);
+            ExtensionBridge.Start();
+        }
+        catch (Exception exception)
+        {
+            Log("Starting the Chrome extension loopback bridge failed; continuing without it", exception, isRun: IsLogEnabled);
+        }
 
         try
         {
@@ -507,6 +518,15 @@ public partial class App : Application
 
     #region Shutdown And Unhandled Exceptions
 
+    /// <summary>Ensures the embedded Chrome extension archive is extracted and paired with the active API port and token.</summary>
+    internal void SyncChromeExtensionFiles()
+    {
+        if (ExtensionBridge is not null)
+        {
+            ExtensionBridgeServer.EnsureExtensionFilesExtracted(ExtensionBridge.ActivePort, ExtensionBridge.Token);
+        }
+    }
+
     /// <summary>Handles WPF user-session logoff/shutdown notifications by flushing UI state and tearing down the VPN cleanly.</summary>
     /// <param name="sender">Application instance raising the event.</param>
     /// <param name="eventArgs">Session-ending reason and cancellation arguments.</param>
@@ -566,6 +586,19 @@ public partial class App : Application
             catch
             {
                 // Continue cleanup below.
+            }
+
+            try
+            {
+                if (ExtensionBridge is not null)
+                {
+                    _ = ExtensionBridge.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2));
+                    ExtensionBridge = null;
+                }
+            }
+            catch (Exception exception)
+            {
+                Log("Stopping the Chrome extension bridge failed", exception, isRun: IsLogEnabled);
             }
 
             try

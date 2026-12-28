@@ -45,6 +45,8 @@ configure. This covers the whole machine, including programs that have no proxy 
 | **Bridges** | obfs4, Snowflake and meek, or a list you paste in. Built-in lists are fetched from the Tor Project and cached rather than compiled in. |
 | **Tunnel lists** | A white list sends only the listed programs through Tor; a black list sends the listed programs around it. Matched by exact executable path, picked from running programs or chosen as a file. |
 | **Internet lists** | A firewall that works whether Tor is connected or not: a white list lets only the listed programs reach the internet, a black list blocks the listed ones. |
+| **Website filters** | Route selected domains directly (VPN exception), pin them to Tor, or block them live with zero tunnel restart via TLS SNI/HTTP Host inspection and ECH suppression. |
+| **Chrome extension** | Companion Manifest V3 extension: left-click toggles the active tab's website in the filter list, right-click switches website filtering active or passive. |
 | **Entry and exit** | The bridge or relay the connection enters Tor through, and the address traffic leaves from. |
 | **New circuit** | Ask Tor for fresh circuits and re-check the exit address. |
 | **Live traffic** | Download and upload speed as it happens, with the session totals underneath. |
@@ -195,6 +197,7 @@ have separate reset buttons.
 | File | Purpose |
 |---|---|
 | `UserData\settings.json` | Each named profile's preferences, stored once, and the selected profile name. |
+| `UserData\extension-token.txt` | Persistent 256-bit secret token authenticating the companion Chrome extension loopback bridge. |
 | `UserData\lang.en.xml`, `UserData\lang.tr.xml` | Interface text. Edit to change wording, or copy to `lang.<code>.xml` to add a language. |
 | `UserData\tor-data\` | Persistent Tor state, including guard selection. |
 | `AppCache\logs\app.log` | The application's log plus everything Tor and sing-box print. Error records retain inner exceptions and stack traces. |
@@ -203,6 +206,7 @@ have separate reset buttons.
 | `UserCache\bridges-cache.json` | Downloaded built-in bridges, recreated when needed. |
 | `UserCache\tor\` | Tor's replaceable descriptor caches and active `.new` journals. |
 | `AppData\Tools\` | Helper binaries opened from the signed application's embedded archive. |
+| `AppData\ChromeExtension\` | Paired Chrome MV3 extension unpacked from the signed executable (`chrome://extensions` -> Load unpacked). |
 
 Older data in `%LOCALAPPDATA%\TorVpnForWindows` is imported once without overwriting existing
 portable settings. The legacy settings file is moved into the portable location without retaining

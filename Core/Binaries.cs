@@ -221,48 +221,7 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
                     }
                 }
 
-                string runtimeRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppPaths.Runtime)) + Path.DirectorySeparatorChar;
-                using var archive = new ZipArchive(payload, ZipArchiveMode.Read);
-                foreach (ZipArchiveEntry entry in archive.Entries)
-                {
-                    if (string.IsNullOrEmpty(entry.Name))
-                    {
-                        continue;
-                    }
-
-                    string destination = Path.GetFullPath(Path.Combine(runtimeRoot, entry.FullName));
-                    if (!destination.StartsWith(runtimeRoot, StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new InvalidDataException($"Embedded tool path escapes AppData/Tools: {entry.FullName}");
-                    }
-
-                    string? destinationDirectory = Path.GetDirectoryName(destination);
-                    if (!string.IsNullOrEmpty(destinationDirectory))
-                    {
-                        Directory.CreateDirectory(destinationDirectory);
-                    }
-                    if (ExistingFileMatchesEntry(destination, entry))
-                    {
-                        continue;
-                    }
-
-                    ExecuteResiliently(() =>
-                    {
-                        string temporaryPath = destination + ExtractingTempSuffix;
-                        try
-                        {
-                            AtomicFile.ClearReadOnlyIfPresent(temporaryPath);
-                            entry.ExtractToFile(temporaryPath, overwrite: true);
-                            AtomicFile.ClearReadOnlyIfPresent(destination);
-                            File.Move(temporaryPath, destination, overwrite: true);
-                            return true;
-                        }
-                        finally
-                        {
-                            AtomicFile.TryDeleteTempFile(temporaryPath);
-                        }
-                    }, AtomicFile.IsSharingOrAccessCollision);
-                }
+                ExtractEmbeddedArchive(payload, AppPaths.Runtime);
 
                 if (!RequiredFilesPresent())
                 {
@@ -638,6 +597,61 @@ public sealed record Binaries(ResolvedBinary Tor, ResolvedBinary Lyrebird, Resol
     /// <param name="task">Stream reader task to observe on fault.</param>
     static void ObserveFaultedTask(Task task) =>
         _ = task.ContinueWith(static faulted => _ = faulted.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+    /// <summary>Extracts a zip resource into <paramref name="targetRootDirectory"/> with boundary checks and atomic file replacement.</summary>
+    /// <param name="archiveStream">Readable zip stream.</param>
+    /// <param name="targetRootDirectory">Destination root directory boundary.</param>
+    /// <param name="shouldSkipEntry">Optional predicate skipping entries by zip relative path.</param>
+    internal static void ExtractEmbeddedArchive(
+        Stream archiveStream,
+        string targetRootDirectory,
+        Predicate<string>? shouldSkipEntry = null)
+    {
+        string normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetRootDirectory)) + Path.DirectorySeparatorChar;
+        Directory.CreateDirectory(normalizedRoot);
+
+        using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read);
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.Name) || shouldSkipEntry?.Invoke(entry.FullName) == true)
+            {
+                continue;
+            }
+
+            string destination = Path.GetFullPath(Path.Combine(normalizedRoot, entry.FullName));
+            if (!destination.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Embedded archive entry escapes target directory: {entry.FullName}");
+            }
+
+            if (Path.GetDirectoryName(destination) is { Length: > 0 } destinationDirectory)
+            {
+                Directory.CreateDirectory(destinationDirectory);
+            }
+
+            if (ExistingFileMatchesEntry(destination, entry))
+            {
+                continue;
+            }
+
+            ExecuteResiliently(() =>
+            {
+                string temporaryPath = destination + ExtractingTempSuffix;
+                try
+                {
+                    AtomicFile.ClearReadOnlyIfPresent(temporaryPath);
+                    entry.ExtractToFile(temporaryPath, overwrite: true);
+                    AtomicFile.ClearReadOnlyIfPresent(destination);
+                    File.Move(temporaryPath, destination, overwrite: true);
+                    return true;
+                }
+                finally
+                {
+                    AtomicFile.TryDeleteTempFile(temporaryPath);
+                }
+            }, AtomicFile.IsSharingOrAccessCollision);
+        }
+    }
 
     /// <summary>Checks whether <paramref name="destination"/> already exists with identical byte length and SHA-256 content as <paramref name="entry"/>.</summary>
     /// <param name="destination">On-disk target file path.</param>

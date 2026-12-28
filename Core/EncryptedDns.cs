@@ -773,7 +773,147 @@ public static class EncryptedDns
             .WaitAsync(cancellationToken)
             .ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
+        return await ReadValidatedWireResponseAsync(resolver, response, cancellationToken).ConfigureAwait(false);
+    }
 
+    /// <summary>Extracts the first question's domain name, QTYPE, and end byte offset from a DNS wire packet.</summary>
+    /// <param name="packet">Raw DNS wire query packet.</param>
+    /// <param name="qname">Decoded lowercase domain name.</param>
+    /// <param name="qtype">Numeric DNS QTYPE.</param>
+    /// <param name="questionEndOffset">Byte offset immediately after the first question entry.</param>
+    /// <returns><c>true</c> when a valid question was decoded; otherwise <c>false</c>.</returns>
+    public static bool TryParseWireQuestion(ReadOnlySpan<byte> packet, out string qname, out ushort qtype, out int questionEndOffset)
+    {
+        qname = string.Empty;
+        qtype = 0;
+        questionEndOffset = 0;
+        if (packet.Length < DnsHeaderLength || BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(4, 2)) < 1)
+        {
+            return false;
+        }
+
+        int offset = DnsHeaderLength;
+        if (!TryReadName(packet, ref offset, out string decodedName) || offset + 4 > packet.Length)
+        {
+            return false;
+        }
+
+        qname = decodedName.TrimEnd('.').ToLowerInvariant();
+        qtype = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset, 2));
+        questionEndOffset = offset + 4;
+        return qname.Length > 0;
+    }
+
+    /// <summary>Builds a DNS wire reply echoing the caller's first question with zero answers and <paramref name="rcode"/>.</summary>
+    /// <param name="query">Original raw DNS wire query packet.</param>
+    /// <param name="questionEndOffset">End byte offset of the first question inside <paramref name="query"/>.</param>
+    /// <param name="rcode">Response code (<c>0</c> = NOERROR, <c>3</c> = NXDOMAIN).</param>
+    /// <returns>Encoded DNS wire reply bytes.</returns>
+    public static byte[] BuildEmptyWireReply(ReadOnlySpan<byte> query, int questionEndOffset, byte rcode)
+    {
+        int length = Math.Min(questionEndOffset, query.Length);
+        byte[] reply = new byte[length];
+        query[..length].CopyTo(reply);
+        reply[2] = (byte)(0x80 | (query[2] & 0x01));
+        reply[3] = (byte)(0x80 | (rcode & 0x0F));
+        reply[4] = 0x00;
+        reply[5] = 0x01;
+        reply.AsSpan(6, Math.Min(6, reply.Length - 6)).Clear();
+        return reply;
+    }
+
+    /// <summary>Forwards a raw RFC 8484 DNS wire query via DoH either directly through <see cref="SharedHttpClient"/> or over <paramref name="torClient"/>.</summary>
+    /// <param name="query">Raw DNS wire query bytes.</param>
+    /// <param name="viaTor"><c>true</c> to send through <paramref name="torClient"/>; <c>false</c> to use ordered direct resolvers.</param>
+    /// <param name="torClient">SOCKS5-proxied Tor <see cref="HttpClient"/> required when <paramref name="viaTor"/> is <c>true</c>.</param>
+    /// <param name="upstreamDnsServers">Optional adapter DNS hints for resolver ordering.</param>
+    /// <param name="allowIpv6">Whether IPv6 direct resolvers may be contacted.</param>
+    /// <param name="timeout">Per-attempt DoH HTTP timeout.</param>
+    /// <param name="cancellationToken">Outer cancellation token.</param>
+    /// <returns>Validated raw DNS wire response bytes, or <c>null</c> when every resolver fails.</returns>
+    public static async Task<byte[]?> ForwardWireQueryAsync(
+        byte[] query,
+        bool viaTor,
+        HttpClient? torClient,
+        IReadOnlyList<string>? upstreamDnsServers,
+        bool allowIpv6,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<string> resolvers = viaTor
+            ? [SelectTorResolver(upstreamDnsServers ?? [])]
+            : OrderedResolvers(upstreamDnsServers, allowIpv6);
+        HttpClient client = viaTor
+            ? torClient ?? throw new ArgumentNullException(nameof(torClient))
+            : SharedHttpClient;
+        TimeSpan effectiveTimeout = timeout > TimeSpan.Zero ? timeout : Timeout;
+        TimeSpan totalTimeout = effectiveTimeout + effectiveTimeout + TimeSpan.FromSeconds(1);
+
+        foreach (string resolver in resolvers)
+        {
+            try
+            {
+                byte[] payload = await ExecuteResilientlyAsync(
+                    async token =>
+                    {
+                        using var request = new HttpRequestMessage(
+                            HttpMethod.Post,
+                            $"https://{FormatUriHost(resolver)}{DefaultDohPath}")
+                        {
+                            Version = HttpVersion.Version20,
+                            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+                            Content = new ByteArrayContent(query)
+                        };
+                        request.Content.Headers.ContentType = new MediaTypeHeaderValue(DohMediaType);
+                        request.Headers.Accept.ParseAdd(DohMediaType);
+
+                        using HttpResponseMessage response = await client
+                            .SendAsync(request, token)
+                            .WaitAsync(token)
+                            .ConfigureAwait(false);
+                        response.EnsureSuccessStatusCode();
+                        return await ReadValidatedWireResponseAsync(resolver, response, token).ConfigureAwait(false);
+                    },
+                    exception => !viaTor && !IsDohConnectTimeout(exception) &&
+                                 (exception is HttpRequestException or IOException or TimeoutRejectedException ||
+                                  (exception is TaskCanceledException && !cancellationToken.IsCancellationRequested)),
+                    cancellationToken,
+                    retryCount: viaTor ? 0 : Math.Max(0, QueryRetryCount),
+                    attemptTimeout: effectiveTimeout,
+                    totalTimeout: totalTimeout,
+                    operationName: nameof(ForwardWireQueryAsync)).ConfigureAwait(false);
+
+                UnhealthyResolvers.TryRemove(resolver, out _);
+                return payload;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception exception)
+            {
+                if (!viaTor)
+                {
+                    UnhealthyResolvers[resolver] = DateTimeOffset.UtcNow + UnhealthyResolverCooldown;
+                }
+
+                Log($"Encrypted DNS wire forward ({(viaTor ? "tor" : "direct")}:{resolver}) failed: {exception.GetType().Name}: {exception.Message}", isRun: IsLogEnabled);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Validates DoH <c>Content-Type</c> and maximum wire payload size before returning response bytes.</summary>
+    /// <param name="resolver">Target resolver IP for diagnostic messages.</param>
+    /// <param name="response">Completed HTTP response.</param>
+    /// <param name="cancellationToken">Cancellation token enforced with <see cref="Task.WaitAsync(CancellationToken)"/>.</param>
+    /// <returns>Validated DNS wire payload bytes.</returns>
+    static async Task<byte[]> ReadValidatedWireResponseAsync(
+        string resolver,
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
         if (response.Content.Headers.ContentType?.MediaType is { Length: > 0 } mediaType &&
             !mediaType.Equals(DohMediaType, StringComparison.OrdinalIgnoreCase))
         {
@@ -789,12 +929,9 @@ public static class EncryptedDns
             .ReadAsByteArrayAsync(cancellationToken)
             .WaitAsync(cancellationToken)
             .ConfigureAwait(false);
-        if (payload.Length > MaxDnsWireResponseBytes)
-        {
-            throw new InvalidDataException($"DoH resolver {resolver} returned oversized payload ({payload.Length} bytes).");
-        }
-
-        return payload;
+        return payload.Length > MaxDnsWireResponseBytes
+            ? throw new InvalidDataException($"DoH resolver {resolver} returned oversized payload ({payload.Length} bytes).")
+            : payload;
     }
 
     /// <summary>Decodes a potentially pointer-compressed RFC 1035 domain name starting at <paramref name="offset"/>.</summary>
@@ -802,7 +939,7 @@ public static class EncryptedDns
     /// <param name="offset">Byte offset updated past the name field in the outer stream.</param>
     /// <param name="name">Decoded dot-joined domain name when successful.</param>
     /// <returns><c>true</c> when the name decoded within packet and pointer-jump bounds; otherwise <c>false</c>.</returns>
-    static bool TryReadName(ReadOnlySpan<byte> packet, ref int offset, out string name)
+    internal static bool TryReadName(ReadOnlySpan<byte> packet, ref int offset, out string name)
     {
         name = string.Empty;
         List<string> labels = [];
@@ -863,7 +1000,7 @@ public static class EncryptedDns
     /// <param name="packet">Complete DNS wire packet.</param>
     /// <param name="offset">Current byte offset updated past the name field.</param>
     /// <returns><c>true</c> when the name bounds are valid; otherwise <c>false</c>.</returns>
-    static bool TrySkipName(ReadOnlySpan<byte> packet, ref int offset)
+    internal static bool TrySkipName(ReadOnlySpan<byte> packet, ref int offset)
     {
         int jumps = 0;
         while (offset < packet.Length && jumps++ < MaxDnsPointerJumps)

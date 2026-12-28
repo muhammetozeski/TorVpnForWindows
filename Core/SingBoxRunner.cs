@@ -47,6 +47,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
     readonly HashSet<string> KnownSessionInterfaces = new(StringComparer.OrdinalIgnoreCase);
 
     Process? ActiveProcess;
+    DomainRouter? ActiveRouter;
     TaskCompletionSource? StartedSignal;
     volatile bool StopRequested;
     volatile bool SuppressExitNotifications;
@@ -89,6 +90,10 @@ public sealed class SingBoxRunner : IAsyncDisposable
     /// <summary>Reads and resets the count of <c>no route to internet</c> errors reported since the previous call.</summary>
     /// <returns>Number of route failures observed since the last check.</returns>
     public int TakeRouteFailures() => Interlocked.Exchange(ref RouteFailures, 0);
+
+    /// <summary>Applies updated website filter rules live inside <see cref="DomainRouter"/> without restarting <c>sing-box.exe</c>.</summary>
+    /// <param name="filters">New website filtering settings snapshot.</param>
+    public void UpdateWebsiteFilters(WebsiteFilters filters) => ActiveRouter?.UpdateFilters(filters);
 
     /// <summary>
     /// Generates <c>sing-box.json</c> and starts <c>sing-box.exe</c>, recovering automatically from
@@ -168,6 +173,11 @@ public sealed class SingBoxRunner : IAsyncDisposable
 
                 try
                 {
+                    if (attempt > 1 && ActiveRouter is not null)
+                    {
+                        ActiveRouter.RotateDirectBridgePort();
+                    }
+
                     await StartOnceAsync(
                         settings,
                         activeBinaries,
@@ -282,25 +292,32 @@ public sealed class SingBoxRunner : IAsyncDisposable
         ChildProcess.KillImmediately(ActiveProcess, SingBoxLabel);
     }
 
-    /// <summary>Stops <c>sing-box.exe</c> and releases its process handle.</summary>
+    /// <summary>Stops <c>sing-box.exe</c> and releases its process handle and live <see cref="DomainRouter"/>.</summary>
     public async Task StopAsync()
     {
         StopRequested = true;
+        DomainRouter? router = Interlocked.Exchange(ref ActiveRouter, null);
         Process? process = Interlocked.Exchange(ref ActiveProcess, null);
-        if (process is null)
-        {
-            return;
-        }
-
         Stopwatch stopwatch = Stopwatch.StartNew();
         try
         {
-            await ChildProcess.StopAsync(Job, process).ConfigureAwait(false);
+            if (process is not null)
+            {
+                await ChildProcess.StopAsync(Job, process).ConfigureAwait(false);
+            }
+
+            if (router is not null)
+            {
+                await router.DisposeAsync().ConfigureAwait(false);
+            }
         }
         finally
         {
             stopwatch.Stop();
-            Log($"SingBoxRunner.StopAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
+            if (process is not null || router is not null)
+            {
+                Log($"SingBoxRunner.StopAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
+            }
         }
     }
 
@@ -348,6 +365,18 @@ public sealed class SingBoxRunner : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         string singBoxExecutable = binaries.SingBox.Path;
+        bool hasGlobalIpv6 = !forceIpv4Only && NetworkProbe.HasGlobalIpv6(activeInterfaceName, SessionInterfaceNames);
+        if (ActiveRouter is null)
+        {
+            var router = new DomainRouter(settings.WebsiteFilters, endpoints.SocksPort, upstreamDnsServers, hasGlobalIpv6);
+            router.Start();
+            ActiveRouter = router;
+        }
+        else
+        {
+            ActiveRouter.UpdateFilters(settings.WebsiteFilters);
+        }
+
         string configJson = SingBoxConfigBuilder.Build(
             settings,
             endpoints,
@@ -358,7 +387,8 @@ public sealed class SingBoxRunner : IAsyncDisposable
             tunIpv4Override: selectedIpv4,
             tunIpv6Override: selectedIpv6,
             interfaceNameOverride: activeInterfaceName,
-            excludedTunnelNames: SessionInterfaceNames);
+            excludedTunnelNames: SessionInterfaceNames,
+            routerEndpoints: ActiveRouter.Endpoints);
 
         AtomicFile.WriteAllText(AppPaths.SingBoxConfigFile, configJson);
         Log($"Tunnel configuration written to {AppPaths.SingBoxConfigFile} (adapter={activeInterfaceName}, ipv4={selectedIpv4})", isRun: IsLogEnabled);

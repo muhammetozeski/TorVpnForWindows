@@ -81,6 +81,8 @@ public partial class MainWindow : Window
 
         InternetListsCard.ListsChanged += lists => RunUserAction(() => Settings.Set(SettingDefinitions.InternetLists, lists));
         TunnelListsCard.ListsChanged += lists => RunUserAction(() => Settings.Set(SettingDefinitions.TunnelLists, lists));
+        WebsiteFiltersCardControl.FiltersChanged += filters => RunUserAction(() => Settings.Set(SettingDefinitions.WebsiteFilters, filters));
+        WebsiteFiltersCardControl.OpenExtensionRequested += OnOpenChromeExtensionRequested;
         BridgeFallbacksCardControl.FallbacksChanged += fallbacks => RunDeferredReloadUserAction(() => Settings.Set(SettingDefinitions.BridgeFallbacks, fallbacks));
         AdvancedSettingsCardControl.ValueSubmitted += (entry, value) => RunDeferredReloadUserAction(() => Settings.SetAdvanced(entry, value));
         AdvancedSettingsCardControl.ValueReset += entry => RunUserAction(() => Settings.ResetAdvanced(entry));
@@ -215,6 +217,8 @@ public partial class MainWindow : Window
             Strings.ListWindowTunnelWhiteHint,
             Strings.ListWindowTunnelBlack,
             Strings.ListWindowTunnelBlackHint));
+
+        WebsiteFiltersCardControl.ApplyStrings();
 
         BridgeFallbacksCardControl.ApplyStrings();
         AdvancedSettingsCardControl.ApplyStrings();
@@ -359,6 +363,7 @@ public partial class MainWindow : Window
 
             InternetListsCard.Bind(Settings.Values.InternetLists);
             TunnelListsCard.Bind(Settings.Values.TunnelLists);
+            WebsiteFiltersCardControl.Bind(Settings);
             AdvancedSettingsCardControl.Bind(Settings.Values, !Settings.IsDefaultProfile);
         }
         finally
@@ -1470,6 +1475,42 @@ public partial class MainWindow : Window
         return firstElement.ToUpper(CultureInfo.CurrentCulture) + name[firstElement.Length..];
     }
 
+    /// <summary>Displays the floating toast notification with <paramref name="message"/> and resets its auto-dismiss timer.</summary>
+    /// <param name="message">Localized toast message.</param>
+    void ShowToast(string message)
+    {
+        ShortcutToastText.Text = message;
+        ShortcutToast.Visibility = Visibility.Visible;
+        ShortcutToastTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(ShortcutToastDurationSeconds) };
+        ShortcutToastTimer.Stop();
+        ShortcutToastTimer.Tick -= HideShortcutToast;
+        ShortcutToastTimer.Tick += HideShortcutToast;
+        ShortcutToastTimer.Start();
+    }
+
+    /// <summary>Ensures the paired Chrome extension directory is extracted, copies its path, shows a toast, and opens Explorer.</summary>
+    void OnOpenChromeExtensionRequested()
+    {
+        OperationResult<bool> result = RunSafely(() =>
+        {
+            (Application.Current as App)?.SyncChromeExtensionFiles();
+            string directory = AppPaths.ChromeExtensionDir;
+            Directory.CreateDirectory(directory);
+            Clipboard.SetText(directory);
+            ShowToast(string.Format(Strings.WebsiteExtensionPathCopied, directory));
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = directory,
+                UseShellExecute = true
+            });
+        }, operationName: nameof(OnOpenChromeExtensionRequested));
+
+        if (!result.Succeeded)
+        {
+            ShowErrorDialog(Strings.ErrorActionFailed);
+        }
+    }
+
     /// <summary>Creates a <c>.lnk</c> shortcut targeting the active profile, copies it to the clipboard file drop list, and shows a confirmation toast.</summary>
     /// <param name="sender">Clicked shortcut button.</param>
     /// <param name="arguments">Click routed event arguments.</param>
@@ -1487,13 +1528,7 @@ public partial class MainWindow : Window
                 $"{AppConstants.ProfileSwitch} {QuoteProfileArgument(Settings.ActiveProfileName)}");
             Clipboard.SetFileDropList(new StringCollection { shortcutPath });
             LastShortcutFileName = Path.GetFileName(shortcutPath);
-            ShortcutToastText.Text = string.Format(Strings.ProfileShortcutCopied, LastShortcutFileName);
-            ShortcutToast.Visibility = Visibility.Visible;
-            ShortcutToastTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(ShortcutToastDurationSeconds) };
-            ShortcutToastTimer.Stop();
-            ShortcutToastTimer.Tick -= HideShortcutToast;
-            ShortcutToastTimer.Tick += HideShortcutToast;
-            ShortcutToastTimer.Start();
+            ShowToast(string.Format(Strings.ProfileShortcutCopied, LastShortcutFileName));
         }, operationName: nameof(OnProfileShortcutClick));
 
         if (!result.Succeeded)

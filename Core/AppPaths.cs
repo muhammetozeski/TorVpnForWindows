@@ -18,6 +18,9 @@ public static class AppPaths
     /// <summary>Directory into which embedded <c>tor.exe</c>, <c>lyrebird.exe</c>, and <c>sing-box.exe</c> are unpacked.</summary>
     public static readonly string Runtime = Path.Combine(ApplicationData, "Tools");
 
+    /// <summary>Directory holding the unpacked companion Chrome MV3 extension paired with this installation.</summary>
+    public static readonly string ChromeExtensionDir = Path.Combine(ApplicationData, "ChromeExtension");
+
     /// <summary>Portable directory containing user profiles, editable language XML files, and persistent Tor state.</summary>
     public static readonly string UserData = Path.Combine(Root, "UserData");
 
@@ -89,6 +92,9 @@ public static class AppPaths
 
     /// <summary>Primary user profile and preferences JSON file.</summary>
     public static readonly string SettingsFile = Path.Combine(UserData, "settings.json");
+
+    /// <summary>Persistent 256-bit secret token authenticating the companion Chrome extension against loopback API requests.</summary>
+    public static readonly string ExtensionTokenFile = Path.Combine(UserData, "extension-token.txt");
 
     /// <summary>Rolling combined log file for the application, Tor, and sing-box.</summary>
     public static readonly string AppLogFile = Path.Combine(LogDir, "app.log");

@@ -53,8 +53,11 @@ public enum SettingsEffect
     /// <summary>Active Tor or Wintun session settings changed and require a reconnect.</summary>
     Connection = 4,
 
+    /// <summary>Website/domain filter rules changed and can be hot-swapped without restarting Tor or Wintun.</summary>
+    Websites = 8,
+
     /// <summary>All runtime subsystems must be refreshed.</summary>
-    All = Language | Internet | Connection
+    All = Language | Internet | Connection | Websites
 }
 
 /// <summary>Action taken after a primary bridge mode and all enabled fallback steps exhaust their budgets.</summary>
@@ -656,6 +659,9 @@ public record SettingsValues
     /// <summary>Split-tunnel executable whitelist/blacklist enforced by <c>sing-box</c> and <see cref="KillSwitchGuard"/>.</summary>
     public ProgramLists TunnelLists { get; init; } = new();
 
+    /// <summary>Zero-downtime website/domain filter rules enforced by <see cref="DomainRouter"/> and the Chrome extension.</summary>
+    public WebsiteFilters WebsiteFilters { get; init; } = WebsiteFilters.Default;
+
     /// <summary>Whether the application starts connecting automatically at launch.</summary>
     public bool AutoConnect { get; init; }
 
@@ -702,6 +708,7 @@ public record SettingsValues
             BridgeFallbacks = (BridgeFallbacks ?? BridgeFallbacks.Default).Normalized(),
             InternetLists = (InternetLists ?? new()).Normalized(),
             TunnelLists = (TunnelLists ?? new()).Normalized(),
+            WebsiteFilters = (WebsiteFilters ?? WebsiteFilters.Default).Normalized(),
             Mtu = Mtu is >= MinMtu and <= MaxMtu ? Mtu : defaults.Mtu,
             TunInterfaceName = string.IsNullOrWhiteSpace(TunInterfaceName) ? defaults.TunInterfaceName : TunInterfaceName.Trim(),
             TorSocksPort = TorSocksPort is > 0 and <= MaxPort ? TorSocksPort : defaults.TorSocksPort,
@@ -737,6 +744,7 @@ public record SettingsValues
                AllowLan == other.AllowLan &&
                Equals(InternetLists, other.InternetLists) &&
                Equals(TunnelLists, other.TunnelLists) &&
+               Equals(WebsiteFilters, other.WebsiteFilters) &&
                AutoConnect == other.AutoConnect &&
                MinimizeToTray == other.MinimizeToTray &&
                StartMinimized == other.StartMinimized &&
@@ -770,6 +778,7 @@ public record SettingsValues
         hash.Add(AllowLan);
         hash.Add(InternetLists);
         hash.Add(TunnelLists);
+        hash.Add(WebsiteFilters);
         hash.Add(AutoConnect);
         hash.Add(MinimizeToTray);
         hash.Add(StartMinimized);
@@ -960,6 +969,13 @@ public static class SettingDefinitions
         static values => values.TunnelLists,
         static (values, lists) => values with { TunnelLists = lists },
         SettingsEffect.Connection,
+        canReset: false);
+
+    /// <summary>Zero-downtime website/domain filtering rules setting definition.</summary>
+    public static readonly SettingDefinition<WebsiteFilters> WebsiteFilters = new(
+        static values => values.WebsiteFilters,
+        static (values, filters) => values with { WebsiteFilters = filters },
+        SettingsEffect.Websites,
         canReset: false);
 
     /// <summary>Auto-connect on launch toggle setting definition.</summary>

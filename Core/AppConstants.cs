@@ -39,6 +39,12 @@ public static class AppConstants
     /// <summary>Manifest resource name of the embedded helper-tools archive.</summary>
     public const string PayloadResourceName = Id + ".payload.zip";
 
+    /// <summary>Manifest resource name of the embedded companion Chrome MV3 extension archive.</summary>
+    public const string ChromeExtensionResourceName = Id + ".extension.zip";
+
+    /// <summary>Deterministic extension ID derived from the RSA public key embedded in <c>ChromeExtension\manifest.json</c>.</summary>
+    public const string ChromeExtensionId = "odghokgdgpmolioafbgadodlllfccdeo";
+
     /// <summary>Manifest resource name of the embedded English localization baseline.</summary>
     public const string EnglishLanguageResourceName = Id + ".lang.en.xml";
 

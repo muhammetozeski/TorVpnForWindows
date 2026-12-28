@@ -52,6 +52,7 @@ internal static class Program
             Bridges();
             Paths(folder);
             ConnectivityGuard(folder);
+            WebsiteCases.RunAsync(folder, FindRepoSingBox()).GetAwaiter().GetResult();
             Check(
                 ControlCases.RunAsync(Path.Combine(folder, "control")).GetAwaiter().GetResult() == 0,
                 "Control protocol and entry-address cases");

@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Tor VPN for Windows",
+  "version": "2.3.0",
+  "description": "Toggle website VPN filter rules and active/passive website filtering in Tor VPN for Windows.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2k8Z3ExsXuop/5trhMTf3KcZ1Yk/fiKrnHT5ljimuupkK/CmSNC06DOXO6oiBrk870PW/WvuOCOs2iJHwjglCeRA/Ulq9brrj1F2I90p42Gc664A7PkRAJlF2GxSQgoDVK4dtEMIyXrhfBhfdC3QxaQ75I6GjqRY9A/51YJMgB5ptdEvl728cDjN4LPJ8ayiDVumlSLIMBD05bBBCLP5y8O6xDaFGWsbmv3bmXR03UTlgaqVGKFpHpKxrBZE68/c6DkRMt/Wc/ScraPMfUnLjod7RqIlT4cDLqcJOw5qFLSsKCBxAe50WtLrxyhSCWSOE0f0VvAAdIo/LMGYL2P4hQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Tor VPN for Windows",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

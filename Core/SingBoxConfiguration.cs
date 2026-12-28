@@ -16,7 +16,10 @@ public enum RouteAction
     HijackDns,
 
     /// <summary>Reject or drop matching packets.</summary>
-    Reject
+    Reject,
+
+    /// <summary>Return a predefined DNS response code (for example <c>NOERROR</c> or <c>NXDOMAIN</c>).</summary>
+    Predefined
 }
 
 /// <summary>Outbound identifiers referenced across generated <c>sing-box</c> routing rules.</summary>
@@ -25,6 +28,10 @@ public enum OutboundTag
     /// <summary>Tor local SOCKS5 outbound carrying anonymized TCP traffic.</summary>
     [JsonStringEnumMemberName("tor-out")]
     Tor,
+
+    /// <summary>In-process loopback <see cref="DomainRouter"/> SOCKS5 outbound enabling live zero-downtime policy switching.</summary>
+    [JsonStringEnumMemberName("router-out")]
+    Router,
 
     /// <summary>Direct physical egress outbound for exempt binaries and local LAN traffic.</summary>
     [JsonStringEnumMemberName("direct-out")]
@@ -44,7 +51,11 @@ public enum ResolverTag
 
     /// <summary>Encrypted RFC 8484 DoH resolver used directly for explicitly excluded applications.</summary>
     [JsonStringEnumMemberName("direct-dns")]
-    Direct
+    Direct,
+
+    /// <summary>In-process loopback <see cref="DomainRouter"/> UDP DNS resolver enforcing live website rules.</summary>
+    [JsonStringEnumMemberName("policy-dns")]
+    Policy
 }
 
 /// <summary>Supported <c>sing-box</c> inbound, outbound, and transport protocol types.</summary>
@@ -115,6 +126,9 @@ public sealed class DnsConfiguration
 
     /// <summary>Address family query strategy (<c>ipv4_only</c>).</summary>
     public string Strategy { get; init; } = SingBoxConfigBuilder.Ipv4OnlyDnsStrategy;
+
+    /// <summary>Whether <c>sing-box</c> disables internal DNS answer caching so live rule changes take effect immediately.</summary>
+    public bool? DisableCache { get; init; }
 }
 
 /// <summary>Single numeric DNS server entry in <c>sing-box</c>.</summary>
@@ -139,51 +153,79 @@ public sealed class DnsServer
     public OutboundTag? Detour { get; init; }
 }
 
-/// <summary>Single DNS routing rule matching domain suffixes or exact process paths.</summary>
+/// <summary>Single DNS routing rule matching domain names, suffixes, query types, or exact process paths.</summary>
 public sealed class DnsRule
 {
+    /// <summary>Exact domain names matched by this rule.</summary>
+    public string[]? Domain { get; init; }
+
     /// <summary>Domain suffixes routed to <see cref="Server"/>.</summary>
     public string[]? DomainSuffix { get; init; }
+
+    /// <summary>Optional DNS record types matched (for example <c>["HTTPS", "SVCB"]</c>).</summary>
+    public string[]? QueryType { get; init; }
 
     /// <summary>Anchored Go regexes matching exact executable paths.</summary>
     public string[]? ProcessPathRegex { get; init; }
 
-    /// <summary>Rule action (<see cref="RouteAction.Route"/>).</summary>
+    /// <summary>Rule action (<see cref="RouteAction.Route"/> or <see cref="RouteAction.Predefined"/>).</summary>
     public RouteAction Action { get; init; } = RouteAction.Route;
 
-    /// <summary>Target resolver tag.</summary>
-    public ResolverTag Server { get; init; }
+    /// <summary>Target resolver tag when <see cref="Action"/> is <see cref="RouteAction.Route"/>.</summary>
+    public ResolverTag? Server { get; init; }
+
+    /// <summary>Predefined DNS RCODE returned when <see cref="Action"/> is <see cref="RouteAction.Predefined"/>.</summary>
+    public string? Rcode { get; init; }
 }
 
-/// <summary>Wintun inbound interface configuration section.</summary>
+/// <summary>RFC 1929 SOCKS5 inbound credential entry.</summary>
+public sealed class SocksUser
+{
+    /// <summary>Required SOCKS5 username.</summary>
+    public string Username { get; init; } = string.Empty;
+
+    /// <summary>Required SOCKS5 password.</summary>
+    public string Password { get; init; } = string.Empty;
+}
+
+/// <summary>Wintun or loopback SOCKS5 inbound configuration entry.</summary>
 public sealed class TunConfiguration
 {
-    /// <summary>Inbound type (<see cref="TransportType.Tun"/>).</summary>
+    /// <summary>Inbound type (<see cref="TransportType.Tun"/> or <see cref="TransportType.Socks"/>).</summary>
     public TransportType Type { get; init; } = TransportType.Tun;
 
     /// <summary>Inbound identifier tag.</summary>
     public string Tag { get; init; } = SingBoxConfigBuilder.TunTag;
 
-    /// <summary>Windows Wintun interface name.</summary>
-    public string InterfaceName { get; init; } = string.Empty;
+    /// <summary>Windows Wintun interface name (for TUN inbounds).</summary>
+    public string? InterfaceName { get; init; }
 
-    /// <summary>Assigned IPv4 (and optional IPv6) host CIDRs.</summary>
-    public string[] Address { get; init; } = [];
+    /// <summary>Assigned IPv4 (and optional IPv6) host CIDRs (for TUN inbounds).</summary>
+    public string[]? Address { get; init; }
 
-    /// <summary>Adapter MTU in bytes.</summary>
-    public int Mtu { get; init; }
+    /// <summary>Adapter MTU in bytes (for TUN inbounds).</summary>
+    public int? Mtu { get; init; }
 
-    /// <summary>Whether <c>sing-box</c> installs default system routes automatically.</summary>
-    public bool AutoRoute { get; init; } = true;
+    /// <summary>Whether <c>sing-box</c> installs default system routes automatically (for TUN inbounds).</summary>
+    public bool? AutoRoute { get; init; }
 
-    /// <summary>Whether strict route mode enforces TUN priority.</summary>
-    public bool StrictRoute { get; init; }
+    /// <summary>Whether strict route mode enforces TUN priority (for TUN inbounds).</summary>
+    public bool? StrictRoute { get; init; }
 
-    /// <summary>TCP/IP stack implementation (<see cref="TransportType.System"/>).</summary>
-    public TransportType Stack { get; init; } = TransportType.System;
+    /// <summary>TCP/IP stack implementation (for TUN inbounds).</summary>
+    public TransportType? Stack { get; init; }
 
     /// <summary>Optional private/LAN subnets excluded from TUN routes when <c>AllowLan</c> is enabled.</summary>
     public string[]? RouteExcludeAddress { get; init; }
+
+    /// <summary>Loopback listen address (for SOCKS5 inbounds).</summary>
+    public string? Listen { get; init; }
+
+    /// <summary>Loopback listen port (for SOCKS5 inbounds).</summary>
+    public int? ListenPort { get; init; }
+
+    /// <summary>Optional RFC 1929 authentication credentials (for SOCKS5 inbounds).</summary>
+    public SocksUser[]? Users { get; init; }
 }
 
 /// <summary>Single <c>sing-box</c> outbound declaration.</summary>
@@ -203,6 +245,12 @@ public sealed class OutboundConfiguration
 
     /// <summary>Optional SOCKS protocol version string.</summary>
     public string? Version { get; init; }
+
+    /// <summary>Optional RFC 1929 SOCKS5 username.</summary>
+    public string? Username { get; init; }
+
+    /// <summary>Optional RFC 1929 SOCKS5 password.</summary>
+    public string? Password { get; init; }
 
     /// <summary>Optional network restriction (TCP only for Tor SOCKS).</summary>
     public TransportType? Network { get; init; }
@@ -239,11 +287,20 @@ public sealed class RouteRule
     /// <summary>Action applied to matching packets.</summary>
     public RouteAction Action { get; init; }
 
+    /// <summary>Optional inbound tag filter (for example <c>["direct-bridge-in"]</c>).</summary>
+    public string[]? Inbound { get; init; }
+
     /// <summary>Optional sniffed protocol filter (such as <c>"dns"</c>).</summary>
     public string? Protocol { get; init; }
 
     /// <summary>Optional transport network filter (such as UDP).</summary>
     public TransportType? Network { get; init; }
+
+    /// <summary>Optional exact domain filters used in static website-filter configs.</summary>
+    public string[]? Domain { get; init; }
+
+    /// <summary>Optional domain suffix filters used in static website-filter configs.</summary>
+    public string[]? DomainSuffix { get; init; }
 
     /// <summary>Optional exact executable path Go regular expressions.</summary>
     public string[]? ProcessPathRegex { get; init; }
@@ -277,6 +334,9 @@ public static class SingBoxConfigBuilder
 
     /// <summary>Inbound tag assigned to the Wintun interface.</summary>
     public const string TunTag = "tun-in";
+
+    /// <summary>Inbound tag assigned to the authenticated loopback SOCKS5 bridge used for direct website bypass.</summary>
+    public const string DirectBridgeInboundTag = "direct-bridge-in";
 
     /// <summary>Default TUN IPv4 host CIDR when conflict-free.</summary>
     public const string DefaultTunIpv4 = "172.19.0.1/30";
@@ -316,6 +376,9 @@ public static class SingBoxConfigBuilder
         NetworkProbe.MulticastIpv4Cidr, NetworkProbe.BroadcastIpv4Cidr, NetworkProbe.MulticastIpv6Cidr
     ];
     static readonly string[] OnionDomainSuffixes = [".onion", ".exit"];
+    static readonly string[] EchSuppressionQueryTypes = ["HTTPS", "SVCB"];
+    const string DnsRcodeNoError = "NOERROR";
+    const string DnsRcodeNxDomain = "NXDOMAIN";
 
     /// <summary>Shared snake_case JSON serializer options used by <c>sing-box</c> configuration output and tests.</summary>
     public static readonly JsonSerializerOptions SerializerOptions = new()
@@ -339,6 +402,7 @@ public static class SingBoxConfigBuilder
     /// <param name="tunIpv6Override">Conflict-checked IPv6 CIDR selected for this session.</param>
     /// <param name="interfaceNameOverride">Active Wintun interface name selected for this session.</param>
     /// <param name="excludedTunnelNames">Session tunnel names excluded from physical IPv6 probes.</param>
+    /// <param name="routerEndpoints">Optional live <see cref="DomainRouter"/> loopback endpoints enabling zero-downtime website rules.</param>
     /// <returns>Formatted <c>sing-box</c> JSON configuration document.</returns>
     public static string Build(
         SettingsValues settings,
@@ -352,7 +416,8 @@ public static class SingBoxConfigBuilder
         string? tunIpv4Override = null,
         string? tunIpv6Override = null,
         string? interfaceNameOverride = null,
-        IReadOnlySet<string>? excludedTunnelNames = null)
+        IReadOnlySet<string>? excludedTunnelNames = null,
+        DomainRouterEndpoints? routerEndpoints = null)
     {
         string activeInterfaceName = string.IsNullOrWhiteSpace(interfaceNameOverride)
             ? settings.TunInterfaceName
@@ -386,6 +451,8 @@ public static class SingBoxConfigBuilder
         string[] infrastructure = NetworkPolicy.PathPatterns(policy.TunnelInfrastructurePaths);
         string[] direct = NetworkPolicy.PathPatterns(policy.DirectPaths);
         string[] tunneled = NetworkPolicy.PathPatterns(policy.TunnelOnlyPaths ?? []);
+        bool useLiveRouter = routerEndpoints is not null;
+        OutboundTag primaryTunnelOutbound = useLiveRouter ? OutboundTag.Router : OutboundTag.Tor;
         List<RouteRule> rules = [];
 
         // Drop any packet from sing-box itself arriving on tun-in to prevent a self-routing packet loop.
@@ -398,6 +465,29 @@ public static class SingBoxConfigBuilder
         rules.Add(new() { Action = RouteAction.Reject, IpCidr = MulticastAndBroadcastRanges, Method = RejectMethodDrop });
         rules.Add(new() { Action = RouteAction.Sniff });
         rules.Add(new() { Action = RouteAction.HijackDns, Protocol = ProtocolDns });
+
+        // Loopback bridge carrying DomainRouter-approved direct website connections out through sing-box.
+        if (useLiveRouter)
+        {
+            if (includeIpv6 && !allowDirectIpv6)
+            {
+                rules.Add(new()
+                {
+                    Action = RouteAction.Reject,
+                    Inbound = [DirectBridgeInboundTag],
+                    IpCidr = [AllIpv6Cidr],
+                    Method = RejectMethodDefault,
+                    NoDrop = true
+                });
+            }
+
+            rules.Add(new()
+            {
+                Action = RouteAction.Route,
+                Inbound = [DirectBridgeInboundTag],
+                Outbound = OutboundTag.Direct
+            });
+        }
 
         if (infrastructure.Length > 0)
         {
@@ -466,25 +556,36 @@ public static class SingBoxConfigBuilder
             });
         }
 
-        if (!policy.DefaultUsesTor && tunneled.Length > 0)
-        {
-            rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = tunneled, Outbound = OutboundTag.Tor });
-        }
-
-        if (!policy.DefaultUsesTor && includeIpv6 && !allowDirectIpv6)
-        {
-            rules.Add(new() { Action = RouteAction.Reject, IpCidr = [AllIpv6Cidr], Method = RejectMethodDefault, NoDrop = true });
-        }
-
         List<DnsRule> dnsRules =
         [
-            new() { DomainSuffix = OnionDomainSuffixes, Server = ResolverTag.Onion }
+            new() { DomainSuffix = OnionDomainSuffixes, Server = ResolverTag.Onion },
+            new() { QueryType = EchSuppressionQueryTypes, Action = RouteAction.Predefined, Rcode = DnsRcodeNoError }
         ];
 
         string[] directDnsMatchers = infrastructure.Concat(direct).Distinct(StringComparer.Ordinal).ToArray();
         if (directDnsMatchers.Length > 0)
         {
             dnsRules.Add(new() { ProcessPathRegex = directDnsMatchers, Server = ResolverTag.Direct });
+        }
+
+        WebsiteFilters normalizedWebFilters = (settings.WebsiteFilters ?? WebsiteFilters.Default).Normalized();
+        if (useLiveRouter)
+        {
+            dnsRules.Add(new() { Action = RouteAction.Route, Server = ResolverTag.Policy });
+        }
+        else if (normalizedWebFilters.Enabled && normalizedWebFilters.Rules.Length > 0)
+        {
+            AddStaticWebsiteRules(normalizedWebFilters, rules, dnsRules, includeIpv6 && !allowDirectIpv6);
+        }
+
+        if (!policy.DefaultUsesTor && tunneled.Length > 0)
+        {
+            rules.Add(new() { Action = RouteAction.Route, ProcessPathRegex = tunneled, Outbound = primaryTunnelOutbound });
+        }
+
+        if (!policy.DefaultUsesTor && includeIpv6 && !allowDirectIpv6)
+        {
+            rules.Add(new() { Action = RouteAction.Reject, IpCidr = [AllIpv6Cidr], Method = RejectMethodDefault, NoDrop = true });
         }
 
         string safeLogLevel = LogLevel?.Trim().ToLowerInvariant() switch
@@ -510,77 +611,207 @@ public static class SingBoxConfigBuilder
                 .ToArray();
         }
 
+        List<DnsServer> dnsServers =
+        [
+            new()
+            {
+                Type = TransportType.Https,
+                Tag = ResolverTag.Tor,
+                Server = EncryptedDns.SelectTorResolver(upstreamDnsServers),
+                ServerPort = EncryptedDns.DefaultHttpsPort,
+                Path = EncryptedDns.DefaultDohPath,
+                Detour = OutboundTag.Tor
+            },
+            new()
+            {
+                Type = TransportType.Udp,
+                Tag = ResolverTag.Onion,
+                Server = AppConstants.LoopbackIpv4,
+                ServerPort = endpoints.DnsPort
+            },
+            new()
+            {
+                Type = TransportType.Https,
+                Tag = ResolverTag.Direct,
+                Server = EncryptedDns.SelectDirectResolver(upstreamDnsServers, allowIpv6: allowDirectIpv6),
+                ServerPort = EncryptedDns.DefaultHttpsPort,
+                Path = EncryptedDns.DefaultDohPath
+            }
+        ];
+
+        if (routerEndpoints is not null)
+        {
+            dnsServers.Add(new()
+            {
+                Type = TransportType.Udp,
+                Tag = ResolverTag.Policy,
+                Server = AppConstants.LoopbackIpv4,
+                ServerPort = routerEndpoints.DnsRouterPort
+            });
+        }
+
+        List<TunConfiguration> inbounds =
+        [
+            new()
+            {
+                Type = TransportType.Tun,
+                Tag = TunTag,
+                InterfaceName = activeInterfaceName,
+                Address = addresses,
+                Mtu = effectiveMtu,
+                AutoRoute = true,
+                StrictRoute = settings.StrictRoute,
+                Stack = TransportType.System,
+                RouteExcludeAddress = validPrivateRanges is { Length: > 0 } ? validPrivateRanges : null
+            }
+        ];
+
+        if (routerEndpoints is not null)
+        {
+            inbounds.Add(new()
+            {
+                Type = TransportType.Socks,
+                Tag = DirectBridgeInboundTag,
+                Listen = AppConstants.LoopbackIpv4,
+                ListenPort = routerEndpoints.DirectBridgePort,
+                Users =
+                [
+                    new SocksUser
+                    {
+                        Username = routerEndpoints.DirectBridgeUsername,
+                        Password = routerEndpoints.DirectBridgePassword
+                    }
+                ]
+            });
+        }
+
+        List<OutboundConfiguration> outbounds =
+        [
+            new()
+            {
+                Type = TransportType.Socks,
+                Tag = OutboundTag.Tor,
+                Server = AppConstants.LoopbackIpv4,
+                ServerPort = endpoints.SocksPort,
+                Version = SocksVersionFive,
+                Network = TransportType.Tcp
+            },
+            new()
+            {
+                Type = TransportType.Direct,
+                Tag = OutboundTag.Direct,
+                DomainResolver = ResolverTag.Direct
+            }
+        ];
+
+        if (routerEndpoints is not null)
+        {
+            outbounds.Add(new()
+            {
+                Type = TransportType.Socks,
+                Tag = OutboundTag.Router,
+                Server = AppConstants.LoopbackIpv4,
+                ServerPort = routerEndpoints.TcpRouterPort,
+                Version = SocksVersionFive,
+                Username = routerEndpoints.RouterUsername,
+                Password = routerEndpoints.RouterPassword,
+                Network = TransportType.Tcp
+            });
+        }
+
+        OutboundTag routeFinal = policy.DefaultUsesTor
+            ? (useLiveRouter ? OutboundTag.Router : normalizedWebFilters.Enabled && normalizedWebFilters.DefaultAction == WebsiteAction.Direct ? OutboundTag.Direct : OutboundTag.Tor)
+            : OutboundTag.Direct;
+
         var document = new SingBoxConfiguration
         {
             Log = new() { Level = safeLogLevel },
             Dns = new()
             {
-                Servers =
-                [
-                    new()
-                    {
-                        Type = TransportType.Https,
-                        Tag = ResolverTag.Tor,
-                        Server = EncryptedDns.SelectTorResolver(upstreamDnsServers),
-                        ServerPort = EncryptedDns.DefaultHttpsPort,
-                        Path = EncryptedDns.DefaultDohPath,
-                        Detour = OutboundTag.Tor
-                    },
-                    new()
-                    {
-                        Type = TransportType.Udp,
-                        Tag = ResolverTag.Onion,
-                        Server = AppConstants.LoopbackIpv4,
-                        ServerPort = endpoints.DnsPort
-                    },
-                    new()
-                    {
-                        Type = TransportType.Https,
-                        Tag = ResolverTag.Direct,
-                        Server = EncryptedDns.SelectDirectResolver(upstreamDnsServers, allowIpv6: allowDirectIpv6),
-                        ServerPort = EncryptedDns.DefaultHttpsPort,
-                        Path = EncryptedDns.DefaultDohPath
-                    }
-                ],
-                Rules = [.. dnsRules]
+                Servers = [.. dnsServers],
+                Rules = [.. dnsRules],
+                DisableCache = useLiveRouter ? true : null
             },
-            Inbounds =
-            [
-                new()
-                {
-                    InterfaceName = activeInterfaceName,
-                    Address = addresses,
-                    Mtu = effectiveMtu,
-                    StrictRoute = settings.StrictRoute,
-                    RouteExcludeAddress = validPrivateRanges is { Length: > 0 } ? validPrivateRanges : null
-                }
-            ],
-            Outbounds =
-            [
-                new()
-                {
-                    Type = TransportType.Socks,
-                    Tag = OutboundTag.Tor,
-                    Server = AppConstants.LoopbackIpv4,
-                    ServerPort = endpoints.SocksPort,
-                    Version = SocksVersionFive,
-                    Network = TransportType.Tcp
-                },
-                new()
-                {
-                    Type = TransportType.Direct,
-                    Tag = OutboundTag.Direct,
-                    DomainResolver = ResolverTag.Direct
-                }
-            ],
+            Inbounds = [.. inbounds],
+            Outbounds = [.. outbounds],
             Route = new()
             {
                 Rules = [.. rules],
-                Final = policy.DefaultUsesTor ? OutboundTag.Tor : OutboundTag.Direct,
+                Final = routeFinal,
                 DefaultInterface = string.IsNullOrWhiteSpace(defaultInterface) ? null : defaultInterface
             }
         };
 
         return JsonSerializer.Serialize(document, SerializerOptions);
+    }
+
+    /// <summary>Emits static <c>domain</c>/<c>domain_suffix</c> DNS and route rules when no live <see cref="DomainRouter"/> is attached.</summary>
+    /// <param name="filters">Normalized enabled website filter settings.</param>
+    /// <param name="routeRules">Route rule list being constructed.</param>
+    /// <param name="dnsRules">DNS rule list being constructed.</param>
+    /// <param name="rejectDirectIpv6">Whether direct website matches should reject IPv6 destinations.</param>
+    static void AddStaticWebsiteRules(
+        WebsiteFilters filters,
+        List<RouteRule> routeRules,
+        List<DnsRule> dnsRules,
+        bool rejectDirectIpv6)
+    {
+        foreach (WebsiteRule rule in filters.Rules)
+        {
+            if (WebsiteFilters.IsTorOnlyDomain(rule.Domain) && rule.Action == WebsiteAction.Direct)
+            {
+                continue;
+            }
+
+            if (IPAddress.TryParse(rule.Domain, out IPAddress? parsedIp))
+            {
+                string cidr = parsedIp.AddressFamily == AddressFamily.InterNetworkV6 ? $"{parsedIp}/128" : $"{parsedIp}/32";
+                switch (rule.Action)
+                {
+                    case WebsiteAction.Block:
+                        routeRules.Add(new() { Action = RouteAction.Reject, IpCidr = [cidr], Method = RejectMethodDefault, NoDrop = true });
+                        break;
+                    case WebsiteAction.Direct:
+                        if (rejectDirectIpv6 && parsedIp.AddressFamily == AddressFamily.InterNetworkV6)
+                        {
+                            routeRules.Add(new() { Action = RouteAction.Reject, IpCidr = [cidr], Method = RejectMethodDefault, NoDrop = true });
+                        }
+                        else
+                        {
+                            routeRules.Add(new() { Action = RouteAction.Route, IpCidr = [cidr], Outbound = OutboundTag.Direct });
+                        }
+
+                        break;
+                    default:
+                        routeRules.Add(new() { Action = RouteAction.Route, IpCidr = [cidr], Outbound = OutboundTag.Tor });
+                        break;
+                }
+
+                continue;
+            }
+
+            string[]? exactDomain = rule.IncludeSubdomains ? null : [rule.Domain];
+            string[]? domainSuffix = rule.IncludeSubdomains ? [rule.Domain] : null;
+            switch (rule.Action)
+            {
+                case WebsiteAction.Block:
+                    dnsRules.Add(new() { Domain = exactDomain, DomainSuffix = domainSuffix, Action = RouteAction.Predefined, Rcode = DnsRcodeNxDomain });
+                    routeRules.Add(new() { Action = RouteAction.Reject, Domain = exactDomain, DomainSuffix = domainSuffix, Method = RejectMethodDefault, NoDrop = true });
+                    break;
+                case WebsiteAction.Direct:
+                    dnsRules.Add(new() { Domain = exactDomain, DomainSuffix = domainSuffix, Action = RouteAction.Route, Server = ResolverTag.Direct });
+                    if (rejectDirectIpv6)
+                    {
+                        routeRules.Add(new() { Action = RouteAction.Reject, Domain = exactDomain, DomainSuffix = domainSuffix, IpCidr = [AllIpv6Cidr], Method = RejectMethodDefault, NoDrop = true });
+                    }
+
+                    routeRules.Add(new() { Action = RouteAction.Route, Domain = exactDomain, DomainSuffix = domainSuffix, Outbound = OutboundTag.Direct });
+                    break;
+                default:
+                    dnsRules.Add(new() { Domain = exactDomain, DomainSuffix = domainSuffix, Action = RouteAction.Route, Server = ResolverTag.Tor });
+                    routeRules.Add(new() { Action = RouteAction.Route, Domain = exactDomain, DomainSuffix = domainSuffix, Outbound = OutboundTag.Tor });
+                    break;
+            }
+        }
     }
 }

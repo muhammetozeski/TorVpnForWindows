@@ -1,10 +1,13 @@
+global using System.Buffers.Binary;
 global using System.Collections;
 global using System.Collections.Concurrent;
 global using System.Collections.Immutable;
 global using System.ComponentModel;
 global using System.Diagnostics;
 global using System.Globalization;
+global using System.IO.Compression;
 global using System.Net;
+global using System.Net.Http.Headers;
 global using System.Net.NetworkInformation;
 global using System.Net.Sockets;
 global using System.Numerics;
