@@ -188,7 +188,7 @@ public static class TlsSniParser
             {
                 headerComplete = true;
                 string rawHost = line[5..].Trim().ToString();
-                if (WebsiteFilters.TryNormalizeDomain(rawHost, out string normalized, out _, out _))
+                if (DomainRules.TryNormalizeDomain(rawHost, out string normalized, out _, out _))
                 {
                     hostName = normalized;
                     return true;
@@ -298,7 +298,7 @@ public static class TlsSniParser
             if (nameType == TlsServerNameHostName && nameLength > 0)
             {
                 string rawName = Encoding.ASCII.GetString(extensionData.Slice(offset, nameLength));
-                if (WebsiteFilters.TryNormalizeDomain(rawName, out string normalized, out _, out bool isIpLiteral) && !isIpLiteral)
+                if (DomainRules.TryNormalizeDomain(rawName, out string normalized, out _, out bool isIpLiteral) && !isIpLiteral)
                 {
                     hostName = normalized;
                     return true;

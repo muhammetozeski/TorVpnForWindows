@@ -25,19 +25,25 @@ public sealed class NetworkPolicy
     /// <summary>Infrastructure binary spellings excluding <c>sing-box.exe</c> (Tor and pluggable transports).</summary>
     public readonly IReadOnlyList<string> TunnelInfrastructurePaths;
 
-    /// <summary>Sanitized executable spellings enforced by <see cref="InternetFirewall"/>.</summary>
+    /// <summary>Sanitized whitelisted executable spellings enforced by <see cref="InternetFirewall"/> when program whitelist is active.</summary>
+    public readonly IReadOnlyList<string> InternetWhitelistPaths;
+
+    /// <summary>Sanitized blacklisted executable spellings enforced by <see cref="InternetFirewall"/> when program blacklist is active.</summary>
+    public readonly IReadOnlyList<string> InternetBlacklistPaths;
+
+    /// <summary>Primary executable spellings enforced by <see cref="InternetFirewall"/> (retained for single-mode callers).</summary>
     public readonly IReadOnlyList<string> InternetPaths;
 
-    /// <summary>Sanitized executable spellings enforced by tunnel routing rules.</summary>
+    /// <summary>Primary executable spellings enforced by tunnel routing rules.</summary>
     public readonly IReadOnlyList<string> TunnelPaths;
 
-    /// <summary>Executable spellings allowed to bypass Tor directly (populated in tunnel blacklist mode).</summary>
+    /// <summary>Executable spellings allowed to bypass Tor by default (populated when tunnel blacklist is active without program whitelist).</summary>
     public readonly IReadOnlyList<string> DirectPaths;
 
-    /// <summary>Executable spellings pinned exclusively to Tor (populated in tunnel whitelist mode, otherwise <c>null</c>).</summary>
+    /// <summary>Executable spellings pinned to Tor by default (populated whenever tunnel whitelist is active; empty when only websites are whitelisted).</summary>
     public readonly IReadOnlyList<string>? TunnelOnlyPaths;
 
-    /// <summary>Whether non-listed applications route through Tor by default.</summary>
+    /// <summary>Whether non-listed applications route through Tor by default when no website rule matches.</summary>
     public readonly bool DefaultUsesTor;
 
     /// <summary>Exact executable paths permitted by <see cref="KillSwitchGuard"/> outside the TUN adapter.</summary>
@@ -53,15 +59,36 @@ public sealed class NetworkPolicy
         HashSet<string> singBoxSet = SingBoxPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         TunnelInfrastructurePaths = InfrastructurePaths.Where(path => !singBoxSet.Contains(path)).ToArray();
 
-        InternetMode = settings.InternetLists.Mode;
-        TunnelMode = settings.TunnelLists.Mode;
-        InternetPaths = ProgramListRules.WithoutInfrastructure(
-            ProgramListRules.SpellingsOf(settings.InternetLists.ActiveEntries), binaries).ToArray();
-        TunnelPaths = ProgramListRules.WithoutInfrastructure(
-            ProgramListRules.SpellingsOf(settings.TunnelLists.ActiveEntries), binaries).ToArray();
-        DirectPaths = TunnelMode == ProgramListMode.Blacklist ? TunnelPaths : [];
-        TunnelOnlyPaths = TunnelMode == ProgramListMode.Whitelist ? TunnelPaths : null;
-        DefaultUsesTor = TunnelMode != ProgramListMode.Whitelist;
+        ProgramLists internet = settings.InternetLists;
+        ProgramLists tunnel = settings.TunnelLists;
+        InternetMode = internet.Mode;
+        TunnelMode = tunnel.Mode;
+
+        InternetBlacklistPaths = internet.BlacklistEnabled
+            ? ProgramListRules.WithoutInfrastructure(ProgramListRules.SpellingsOf(internet.Blacklist), binaries).ToArray()
+            : [];
+        HashSet<string> internetBlackSet = InternetBlacklistPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        InternetWhitelistPaths = internet.WhitelistEnabled
+            ? ProgramListRules.WithoutInfrastructure(ProgramListRules.SpellingsOf(internet.Whitelist), binaries)
+                .Where(path => !internetBlackSet.Contains(path))
+                .ToArray()
+            : [];
+        InternetPaths = internet.WhitelistEnabled ? InternetWhitelistPaths : InternetBlacklistPaths;
+
+        IReadOnlyList<string> tunnelBlackPaths = tunnel.BlacklistEnabled
+            ? ProgramListRules.WithoutInfrastructure(ProgramListRules.SpellingsOf(tunnel.Blacklist), binaries).ToArray()
+            : [];
+        HashSet<string> tunnelBlackSet = tunnelBlackPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<string> tunnelWhitePaths = tunnel.WhitelistEnabled
+            ? ProgramListRules.WithoutInfrastructure(ProgramListRules.SpellingsOf(tunnel.Whitelist), binaries)
+                .Where(path => !tunnelBlackSet.Contains(path))
+                .ToArray()
+            : [];
+
+        TunnelPaths = tunnel.WhitelistEnabled ? tunnelWhitePaths : tunnelBlackPaths;
+        DirectPaths = !tunnel.WhitelistEnabled && tunnel.BlacklistEnabled ? tunnelBlackPaths : [];
+        TunnelOnlyPaths = tunnel.WhitelistEnabled ? tunnelWhitePaths : null;
+        DefaultUsesTor = !tunnel.WhitelistEnabled;
         PermittedPaths = InfrastructurePaths.Concat(DirectPaths).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
         Log(

@@ -412,7 +412,36 @@
 
                         <ui:ProgramListsCard x:Name="InternetListsCard" Margin="0,4,0,0" />
                         <ui:ProgramListsCard x:Name="TunnelListsCard" Margin="0,10,0,0" />
-                        <ui:WebsiteFiltersCard x:Name="WebsiteFiltersCardControl" Margin="0,10,0,0" />
+
+                        <Grid Margin="0,12,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="WebsiteFilteringLabel" Grid.Column="0"
+                                       Text="Website rules enabled" VerticalAlignment="Center" />
+                            <CheckBox x:Name="WebsiteFilteringToggle" Grid.Column="1"
+                                      Style="{StaticResource Switch}"
+                                      Tag="{x:Static config:SettingDefinitions.WebsiteFilteringEnabled}"
+                                      Click="OnSettingToggled" />
+                            <Button Grid.Column="2" Style="{StaticResource SettingResetButton}"
+                                    Tag="{x:Static config:SettingDefinitions.WebsiteFilteringEnabled}"
+                                    Click="OnResetSettingClick" />
+                        </Grid>
+
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="ChromeExtensionButton" Grid.Column="0"
+                                    Margin="0,0,12,0" VerticalAlignment="Center"
+                                    Click="OnOpenChromeExtensionClick" />
+                            <TextBlock x:Name="ChromeExtensionHint" Grid.Column="1"
+                                       Style="{StaticResource Muted}" FontSize="11"
+                                       TextWrapping="Wrap" VerticalAlignment="Center" />
+                        </Grid>
 
                         <TextBlock x:Name="SectionApplication" Style="{StaticResource SectionHeader}"
                                    Text="APPLICATION" />

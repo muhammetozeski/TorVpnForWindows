@@ -166,15 +166,50 @@ internal static class Strings
     // ---- settings: program lists ----
     public static string SettingInternetLists = "İnternet erişimi";
     public static string SettingInternetListsHint =
-        "Güvenlik duvarı gibi çalışır, Tor bağlı olsa da olmasa da geçerlidir. Beyaz liste açıkken yalnızca listedeki programlar internete çıkabilir. Kara liste açıkken listedeki programlar internete hiç çıkamaz. İkisi aynı anda açık olamaz.";
+        "Güvenlik duvarı gibi çalışır; program kuralları her zaman, web sitesi kuralları Tor bağlıyken geçerlidir. Beyaz liste açıkken yalnızca listedekiler internete çıkabilir; kara liste açıkken listedekiler engellenir.";
     public static string SettingTunnelLists = "Tünel";
     public static string SettingTunnelListsHint =
-        "Beyaz liste açıkken yalnızca listedeki programlar Tor'dan geçer, diğerleri normal bağlantıdan çıkar. Kara liste açıkken listedeki programlar normal bağlantıdan çıkar, diğerleri Tor'dan geçer. İkisi aynı anda açık olamaz.";
+        "Beyaz liste açıkken yalnızca listedeki programlar ve web siteleri Tor'dan geçer. Kara liste açıkken listedeki programlar ve web siteleri (VPN istisnası) doğrudan normal bağlantıdan çıkar.";
     public static string ListWhite = "Beyaz liste";
     public static string ListBlack = "Kara liste";
     public static string ListEdit = "Düzenle";
     public static string ListCountFormat = "{0} program";
     public static string ListCountNone = "Program yok";
+    public static string ListCountWebsitesFormat = "{0} web sitesi";
+    public static string ListCountBothFormat = "{0} program, {1} web sitesi";
+    public static string ListCountEmpty = "Kural yok";
+    public static string ListTabPrograms = "Programlar";
+    public static string ListTabWebsites = "Web siteleri";
+    public static string ListFilterTargetLabel = "Düzenlenen filtre";
+    public static string WebsiteDomainPlaceholder = "Alan adı, IP veya adres (ör. gemini.google.com)";
+    public static string WebsiteScopeSubdomains = "Alt alan adları dahil";
+    public static string WebsiteScopeExact = "Yalnızca tam adres";
+    public static string WebsiteRulesHeader = "LİSTEDEKİ WEB SİTELERİ";
+    public static string WebsiteRulesEmpty =
+        "Bu listede web sitesi yok. Yukarıdan yazarak veya aşağıdaki son alan adlarından ekleyebilirsiniz.";
+    public static string WebsiteRecentHeader = "SON BAĞLANILAN ALAN ADLARI";
+    public static string WebsiteRecentEmpty =
+        "Henüz gözlenen alan adı yok (VPN bağlıyken trafik geçtikçe burada listelenir).";
+    public static string WebsiteInvalidDomain = "Geçerli bir alan adı, IP veya HTTP/HTTPS adresi girin: {0}";
+    public static string WebsiteTorOnlyCannotBypass =
+        ".onion ve .exit adresleri yalnızca Tor üzerinden çözülebilir; tünel kara listesine eklenemez.";
+    public static string WebsiteRouteDirect = "Doğrudan";
+    public static string WebsiteRouteTor = "Tor";
+    public static string WebsiteRouteBlock = "Engelli";
+    public static string WebsiteFilteringToggleLabel = "Web sitesi kuralları etkin";
+    public static string WebsiteExtensionButton = "Chrome eklentisi";
+    public static string WebsiteExtensionHint =
+        "Sol tık siteyi Tünel kara listesine (istisna) ekler/çıkarır; sağ tık detaylı filtre seçimini açar.";
+    public static string WebsiteExtensionPathCopied = "Chrome eklenti klasörü panoya kopyalandı: {0}";
+    public static string ExtensionReadOnlyProfile =
+        "Varsayılan profil salt okunurdur. Değişiklik için düzenlenebilir bir profil seçin.";
+    public static string ExtensionMenuEnabled = "Web sitesi kuralları etkin";
+    public static string ExtensionMenuOpenSelector = "Detaylı filtre seçimi (VPN programında aç)…";
+    public static string ExtensionTooltipDefault = "Tor VPN: Tünel istisnası eklemek için sol tıkla";
+    public static string ExtensionTooltipDisabled = "Tor VPN: Web sitesi kuralları pasif";
+    public static string ExtensionTooltipDirect = "Tor VPN: Tünel kara listesinde / VPN istisnası (çıkarmak için tıkla)";
+    public static string ExtensionTooltipTorRule = "Tor VPN: Tünel beyaz listesinde";
+    public static string ExtensionTooltipBlock = "Tor VPN: İnternet erişimi engelli";
 
     // ---- program list window ----
     public static string ListWindowInternetWhite = "İnternet beyaz listesi";
@@ -329,6 +364,12 @@ internal static class Strings
 
     public static string AdvAppExitShutdownTimeout = "Uygulama kapanışında tünel temizleme süresi";
 
+    public static string AdvDomainRouterSniffFirstByteTimeout = "Alan adı ilk bayt bekleme süresi";
+    public static string AdvDomainRouterSniffRecordCompletionTimeout = "Parçalı TLS/HTTP okuma zaman aşımı";
+    public static string AdvDomainRouterDnsQueryTimeout = "Alan adı yönlendirici DNS zaman aşımı";
+    public static string AdvDomainRouterRecentDomainsCapacity = "Bellekte tutulacak son alan adı sayısı";
+    public static string AdvExtensionBridgeServerPreferredPort = "Chrome eklentisi yerel bağlantı portu";
+
     // ---- log tab ----
     public static string LogCopy = "Kopyala";
     public static string LogClear = "Temizle";
@@ -351,49 +392,4 @@ internal static class Strings
     public static string ConfirmQuitTitle = "Çık";
     public static string ConfirmQuitWhileConnected =
         "Tünel açık. Çıkmak bağlantıyı kesecek. Devam edilsin mi?";
-
-    // ---- website filters & chrome extension ----
-    public static string SettingWebsiteFilters = "Web sitesi filtreleri";
-    public static string SettingWebsiteFiltersHint = "Seçilen alan adlarını Tor dışından doğrudan çıkar, Tor'da sabitle veya engelle. Değişiklikler bağlantıyı koparmadan anında uygulanır.";
-    public static string WebsiteStateActive = "Filtreleme etkin";
-    public static string WebsiteStatePassive = "Filtreleme pasif";
-    public static string WebsiteCountNone = "Kural yok";
-    public static string WebsiteCountFormat = "{0} kural";
-    public static string WebsiteResetEnabled = "Filtreleme anahtarını varsayılana sıfırla";
-    public static string WebsiteResetRules = "Tüm web sitesi kurallarını temizle";
-    public static string WebsiteExtensionButton = "Chrome eklentisi";
-    public static string WebsiteExtensionHint = "Yol panoya kopyalanır ve klasör açılır.";
-    public static string WebsiteExtensionPathCopied = "Chrome eklenti klasörü panoya kopyalandı: {0}";
-    public static string WebsiteWindowTitle = "Web sitesi filtreleri";
-    public static string WebsiteWindowHint = "Alan adlarını, alt alan adı kapsamını ve Chrome eklentisi tıklama davranışını buradan yönetin.";
-    public static string WebsiteDefaultAction = "Listede olmayan siteler";
-    public static string WebsiteChromeAddAction = "Chrome tıklaması kural eylemi";
-    public static string WebsiteChromeAddScope = "Chrome tıklaması alan adı kapsamı";
-    public static string WebsiteActionDirect = "Doğrudan (VPN istisnası)";
-    public static string WebsiteActionTor = "Tor tüneli";
-    public static string WebsiteActionBlock = "Engelle";
-    public static string WebsiteScopeSubdomains = "Alt alan adları dahil";
-    public static string WebsiteScopeExact = "Yalnızca tam adres";
-    public static string WebsiteAddScopeSiteHost = "Site adresi (www hariç)";
-    public static string WebsiteAddScopeRegistrable = "Kök alan adı";
-    public static string WebsiteAddScopeExact = "Tam adres";
-    public static string WebsiteRulesHeader = "KAYITLI KURALLAR";
-    public static string WebsiteRulesEmpty = "Henüz kayıtlı web sitesi kuralı yok. Yukarıdan ekleyin veya Chrome eklentisine tıklayın.";
-    public static string WebsiteRecentHeader = "SON ALAN ADLARI (BELLEKTE)";
-    public static string WebsiteRecentEmpty = "Henüz gözlenen alan adı yok.";
-    public static string WebsiteInvalidDomain = "Geçerli bir alan adı, IP veya HTTP/HTTPS adresi girin: {0}";
-    public static string ExtensionReadOnlyProfile = "Varsayılan profil salt okunurdur. Değişiklik için düzenlenebilir bir profil seçin.";
-    public static string ExtensionMenuEnabled = "Web sitesi filtreleme etkin";
-    public static string ExtensionTooltipDefault = "Tor VPN: Site listede değil (eklemek için tıkla)";
-    public static string ExtensionTooltipDisabled = "Tor VPN: Web sitesi filtreleme pasif";
-    public static string ExtensionTooltipDirect = "Tor VPN: Doğrudan bağlantı / VPN istisnası (çıkarmak için tıkla)";
-    public static string ExtensionTooltipTorRule = "Tor VPN: Tor tünelinde sabitli (çıkarmak için tıkla)";
-    public static string ExtensionTooltipBlock = "Tor VPN: Engellenen site (çıkarmak için tıkla)";
-
-    // ---- advanced settings (DomainRouter & ExtensionBridgeServer) ----
-    public static string AdvDomainRouterSniffFirstByteTimeout = "Alan adı ilk bayt bekleme süresi";
-    public static string AdvDomainRouterSniffRecordCompletionTimeout = "Parçalı TLS/HTTP okuma zaman aşımı";
-    public static string AdvDomainRouterDnsQueryTimeout = "Alan adı yönlendirici DNS zaman aşımı";
-    public static string AdvDomainRouterRecentDomainsCapacity = "Bellekte tutulacak son alan adı sayısı";
-    public static string AdvExtensionBridgeServerPreferredPort = "Chrome eklentisi yerel bağlantı portu";
 }

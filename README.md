@@ -43,10 +43,9 @@ configure. This covers the whole machine, including programs that have no proxy 
 | **Kill switch** | Blocks all traffic at the Windows Filtering Platform, below routing, permitting only the tunnel. If Tor drops, the block stays and the machine stays dark until Tor is back. On by default. |
 | **Exit country** | Restrict the exit relay to a chosen country, resolved against Tor's own GeoIP data. |
 | **Bridges** | obfs4, Snowflake and meek, or a list you paste in. Built-in lists are fetched from the Tor Project and cached rather than compiled in. |
-| **Tunnel lists** | A white list sends only the listed programs through Tor; a black list sends the listed programs around it. Matched by exact executable path, picked from running programs or chosen as a file. |
-| **Internet lists** | A firewall that works whether Tor is connected or not: a white list lets only the listed programs reach the internet, a black list blocks the listed ones. |
-| **Website filters** | Route selected domains directly (VPN exception), pin them to Tor, or block them live with zero tunnel restart via TLS SNI/HTTP Host inspection and ECH suppression. |
-| **Chrome extension** | Companion Manifest V3 extension: left-click toggles the active tab's website in the filter list, right-click switches website filtering active or passive. |
+| **Tunnel lists** | White and black lists for both exact executable paths and websites/IPs. A white list routes listed items through Tor; a black list routes listed items directly around Tor (VPN exception). Both switches may be active together so website exceptions override a whitelisted browser with zero tunnel restart. |
+| **Internet lists** | A firewall supporting both exact executable paths (active at all times via WFP) and websites/IPs (active while connected via DNS + TLS SNI/HTTP Host inspection across all applications, including tunnel-blacklisted ones). |
+| **Chrome extension** | Companion Manifest V3 extension: left-click toggles the active tab's website in the Tunnel black list (VPN exception); right-click toggles website rules active/passive or opens the desktop detailed filter selector. |
 | **Entry and exit** | The bridge or relay the connection enters Tor through, and the address traffic leaves from. |
 | **New circuit** | Ask Tor for fresh circuits and re-check the exit address. |
 | **Live traffic** | Download and upload speed as it happens, with the session totals underneath. |
@@ -90,17 +89,24 @@ the normal connection. Losing the tunnel revokes that direct permit as well.
 
 ### The lists
 
-Settings has two pairs of lists, each a white list and a black list with its own switch; turning
-one on turns the other off. Every entry is the exact path of an executable, resolved through the
-file system so that case, 8.3 short names, junctions and symbolic links all lead to the same
-spelling. A program with the same name somewhere else is not matched.
+Settings has two pairs of lists (**Internet** and **Tunnel**), each a white list and a black list
+with its own independent switch. Both switches on a card may be enabled together (`Both`): the white
+list defines the active scope while the black list carves exceptions out of it, and specific website
+rules take precedence over program rules. Every program entry is the exact path of an executable,
+resolved through the file system so that case, 8.3 short names, junctions and symbolic links all
+lead to the same spelling. Every website entry matches normalized domains (optionally including
+subdomains) or IP literals live via DNS interception, ECH (`HTTPS`/`SVCB`) suppression, and TLS
+ClientHello SNI / HTTP `Host` sniffing without restarting Tor or Wintun.
 
-- **Internet**: works like a firewall, connected or not. The white list lets only the listed
-  programs reach anything outside this machine; the black list blocks the listed ones. Tor, its
-  transports, sing-box, this application, the DHCP lease and connections inside the machine are
-  always allowed.
-- **Tunnel**: the white list sends only the listed programs through Tor and everything else out
-  normally; the black list sends the listed programs out normally and everything else through Tor.
+- **Internet**: works like a firewall. Program rules apply whether Tor is connected or not; website
+  rules apply while connected across all processes (including tunnel-blacklisted ones). The white
+  list lets only the listed items reach anything outside this machine; the black list blocks the
+  listed ones. Tor, its transports, sing-box, this application, the DHCP lease and connections
+  inside the machine are always allowed.
+- **Tunnel**: the white list sends only the listed programs and websites through Tor and everything
+  else out normally; the black list sends the listed programs and websites (VPN exceptions) out
+  normally and everything else through Tor. The paired Chrome extension toggles the active tab in
+  the Tunnel black list on left-click and opens this unified filter editor on right-click.
 
 Whether a program may go out at all is decided before where its traffic goes: a program the
 internet lists block stays blocked even where the tunnel would carry it.

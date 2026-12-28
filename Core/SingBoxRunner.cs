@@ -91,9 +91,9 @@ public sealed class SingBoxRunner : IAsyncDisposable
     /// <returns>Number of route failures observed since the last check.</returns>
     public int TakeRouteFailures() => Interlocked.Exchange(ref RouteFailures, 0);
 
-    /// <summary>Applies updated website filter rules live inside <see cref="DomainRouter"/> without restarting <c>sing-box.exe</c>.</summary>
-    /// <param name="filters">New website filtering settings snapshot.</param>
-    public void UpdateWebsiteFilters(WebsiteFilters filters) => ActiveRouter?.UpdateFilters(filters);
+    /// <summary>Hot-swaps unified website rules inside <see cref="DomainRouter"/> without restarting <c>sing-box.exe</c>.</summary>
+    /// <param name="settings">Updated profile settings snapshot.</param>
+    public void UpdateWebsitePolicy(SettingsValues settings) => ActiveRouter?.UpdatePolicy(settings);
 
     /// <summary>
     /// Generates <c>sing-box.json</c> and starts <c>sing-box.exe</c>, recovering automatically from
@@ -298,6 +298,11 @@ public sealed class SingBoxRunner : IAsyncDisposable
         StopRequested = true;
         DomainRouter? router = Interlocked.Exchange(ref ActiveRouter, null);
         Process? process = Interlocked.Exchange(ref ActiveProcess, null);
+        if (process is null && router is null)
+        {
+            return;
+        }
+
         Stopwatch stopwatch = Stopwatch.StartNew();
         try
         {
@@ -314,10 +319,7 @@ public sealed class SingBoxRunner : IAsyncDisposable
         finally
         {
             stopwatch.Stop();
-            if (process is not null || router is not null)
-            {
-                Log($"SingBoxRunner.StopAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
-            }
+            Log($"SingBoxRunner.StopAsync finished; elapsedMs={stopwatch.Elapsed.TotalMilliseconds:F1}", isRun: IsLogEnabled);
         }
     }
 
@@ -368,13 +370,13 @@ public sealed class SingBoxRunner : IAsyncDisposable
         bool hasGlobalIpv6 = !forceIpv4Only && NetworkProbe.HasGlobalIpv6(activeInterfaceName, SessionInterfaceNames);
         if (ActiveRouter is null)
         {
-            var router = new DomainRouter(settings.WebsiteFilters, endpoints.SocksPort, upstreamDnsServers, hasGlobalIpv6);
+            var router = new DomainRouter(settings, endpoints.SocksPort, upstreamDnsServers, hasGlobalIpv6);
             router.Start();
             ActiveRouter = router;
         }
         else
         {
-            ActiveRouter.UpdateFilters(settings.WebsiteFilters);
+            ActiveRouter.UpdatePolicy(settings);
         }
 
         string configJson = SingBoxConfigBuilder.Build(

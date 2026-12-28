@@ -4,8 +4,9 @@ using TorVpnForWindows.Localization;
 namespace TorVpnForWindows.Core;
 
 /// <summary>
-/// Loopback-only authenticated HTTP/JSON server allowing the companion Chrome MV3 extension to
-/// query website status, toggle a site rule, and flip website filtering on or off.
+/// Loopback-only authenticated HTTP/JSON server pairing the companion Chrome MV3 extension with
+/// <see cref="SettingsValues.TunnelLists"/> (left-click VPN exception toggle), master website-rule
+/// active/passive toggling, and opening the detailed desktop filter selector on right-click.
 /// </summary>
 [ShowInUISection(AdvancedSection.ProcessesAndLogging, Order = 35)]
 public sealed class ExtensionBridgeServer : IAsyncDisposable
@@ -59,6 +60,9 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
             ? AppConstants.ChromeExtensionId
             : expectedExtensionId.Trim());
     }
+
+    /// <summary>Raised when the Chrome extension requests opening the desktop detailed filter selector for an active tab URL.</summary>
+    public event Action<string?>? OpenFilterSelectorRequested;
 
     /// <summary>Actual loopback TCP port bound by this server instance.</summary>
     public int ActivePort { get; private set; }
@@ -250,13 +254,13 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
             if (Settings.IsDefaultProfile)
                 return (409, "Conflict", JsonSerializer.Serialize(new { error = Strings.ExtensionReadOnlyProfile }, JsonOptions));
 
-            string? targetUrl = TryDeserialize<TogglePayload>(request.Body)?.Url;
-            (WebsiteFilters updated, bool added, string? affectedDomain) = WebsitePolicy.ToggleUrlOrHost(Settings.Values.WebsiteFilters, targetUrl);
+            string? targetUrl = TryDeserialize<UrlPayload>(request.Body)?.Url;
+            (ProgramLists updatedTunnel, bool added, string? affectedDomain) = UnifiedWebsitePolicy.ToggleTunnelException(Settings.Values, targetUrl);
             if (affectedDomain is null)
-                return (400, "Bad Request", JsonSerializer.Serialize(new { error = "Invalid URL or hostname." }, JsonOptions));
+                return (400, "Bad Request", JsonSerializer.Serialize(new { error = "Invalid or Tor-only hostname." }, JsonOptions));
 
-            Settings.Set(SettingDefinitions.WebsiteFilters, updated);
-            Log($"Chrome extension {(added ? "added" : "removed")} website rule '{affectedDomain}'", isRun: IsLogEnabled);
+            Settings.Set(SettingDefinitions.TunnelLists, updatedTunnel);
+            Log($"Chrome extension {(added ? "added" : "removed")} tunnel blacklist exception '{affectedDomain}'", isRun: IsLogEnabled);
             return (200, "OK", BuildStatusJson(targetUrl, added, affectedDomain));
         }
 
@@ -270,9 +274,19 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
             if (payload is null)
                 return (400, "Bad Request", JsonSerializer.Serialize(new { error = "Missing enabled flag." }, JsonOptions));
 
-            Settings.Set(SettingDefinitions.WebsiteFilters, Settings.Values.WebsiteFilters with { Enabled = payload.Enabled });
-            Log($"Chrome extension set website filtering enabled={payload.Enabled}", isRun: IsLogEnabled);
+            Settings.Set(SettingDefinitions.WebsiteFilteringEnabled, payload.Enabled);
+            Log($"Chrome extension set WebsiteFilteringEnabled={payload.Enabled}", isRun: IsLogEnabled);
             return (200, "OK", BuildStatusJson(null));
+        }
+
+        if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+            request.Path.Equals("/api/websites/open-selector", StringComparison.OrdinalIgnoreCase))
+        {
+            string? targetUrl = TryDeserialize<UrlPayload>(request.Body)?.Url;
+            string? cleanDomain = DomainRules.ExtractQuickSiteRule(targetUrl)?.Domain;
+            OpenFilterSelectorRequested?.Invoke(cleanDomain);
+            Log($"Chrome extension requested detailed filter selector (domain='{cleanDomain ?? "none"}')", isRun: IsLogEnabled);
+            return (200, "OK", BuildStatusJson(targetUrl));
         }
 
         return (404, "Not Found", JsonSerializer.Serialize(new { error = "Endpoint not found." }, JsonOptions));
@@ -280,21 +294,47 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
 
     string BuildStatusJson(string? url, bool? added = null, string? affectedDomain = null)
     {
-        WebsiteFilters filters = Settings.Values.WebsiteFilters;
-        var policy = new WebsitePolicy(filters);
-        WebsiteRule? matched = string.IsNullOrWhiteSpace(url) ? null : policy.FindMatchingRule(url);
+        SettingsValues values = Settings.Values;
+        var policy = new UnifiedWebsitePolicy(values);
+        string? host = DomainRules.TryNormalizeDomain(url, out string parsedHost, out _, out _) ? parsedHost : null;
+
+        WebsiteRule? internetBlackMatch = host is null ? null : policy.InternetBlacklist.FindMatch(host);
+        WebsiteRule? internetWhiteMatch = host is null ? null : policy.InternetWhitelist.FindMatch(host);
+        WebsiteRule? tunnelBlackMatch = host is null ? null : policy.TunnelBlacklist.FindMatch(host);
+        WebsiteRule? tunnelWhiteMatch = host is null ? null : policy.TunnelWhitelist.FindMatch(host);
+
+        bool blockedByInternet = values.WebsiteFilteringEnabled && host is not null &&
+            (internetBlackMatch is not null || (policy.HasActiveInternetWebsiteWhitelist && internetWhiteMatch is null));
+        bool inTunnelBlacklist = values.WebsiteFilteringEnabled && tunnelBlackMatch is not null;
+
+        string? matchedDomain = internetBlackMatch?.Domain ?? tunnelBlackMatch?.Domain ?? tunnelWhiteMatch?.Domain ?? internetWhiteMatch?.Domain;
+        string? matchedAction = !values.WebsiteFilteringEnabled || host is null
+            ? null
+            : blockedByInternet
+                ? nameof(WebsiteAction.Block)
+                : inTunnelBlacklist && !DomainRules.IsTorOnlyDomain(host)
+                    ? nameof(WebsiteAction.Direct)
+                    : tunnelWhiteMatch is not null
+                        ? nameof(WebsiteAction.Tor)
+                        : null;
+
+        string effectiveAction = host is null
+            ? (values.TunnelLists.WhitelistEnabled ? nameof(WebsiteAction.Direct) : nameof(WebsiteAction.Tor))
+            : policy.Decide(host, programUsesTorByDefault: !values.TunnelLists.WhitelistEnabled).ToString();
+
         return JsonSerializer.Serialize(new StatusResponse(
-            filters.Enabled,
+            values.WebsiteFilteringEnabled,
+            inTunnelBlacklist && !blockedByInternet,
             VpnStateProvider().ToString(),
             LocManager.Current,
-            matched?.Domain,
-            matched?.Action.ToString(),
-            (string.IsNullOrWhiteSpace(url) ? filters.DefaultAction : policy.Decide(url)).ToString(),
-            filters.ChromeAddAction.ToString(),
+            matchedDomain,
+            matchedAction,
+            effectiveAction,
             added,
             affectedDomain,
             new StatusLabels(
                 Strings.ExtensionMenuEnabled,
+                Strings.ExtensionMenuOpenSelector,
                 Strings.ExtensionTooltipDefault,
                 Strings.ExtensionTooltipDisabled,
                 Strings.ExtensionTooltipDirect,
@@ -391,8 +431,25 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
     }
 
     sealed record HttpRequestData(string Method, string Path, Dictionary<string, string> Query, Dictionary<string, string> Headers, string Body);
-    sealed record TogglePayload(string? Url);
+    sealed record UrlPayload(string? Url);
     sealed record EnabledPayload(bool Enabled);
-    sealed record StatusLabels(string MenuEnabled, string TooltipDefault, string TooltipDisabled, string TooltipDirect, string TooltipTorRule, string TooltipBlock);
-    sealed record StatusResponse(bool Enabled, string VpnState, string Language, string? MatchedDomain, string? MatchedAction, string EffectiveAction, string ChromeAddAction, bool? Added, string? AffectedDomain, StatusLabels Labels);
+    sealed record StatusLabels(
+        string MenuEnabled,
+        string MenuOpenSelector,
+        string TooltipDefault,
+        string TooltipDisabled,
+        string TooltipDirect,
+        string TooltipTorRule,
+        string TooltipBlock);
+    sealed record StatusResponse(
+        bool Enabled,
+        bool InTunnelBlacklist,
+        string VpnState,
+        string Language,
+        string? MatchedDomain,
+        string? MatchedAction,
+        string EffectiveAction,
+        bool? Added,
+        string? AffectedDomain,
+        StatusLabels Labels);
 }

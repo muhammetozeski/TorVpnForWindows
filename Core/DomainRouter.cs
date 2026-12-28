@@ -3,18 +3,22 @@ using TorVpnForWindows.Config;
 namespace TorVpnForWindows.Core;
 
 /// <summary>Loopback TCP/UDP endpoints and ephemeral RFC 1929 credentials shared between <c>sing-box</c> and <see cref="DomainRouter"/>.</summary>
-/// <param name="TcpRouterPort">Loopback port accepting SOCKS5 traffic from <c>sing-box</c>.</param>
-/// <param name="DirectBridgePort">Loopback port of <c>sing-box</c>'s <c>direct-bridge-in</c> inbound.</param>
-/// <param name="DnsRouterPort">Loopback UDP port handling policy-aware DNS queries.</param>
-/// <param name="RouterUsername">Ephemeral username required on <paramref name="TcpRouterPort"/>.</param>
+/// <param name="TcpRouterPort">Loopback SOCKS5 port accepting tunneled and direct-inspected TCP flows from <c>sing-box</c>.</param>
+/// <param name="DirectBridgePort">Loopback port of <c>sing-box</c>'s <c>direct-bridge-in</c> SOCKS5 inbound.</param>
+/// <param name="TorDefaultDnsPort">Loopback UDP port answering DNS queries for processes whose default route is Tor.</param>
+/// <param name="DirectDefaultDnsPort">Loopback UDP port answering DNS queries for processes whose default route is Direct.</param>
+/// <param name="TorDefaultUsername">SOCKS5 username tagging TCP flows whose process default is Tor.</param>
+/// <param name="DirectDefaultUsername">SOCKS5 username tagging TCP flows whose process default is Direct.</param>
 /// <param name="RouterPassword">Ephemeral 256-bit password required on <paramref name="TcpRouterPort"/>.</param>
 /// <param name="DirectBridgeUsername">Ephemeral username required on <paramref name="DirectBridgePort"/>.</param>
 /// <param name="DirectBridgePassword">Ephemeral 256-bit password required on <paramref name="DirectBridgePort"/>.</param>
 public sealed record DomainRouterEndpoints(
     int TcpRouterPort,
     int DirectBridgePort,
-    int DnsRouterPort,
-    string RouterUsername,
+    int TorDefaultDnsPort,
+    int DirectDefaultDnsPort,
+    string TorDefaultUsername,
+    string DirectDefaultUsername,
     string RouterPassword,
     string DirectBridgeUsername,
     string DirectBridgePassword);
@@ -26,17 +30,16 @@ public sealed record DomainRouterEndpoints(
 public sealed record RecentDomainObservation(string Domain, WebsiteAction LastAction, DateTimeOffset LastSeenUtc);
 
 /// <summary>
-/// Live loopback TCP/DNS router between <c>sing-box</c> and Tor. Sniffs TLS ClientHello SNI and HTTP
-/// <c>Host</c> headers (including fragmented post-quantum TLS 1.3 records), swaps <see cref="WebsiteFilters"/>
-/// without restarting Tor or Wintun, closes only affected keep-alive sockets, and routes direct
-/// bypass flows back into <c>sing-box</c>'s authenticated <c>direct-bridge-in</c> listener.
+/// Live loopback TCP/DNS router enforcing unified <see cref="SettingsValues.InternetLists"/> and
+/// <see cref="SettingsValues.TunnelLists"/> website rules without restarting Tor or Wintun.
 /// </summary>
 [ShowInUISection(AdvancedSection.TunnelAndDns, Order = 25)]
 public sealed class DomainRouter : IAsyncDisposable
 {
     const bool IsLogEnabled = true;
-    const string DefaultRouterUsername = "sb";
-    const string DefaultDirectBridgeUsername = "dr";
+    const string TorUsername = "tor";
+    const string DirectUsername = "direct";
+    const string DirectBridgeUser = "dr";
     const int MaxInitialBufferBytes = 16384;
     const int MaxHttpSniffBytes = 8192;
     const int DnsHeaderLength = 12;
@@ -66,11 +69,12 @@ public sealed class DomainRouter : IAsyncDisposable
 
     static readonly Lock RecentGate = new();
     static readonly Dictionary<string, RecentDomainObservation> RecentDomainsMap = new(StringComparer.Ordinal);
+    static readonly byte[] TorUserBytes = Encoding.UTF8.GetBytes(TorUsername);
+    static readonly byte[] DirectUserBytes = Encoding.UTF8.GetBytes(DirectUsername);
 
     readonly int TorSocksPort;
     readonly IReadOnlyList<string> UpstreamDnsServers;
     readonly bool AllowDirectIpv6;
-    readonly byte[] ExpectedRouterUserBytes;
     readonly byte[] ExpectedRouterPassBytes;
     readonly SocketsHttpHandler TorDohHandler;
     readonly HttpClient TorDohClient;
@@ -80,21 +84,23 @@ public sealed class DomainRouter : IAsyncDisposable
     readonly Lock StateGate = new();
 
     TcpListener? TcpListener;
-    UdpClient? DnsListener;
+    UdpClient? TorDnsListener;
+    UdpClient? DirectDnsListener;
     Task? TcpAcceptTask;
-    Task? DnsReceiveTask;
+    Task? TorDnsReceiveTask;
+    Task? DirectDnsReceiveTask;
     long NextConnectionId;
-    volatile WebsitePolicy ActivePolicy;
+    volatile UnifiedWebsitePolicy ActivePolicy;
     volatile DomainRouterEndpoints ActiveEndpoints;
     int Disposed;
 
-    /// <summary>Initializes a loopback router bound to Tor's SOCKS5 port and initial website policy.</summary>
-    /// <param name="initialFilters">Initial profile website filtering settings.</param>
+    /// <summary>Initializes a loopback router bound to Tor's SOCKS5 port and initial profile settings.</summary>
+    /// <param name="initialSettings">Initial profile settings snapshot.</param>
     /// <param name="torSocksPort">Local Tor SOCKS5 listener port.</param>
     /// <param name="upstreamDnsServers">Active adapter DNS servers used for DoH resolver ordering.</param>
     /// <param name="allowDirectIpv6">Whether direct DoH forwarding may contact IPv6 resolvers.</param>
     public DomainRouter(
-        WebsiteFilters initialFilters,
+        SettingsValues initialSettings,
         int torSocksPort,
         IReadOnlyList<string> upstreamDnsServers,
         bool allowDirectIpv6 = false)
@@ -102,11 +108,10 @@ public sealed class DomainRouter : IAsyncDisposable
         TorSocksPort = torSocksPort;
         UpstreamDnsServers = [.. upstreamDnsServers];
         AllowDirectIpv6 = allowDirectIpv6;
-        ActivePolicy = new WebsitePolicy(initialFilters);
+        ActivePolicy = new UnifiedWebsitePolicy(initialSettings);
 
         string routerPassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         string directBridgePassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        ExpectedRouterUserBytes = Encoding.UTF8.GetBytes(DefaultRouterUsername);
         ExpectedRouterPassBytes = Encoding.UTF8.GetBytes(routerPassword);
 
         TorDohHandler = new SocketsHttpHandler
@@ -118,7 +123,7 @@ public sealed class DomainRouter : IAsyncDisposable
         };
         TorDohClient = new HttpClient(TorDohHandler) { Timeout = Timeout.InfiniteTimeSpan };
         ActiveEndpoints = new DomainRouterEndpoints(
-            0, 0, 0, DefaultRouterUsername, routerPassword, DefaultDirectBridgeUsername, directBridgePassword);
+            0, 0, 0, 0, TorUsername, DirectUsername, routerPassword, DirectBridgeUser, directBridgePassword);
     }
 
     /// <summary>Active loopback ports and ephemeral SOCKS5 credentials passed to <c>sing-box</c>.</summary>
@@ -147,7 +152,7 @@ public sealed class DomainRouter : IAsyncDisposable
     /// <param name="action">Routing action applied.</param>
     public static void RecordDomain(string? domain, WebsiteAction action)
     {
-        if (!WebsiteFilters.TryNormalizeDomain(domain, out string normalized, out _, out bool isIpLiteral) || isIpLiteral)
+        if (!DomainRules.TryNormalizeDomain(domain, out string normalized, out _, out bool isIpLiteral) || isIpLiteral)
         {
             return;
         }
@@ -170,7 +175,7 @@ public sealed class DomainRouter : IAsyncDisposable
         }
     }
 
-    /// <summary>Starts TCP SOCKS5 and UDP DNS loopback listeners and reserves a conflict-free <c>direct-bridge-in</c> port.</summary>
+    /// <summary>Starts TCP SOCKS5 and dual UDP DNS loopback listeners and reserves a conflict-free <c>direct-bridge-in</c> port.</summary>
     public void Start()
     {
         lock (StateGate)
@@ -184,17 +189,29 @@ public sealed class DomainRouter : IAsyncDisposable
             tcpListener.Start();
             int tcpPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
 
-            var dnsListener = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
-            int dnsPort = ((IPEndPoint?)dnsListener.Client.LocalEndPoint)?.Port
-                ?? throw new InvalidOperationException("Could not determine the local DNS router port.");
+            var torDnsListener = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            int torDnsPort = ((IPEndPoint?)torDnsListener.Client.LocalEndPoint)?.Port
+                ?? throw new InvalidOperationException("Could not determine the local Tor-default DNS router port.");
+
+            var directDnsListener = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            int directDnsPort = ((IPEndPoint?)directDnsListener.Client.LocalEndPoint)?.Port
+                ?? throw new InvalidOperationException("Could not determine the local Direct-default DNS router port.");
 
             int directBridgePort = NetworkProbe.FindFreeTcpPort(0, new HashSet<int> { tcpPort, TorSocksPort });
             TcpListener = tcpListener;
-            DnsListener = dnsListener;
-            ActiveEndpoints = ActiveEndpoints with { TcpRouterPort = tcpPort, DirectBridgePort = directBridgePort, DnsRouterPort = dnsPort };
+            TorDnsListener = torDnsListener;
+            DirectDnsListener = directDnsListener;
+            ActiveEndpoints = ActiveEndpoints with
+            {
+                TcpRouterPort = tcpPort,
+                DirectBridgePort = directBridgePort,
+                TorDefaultDnsPort = torDnsPort,
+                DirectDefaultDnsPort = directDnsPort
+            };
             TcpAcceptTask = Task.Run(() => AcceptTcpLoopAsync(tcpListener, ShutdownCancellation.Token));
-            DnsReceiveTask = Task.Run(() => ReceiveDnsLoopAsync(dnsListener, ShutdownCancellation.Token));
-            Log($"DomainRouter started (tcp={tcpPort}, dns={dnsPort}, directBridge={directBridgePort}, torSocks={TorSocksPort})", isRun: IsLogEnabled);
+            TorDnsReceiveTask = Task.Run(() => ReceiveDnsLoopAsync(torDnsListener, programUsesTorByDefault: true, ShutdownCancellation.Token));
+            DirectDnsReceiveTask = Task.Run(() => ReceiveDnsLoopAsync(directDnsListener, programUsesTorByDefault: false, ShutdownCancellation.Token));
+            Log($"DomainRouter started (tcp={tcpPort}, torDns={torDnsPort}, directDns={directDnsPort}, directBridge={directBridgePort}, torSocks={TorSocksPort})", isRun: IsLogEnabled);
         }
     }
 
@@ -214,26 +231,31 @@ public sealed class DomainRouter : IAsyncDisposable
     }
 
     /// <summary>Atomically swaps <see cref="ActivePolicy"/> and aborts only live sockets whose routing decision changed.</summary>
-    /// <param name="filters">Updated website filter settings.</param>
-    public void UpdateFilters(WebsiteFilters filters)
+    /// <param name="settings">Updated profile settings snapshot.</param>
+    public void UpdatePolicy(SettingsValues settings)
     {
-        WebsitePolicy previous = ActivePolicy;
-        var next = new WebsitePolicy(filters);
+        UnifiedWebsitePolicy previous = ActivePolicy;
+        var next = new UnifiedWebsitePolicy(settings);
         ActivePolicy = next;
 
         int evicted = 0;
         foreach (KeyValuePair<long, ActiveRelayConnection> entry in ActiveConnections)
         {
             ActiveRelayConnection connection = entry.Value;
-            if (previous.Decide(connection.Host, connection.TargetIp) != next.Decide(connection.Host, connection.TargetIp) &&
-                ActiveConnections.TryRemove(entry.Key, out ActiveRelayConnection? removed))
+            WebsiteAction before = previous.Decide(connection.Host, connection.TargetIp, connection.ProgramUsesTorByDefault);
+            WebsiteAction after = next.Decide(connection.Host, connection.TargetIp, connection.ProgramUsesTorByDefault);
+            if (before != after && ActiveConnections.TryRemove(entry.Key, out ActiveRelayConnection? removed))
             {
                 removed.Dispose();
                 evicted++;
             }
         }
 
-        Log($"DomainRouter policy updated live (enabled={next.Filters.Enabled}, default={next.Filters.DefaultAction}, rules={next.Filters.Rules.Length}, evictedSockets={evicted})", isRun: IsLogEnabled);
+        Log(
+            $"DomainRouter policy updated live (enabled={next.Enabled}, internetWhite={next.InternetWhitelist.Count}, " +
+            $"internetBlack={next.InternetBlacklist.Count}, tunnelWhite={next.TunnelWhitelist.Count}, " +
+            $"tunnelBlack={next.TunnelBlacklist.Count}, evictedSockets={evicted})",
+            isRun: IsLogEnabled);
     }
 
     /// <summary>Stops listeners, aborts tracked relays, and releases sockets and HTTP handlers.</summary>
@@ -246,23 +268,30 @@ public sealed class DomainRouter : IAsyncDisposable
 
         try { await ShutdownCancellation.CancelAsync().ConfigureAwait(false); } catch { }
         TcpListener? tcp;
-        UdpClient? dns;
+        UdpClient? torDns;
+        UdpClient? directDns;
         Task? acceptTask;
-        Task? dnsTask;
+        Task? torDnsTask;
+        Task? directDnsTask;
         lock (StateGate)
         {
             tcp = TcpListener;
-            dns = DnsListener;
+            torDns = TorDnsListener;
+            directDns = DirectDnsListener;
             acceptTask = TcpAcceptTask;
-            dnsTask = DnsReceiveTask;
+            torDnsTask = TorDnsReceiveTask;
+            directDnsTask = DirectDnsReceiveTask;
             TcpListener = null;
-            DnsListener = null;
+            TorDnsListener = null;
+            DirectDnsListener = null;
             TcpAcceptTask = null;
-            DnsReceiveTask = null;
+            TorDnsReceiveTask = null;
+            DirectDnsReceiveTask = null;
         }
 
         try { tcp?.Stop(); } catch { }
-        try { dns?.Dispose(); } catch { }
+        try { torDns?.Dispose(); } catch { }
+        try { directDns?.Dispose(); } catch { }
         foreach (KeyValuePair<long, ActiveRelayConnection> entry in ActiveConnections)
         {
             if (ActiveConnections.TryRemove(entry.Key, out ActiveRelayConnection? connection))
@@ -271,7 +300,7 @@ public sealed class DomainRouter : IAsyncDisposable
             }
         }
 
-        Task[] tasks = new[] { acceptTask, dnsTask }.OfType<Task>().ToArray();
+        Task[] tasks = new[] { acceptTask, torDnsTask, directDnsTask }.OfType<Task>().ToArray();
         if (tasks.Length > 0)
         {
             try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
@@ -305,7 +334,8 @@ public sealed class DomainRouter : IAsyncDisposable
         {
             client.NoDelay = true;
             using NetworkStream clientStream = client.GetStream();
-            if (!await Socks5Protocol.AuthenticateServerAsync(clientStream, ExpectedRouterUserBytes, ExpectedRouterPassBytes, shutdownToken).ConfigureAwait(false))
+            (bool authenticated, bool programUsesTorByDefault) = await AuthenticateRouterClientAsync(clientStream, shutdownToken).ConfigureAwait(false);
+            if (!authenticated)
             {
                 return;
             }
@@ -320,7 +350,7 @@ public sealed class DomainRouter : IAsyncDisposable
 
             (byte[] initialPayload, string? sniffedHost) = await CaptureAndSniffAsync(clientStream, shutdownToken).ConfigureAwait(false);
             string? effectiveHost = sniffedHost ?? targetDomain ?? (targetIp is not null ? LookupIpHint(targetIp) : null);
-            WebsiteAction action = ActivePolicy.Decide(effectiveHost, targetIp);
+            WebsiteAction action = ActivePolicy.Decide(effectiveHost, targetIp, programUsesTorByDefault);
             if (!string.IsNullOrWhiteSpace(effectiveHost))
             {
                 RecordDomain(effectiveHost, action);
@@ -348,9 +378,9 @@ public sealed class DomainRouter : IAsyncDisposable
             }
 
             connectionId = Interlocked.Increment(ref NextConnectionId);
-            var activeRelay = new ActiveRelayConnection(effectiveHost, targetIp, client, upstream);
+            var activeRelay = new ActiveRelayConnection(effectiveHost, targetIp, programUsesTorByDefault, client, upstream);
             ActiveConnections[connectionId] = activeRelay;
-            if (ActivePolicy.Decide(effectiveHost, targetIp) != action)
+            if (ActivePolicy.Decide(effectiveHost, targetIp, programUsesTorByDefault) != action)
             {
                 return;
             }
@@ -387,6 +417,74 @@ public sealed class DomainRouter : IAsyncDisposable
             try { upstream?.Dispose(); } catch { }
             try { client.Dispose(); } catch { }
         }
+    }
+
+    async Task<(bool Authenticated, bool ProgramUsesTorByDefault)> AuthenticateRouterClientAsync(
+        NetworkStream stream,
+        CancellationToken token)
+    {
+        byte[] header = new byte[2];
+        if (!await ReadExactStreamAsync(stream, header, token).ConfigureAwait(false) || header[0] != 0x05)
+        {
+            return (false, true);
+        }
+
+        byte[] methods = new byte[header[1]];
+        if (methods.Length > 0 && !await ReadExactStreamAsync(stream, methods, token).ConfigureAwait(false))
+        {
+            return (false, true);
+        }
+
+        if (!methods.Contains((byte)0x02))
+        {
+            await stream.WriteAsync(new byte[] { 0x05, 0xFF }, token).ConfigureAwait(false);
+            return (false, true);
+        }
+
+        await stream.WriteAsync(new byte[] { 0x05, 0x02 }, token).ConfigureAwait(false);
+        byte[] authHeader = new byte[2];
+        if (!await ReadExactStreamAsync(stream, authHeader, token).ConfigureAwait(false) || authHeader[0] != 0x01)
+        {
+            return (false, true);
+        }
+
+        byte[] userBytes = new byte[authHeader[1]];
+        byte[] passLength = new byte[1];
+        if (!await ReadExactStreamAsync(stream, userBytes, token).ConfigureAwait(false) ||
+            !await ReadExactStreamAsync(stream, passLength, token).ConfigureAwait(false))
+        {
+            return (false, true);
+        }
+
+        byte[] passBytes = new byte[passLength[0]];
+        if (!await ReadExactStreamAsync(stream, passBytes, token).ConfigureAwait(false))
+        {
+            return (false, true);
+        }
+
+        bool isTorUser = CryptographicOperations.FixedTimeEquals(userBytes, TorUserBytes);
+        bool isDirectUser = CryptographicOperations.FixedTimeEquals(userBytes, DirectUserBytes);
+        bool passValid = CryptographicOperations.FixedTimeEquals(passBytes, ExpectedRouterPassBytes);
+        bool valid = passValid && (isTorUser || isDirectUser);
+        await stream.WriteAsync(valid ? new byte[] { 0x01, 0x00 } : new byte[] { 0x01, 0x01 }, token).ConfigureAwait(false);
+        return (valid, !isDirectUser);
+    }
+
+    static async Task<bool> ReadExactStreamAsync(NetworkStream stream, byte[] buffer, CancellationToken token)
+    {
+        int offset = 0;
+        while (offset < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), token).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                return false;
+            }
+
+            offset += read;
+        }
+
+        return true;
     }
 
     static async Task<(byte[] Payload, string? Host)> CaptureAndSniffAsync(NetworkStream stream, CancellationToken shutdownToken)
@@ -472,7 +570,7 @@ public sealed class DomainRouter : IAsyncDisposable
 
     #region Policy-Aware UDP DNS
 
-    async Task ReceiveDnsLoopAsync(UdpClient listener, CancellationToken token)
+    async Task ReceiveDnsLoopAsync(UdpClient listener, bool programUsesTorByDefault, CancellationToken token)
     {
         while (!token.IsCancellationRequested)
         {
@@ -481,11 +579,16 @@ public sealed class DomainRouter : IAsyncDisposable
             catch (Exception exception) when (token.IsCancellationRequested || exception is ObjectDisposedException) { break; }
             catch (SocketException) { continue; }
             catch (Exception exception) { Log("DomainRouter DNS receive error", exception, isRun: IsLogEnabled); continue; }
-            _ = Task.Run(() => HandleDnsPacketAsync(listener, received.RemoteEndPoint, received.Buffer, token), token);
+            _ = Task.Run(() => HandleDnsPacketAsync(listener, received.RemoteEndPoint, received.Buffer, programUsesTorByDefault, token), token);
         }
     }
 
-    async Task HandleDnsPacketAsync(UdpClient listener, IPEndPoint remoteEndPoint, byte[] query, CancellationToken shutdownToken)
+    async Task HandleDnsPacketAsync(
+        UdpClient listener,
+        IPEndPoint remoteEndPoint,
+        byte[] query,
+        bool programUsesTorByDefault,
+        CancellationToken shutdownToken)
     {
         if (!EncryptedDns.TryParseWireQuestion(query, out string qname, out ushort qtype, out int questionEnd))
         {
@@ -498,7 +601,7 @@ public sealed class DomainRouter : IAsyncDisposable
             return;
         }
 
-        WebsiteAction action = ActivePolicy.Decide(qname);
+        WebsiteAction action = ActivePolicy.Decide(qname, programUsesTorByDefault: programUsesTorByDefault);
         RecordDomain(qname, action);
         if (action == WebsiteAction.Block)
         {
@@ -562,13 +665,19 @@ public sealed class DomainRouter : IAsyncDisposable
 
     sealed record IpHintEntry(string Domain, DateTimeOffset ExpiresUtc);
 
-    sealed class ActiveRelayConnection(string? host, string? targetIp, TcpClient client, TcpClient upstream) : IDisposable
+    sealed class ActiveRelayConnection(
+        string? host,
+        string? targetIp,
+        bool programUsesTorByDefault,
+        TcpClient client,
+        TcpClient upstream) : IDisposable
     {
         readonly CancellationTokenSource RelayCancellation = new();
         int Disposed;
 
         public readonly string? Host = host;
         public readonly string? TargetIp = targetIp;
+        public readonly bool ProgramUsesTorByDefault = programUsesTorByDefault;
         public CancellationToken Token => RelayCancellation.Token;
 
         public void Dispose()

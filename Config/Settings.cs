@@ -24,17 +24,20 @@ public enum BridgeMode
     Custom
 }
 
-/// <summary>Mutually exclusive filter mode for internet or tunnel program lists.</summary>
+/// <summary>Filter mode flags for internet or tunnel program and website lists.</summary>
 public enum ProgramListMode
 {
-    /// <summary>No executable list filtering is applied.</summary>
+    /// <summary>Neither whitelist nor blacklist is active.</summary>
     Off,
 
-    /// <summary>Only listed executables are permitted (internet) or routed through Tor (tunnel).</summary>
+    /// <summary>Only listed programs/websites are permitted (internet) or routed through Tor (tunnel).</summary>
     Whitelist,
 
-    /// <summary>Listed executables are blocked (internet) or bypass Tor directly (tunnel).</summary>
-    Blacklist
+    /// <summary>Listed programs/websites are blocked (internet) or bypass Tor directly (tunnel).</summary>
+    Blacklist,
+
+    /// <summary>Whitelist defines the active scope while blacklist carves exceptions out of it.</summary>
+    Both
 }
 
 /// <summary>Runtime subsystems that must react after a settings transaction commits.</summary>
@@ -53,7 +56,7 @@ public enum SettingsEffect
     /// <summary>Active Tor or Wintun session settings changed and require a reconnect.</summary>
     Connection = 4,
 
-    /// <summary>Website/domain filter rules changed and can be hot-swapped without restarting Tor or Wintun.</summary>
+    /// <summary>Website/domain filter rules changed and can be hot-swapped live inside <see cref="DomainRouter"/>.</summary>
     Websites = 8,
 
     /// <summary>All runtime subsystems must be refreshed.</summary>
@@ -306,35 +309,102 @@ public sealed record BridgeFallbacks
     }
 }
 
-/// <summary>Immutable mode and executable-path collections backing either the internet or tunnel list.</summary>
+/// <summary>Immutable mode, executable-path, and website-rule collections backing either the internet or tunnel list.</summary>
 public sealed record ProgramLists
 {
     /// <summary>Active filtering mode for this pair of lists.</summary>
     public ProgramListMode Mode { get; init; }
 
-    /// <summary>Executable paths active when <see cref="Mode"/> is <see cref="ProgramListMode.Whitelist"/>.</summary>
+    /// <summary>Executable paths active when <see cref="WhitelistEnabled"/> is <c>true</c>.</summary>
     public ImmutableArray<string> Whitelist { get; init; } = [];
 
-    /// <summary>Executable paths active when <see cref="Mode"/> is <see cref="ProgramListMode.Blacklist"/>.</summary>
+    /// <summary>Executable paths active when <see cref="BlacklistEnabled"/> is <c>true</c>.</summary>
     public ImmutableArray<string> Blacklist { get; init; } = [];
 
-    /// <summary>Executable paths currently enforced according to <see cref="Mode"/>.</summary>
-    [JsonIgnore]
-    public IReadOnlyList<string> ActiveEntries => Mode switch
-    {
-        ProgramListMode.Whitelist => Whitelist.IsDefault ? [] : Whitelist,
-        ProgramListMode.Blacklist => Blacklist.IsDefault ? [] : Blacklist,
-        _ => []
-    };
+    /// <summary>Website/domain rules active when <see cref="WhitelistEnabled"/> is <c>true</c>.</summary>
+    public ImmutableArray<WebsiteRule> WebsiteWhitelist { get; init; } = [];
 
-    /// <summary>Trims and deduplicates entries while preserving missing-file paths for future reinstalls.</summary>
+    /// <summary>Website/domain rules active when <see cref="BlacklistEnabled"/> is <c>true</c>.</summary>
+    public ImmutableArray<WebsiteRule> WebsiteBlacklist { get; init; } = [];
+
+    /// <summary>Whether the whitelist switch is turned on.</summary>
+    [JsonIgnore]
+    public bool WhitelistEnabled => Mode is ProgramListMode.Whitelist or ProgramListMode.Both;
+
+    /// <summary>Whether the blacklist switch is turned on.</summary>
+    [JsonIgnore]
+    public bool BlacklistEnabled => Mode is ProgramListMode.Blacklist or ProgramListMode.Both;
+
+    /// <summary>Executable paths currently enforced for the primary active mode (with blacklist exceptions removed in <see cref="ProgramListMode.Both"/>).</summary>
+    [JsonIgnore]
+    public IReadOnlyList<string> ActiveEntries
+    {
+        get
+        {
+            ImmutableArray<string> white = Whitelist.IsDefault ? [] : Whitelist;
+            ImmutableArray<string> black = Blacklist.IsDefault ? [] : Blacklist;
+            if (WhitelistEnabled)
+            {
+                return BlacklistEnabled && black.Length > 0
+                    ? white.Where(entry => !black.Contains(entry, StringComparer.OrdinalIgnoreCase)).ToArray()
+                    : white;
+            }
+
+            return BlacklistEnabled ? black : [];
+        }
+    }
+
+    /// <summary>Combines independent whitelist and blacklist toggle states into a <see cref="ProgramListMode"/>.</summary>
+    /// <param name="whitelistEnabled">Whether the whitelist switch is enabled.</param>
+    /// <param name="blacklistEnabled">Whether the blacklist switch is enabled.</param>
+    /// <returns>Corresponding <see cref="ProgramListMode"/>.</returns>
+    public static ProgramListMode ComposeMode(bool whitelistEnabled, bool blacklistEnabled) =>
+        (whitelistEnabled, blacklistEnabled) switch
+        {
+            (true, true) => ProgramListMode.Both,
+            (true, false) => ProgramListMode.Whitelist,
+            (false, true) => ProgramListMode.Blacklist,
+            _ => ProgramListMode.Off
+        };
+
+    /// <summary>Trims and deduplicates program and website entries while preserving missing-file paths for future reinstalls.</summary>
+    /// <param name="forbidTorOnlyBlacklist">When <c>true</c>, strips <c>.onion</c>/<c>.exit</c> entries from <see cref="WebsiteBlacklist"/>.</param>
     /// <returns>Normalized <see cref="ProgramLists"/> instance.</returns>
-    internal ProgramLists Normalized() => this with
+    internal ProgramLists Normalized(bool forbidTorOnlyBlacklist = false) => this with
     {
         Mode = Enum.IsDefined(Mode) ? Mode : ProgramListMode.Off,
         Whitelist = Clean(Whitelist),
-        Blacklist = Clean(Blacklist)
+        Blacklist = Clean(Blacklist),
+        WebsiteWhitelist = DomainRules.Clean(WebsiteWhitelist),
+        WebsiteBlacklist = DomainRules.Clean(WebsiteBlacklist, forbidTorOnlyBlacklist)
     };
+
+    /// <summary>Checks whether program-level WFP/routing rules differ between <paramref name="before"/> and <paramref name="after"/>.</summary>
+    /// <param name="before">Previous normalized list snapshot.</param>
+    /// <param name="after">Updated normalized list snapshot.</param>
+    /// <param name="emptyWhitelistChangesDefault">Whether toggling an empty program whitelist alters default routing (true for Tunnel, false for WFP when websites exist).</param>
+    /// <returns><c>true</c> when program-level enforcement must reload; <c>false</c> when only website rules changed.</returns>
+    internal static bool ProgramEnforcementChanged(ProgramLists before, ProgramLists after, bool emptyWhitelistChangesDefault)
+    {
+        ImmutableArray<string> beforeBlack = before.BlacklistEnabled && !before.Blacklist.IsDefault ? before.Blacklist : [];
+        ImmutableArray<string> afterBlack = after.BlacklistEnabled && !after.Blacklist.IsDefault ? after.Blacklist : [];
+        if (!beforeBlack.SequenceEqual(afterBlack, StringComparer.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (emptyWhitelistChangesDefault && before.WhitelistEnabled != after.WhitelistEnabled)
+        {
+            return true;
+        }
+
+        IReadOnlyList<string> beforeWhite = before.WhitelistEnabled ? before.ActiveEntries : [];
+        IReadOnlyList<string> afterWhite = after.WhitelistEnabled ? after.ActiveEntries : [];
+        bool beforeEnforcesWfpWhitelist = before.WhitelistEnabled && (beforeWhite.Count > 0 || before.WebsiteWhitelist.IsDefaultOrEmpty);
+        bool afterEnforcesWfpWhitelist = after.WhitelistEnabled && (afterWhite.Count > 0 || after.WebsiteWhitelist.IsDefaultOrEmpty);
+        return beforeEnforcesWfpWhitelist != afterEnforcesWfpWhitelist ||
+               !beforeWhite.SequenceEqual(afterWhite, StringComparer.OrdinalIgnoreCase);
+    }
 
     /// <summary>Trims entries, drops blank values, and deduplicates case-insensitively while preserving order.</summary>
     /// <param name="entries">Candidate executable path array.</param>
@@ -363,9 +433,15 @@ public sealed record ProgramLists
         ImmutableArray<string> rightWhitelist = other.Whitelist.IsDefault ? [] : other.Whitelist;
         ImmutableArray<string> leftBlacklist = Blacklist.IsDefault ? [] : Blacklist;
         ImmutableArray<string> rightBlacklist = other.Blacklist.IsDefault ? [] : other.Blacklist;
+        ImmutableArray<WebsiteRule> leftWebWhite = WebsiteWhitelist.IsDefault ? [] : WebsiteWhitelist;
+        ImmutableArray<WebsiteRule> rightWebWhite = other.WebsiteWhitelist.IsDefault ? [] : other.WebsiteWhitelist;
+        ImmutableArray<WebsiteRule> leftWebBlack = WebsiteBlacklist.IsDefault ? [] : WebsiteBlacklist;
+        ImmutableArray<WebsiteRule> rightWebBlack = other.WebsiteBlacklist.IsDefault ? [] : other.WebsiteBlacklist;
         return Mode == other.Mode &&
                leftWhitelist.SequenceEqual(rightWhitelist, StringComparer.OrdinalIgnoreCase) &&
-               leftBlacklist.SequenceEqual(rightBlacklist, StringComparer.OrdinalIgnoreCase);
+               leftBlacklist.SequenceEqual(rightBlacklist, StringComparer.OrdinalIgnoreCase) &&
+               leftWebWhite.SequenceEqual(rightWebWhite) &&
+               leftWebBlack.SequenceEqual(rightWebBlack);
     }
 
     /// <inheritdoc/>
@@ -386,6 +462,22 @@ public sealed record ProgramLists
             foreach (string item in Blacklist)
             {
                 hash.Add(item, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        if (!WebsiteWhitelist.IsDefault)
+        {
+            foreach (WebsiteRule rule in WebsiteWhitelist)
+            {
+                hash.Add(rule);
+            }
+        }
+
+        if (!WebsiteBlacklist.IsDefault)
+        {
+            foreach (WebsiteRule rule in WebsiteBlacklist)
+            {
+                hash.Add(rule);
             }
         }
 
@@ -653,14 +745,14 @@ public record SettingsValues
     /// <summary>Whether private LAN subnets bypass the Tor tunnel.</summary>
     public bool AllowLan { get; init; } = true;
 
-    /// <summary>System-wide executable whitelist/blacklist enforced by <see cref="InternetFirewall"/>.</summary>
+    /// <summary>System-wide executable and website whitelist/blacklist enforced by <see cref="InternetFirewall"/> and <see cref="DomainRouter"/>.</summary>
     public ProgramLists InternetLists { get; init; } = new();
 
-    /// <summary>Split-tunnel executable whitelist/blacklist enforced by <c>sing-box</c> and <see cref="KillSwitchGuard"/>.</summary>
+    /// <summary>Split-tunnel executable and website whitelist/blacklist enforced by <c>sing-box</c>, <see cref="KillSwitchGuard"/>, and <see cref="DomainRouter"/>.</summary>
     public ProgramLists TunnelLists { get; init; } = new();
 
-    /// <summary>Zero-downtime website/domain filter rules enforced by <see cref="DomainRouter"/> and the Chrome extension.</summary>
-    public WebsiteFilters WebsiteFilters { get; init; } = WebsiteFilters.Default;
+    /// <summary>Master switch controlling whether website rules in <see cref="InternetLists"/> and <see cref="TunnelLists"/> are actively enforced.</summary>
+    public bool WebsiteFilteringEnabled { get; init; } = true;
 
     /// <summary>Whether the application starts connecting automatically at launch.</summary>
     public bool AutoConnect { get; init; }
@@ -707,8 +799,7 @@ public record SettingsValues
             CustomBridges = CustomBridges.IsDefault ? [] : [.. BridgeProvider.CleanBridgeLines(CustomBridges)],
             BridgeFallbacks = (BridgeFallbacks ?? BridgeFallbacks.Default).Normalized(),
             InternetLists = (InternetLists ?? new()).Normalized(),
-            TunnelLists = (TunnelLists ?? new()).Normalized(),
-            WebsiteFilters = (WebsiteFilters ?? WebsiteFilters.Default).Normalized(),
+            TunnelLists = (TunnelLists ?? new()).Normalized(forbidTorOnlyBlacklist: true),
             Mtu = Mtu is >= MinMtu and <= MaxMtu ? Mtu : defaults.Mtu,
             TunInterfaceName = string.IsNullOrWhiteSpace(TunInterfaceName) ? defaults.TunInterfaceName : TunInterfaceName.Trim(),
             TorSocksPort = TorSocksPort is > 0 and <= MaxPort ? TorSocksPort : defaults.TorSocksPort,
@@ -744,7 +835,7 @@ public record SettingsValues
                AllowLan == other.AllowLan &&
                Equals(InternetLists, other.InternetLists) &&
                Equals(TunnelLists, other.TunnelLists) &&
-               Equals(WebsiteFilters, other.WebsiteFilters) &&
+               WebsiteFilteringEnabled == other.WebsiteFilteringEnabled &&
                AutoConnect == other.AutoConnect &&
                MinimizeToTray == other.MinimizeToTray &&
                StartMinimized == other.StartMinimized &&
@@ -778,7 +869,7 @@ public record SettingsValues
         hash.Add(AllowLan);
         hash.Add(InternetLists);
         hash.Add(TunnelLists);
-        hash.Add(WebsiteFilters);
+        hash.Add(WebsiteFilteringEnabled);
         hash.Add(AutoConnect);
         hash.Add(MinimizeToTray);
         hash.Add(StartMinimized);
@@ -957,26 +1048,25 @@ public static class SettingDefinitions
         static (values, enabled) => values with { AllowLan = enabled },
         SettingsEffect.Connection);
 
-    /// <summary>System-wide internet firewall program lists setting definition.</summary>
+    /// <summary>System-wide internet firewall program and website lists setting definition.</summary>
     public static readonly SettingDefinition<ProgramLists> InternetLists = new(
         static values => values.InternetLists,
         static (values, lists) => values with { InternetLists = lists },
-        SettingsEffect.Internet,
+        SettingsEffect.Internet | SettingsEffect.Websites,
         canReset: false);
 
-    /// <summary>Split-tunnel program lists setting definition.</summary>
+    /// <summary>Split-tunnel program and website lists setting definition.</summary>
     public static readonly SettingDefinition<ProgramLists> TunnelLists = new(
         static values => values.TunnelLists,
         static (values, lists) => values with { TunnelLists = lists },
-        SettingsEffect.Connection,
+        SettingsEffect.Connection | SettingsEffect.Websites,
         canReset: false);
 
-    /// <summary>Zero-downtime website/domain filtering rules setting definition.</summary>
-    public static readonly SettingDefinition<WebsiteFilters> WebsiteFilters = new(
-        static values => values.WebsiteFilters,
-        static (values, filters) => values with { WebsiteFilters = filters },
-        SettingsEffect.Websites,
-        canReset: false);
+    /// <summary>Master website-rule enforcement switch toggled from the UI or Chrome extension context menu.</summary>
+    public static readonly SettingDefinition<bool> WebsiteFilteringEnabled = new(
+        static values => values.WebsiteFilteringEnabled,
+        static (values, enabled) => values with { WebsiteFilteringEnabled = enabled },
+        SettingsEffect.Websites);
 
     /// <summary>Auto-connect on launch toggle setting definition.</summary>
     public static readonly SettingDefinition<bool> AutoConnect = new(
@@ -1028,15 +1118,40 @@ public static class SettingDefinitions
         static values => values.Advanced,
         static (values, advanced) => values with { Advanced = advanced });
 
-    /// <summary>Computes the combined <see cref="SettingsEffect"/> between two preference snapshots.</summary>
+    /// <summary>Computes the combined <see cref="SettingsEffect"/> between two preference snapshots, keeping website-only edits zero-downtime.</summary>
     /// <param name="before">Previous preference snapshot.</param>
     /// <param name="after">Updated preference snapshot.</param>
     /// <returns>Bitwise union of all affected <see cref="SettingsEffect"/> flags.</returns>
-    internal static SettingsEffect Effects(SettingsValues before, SettingsValues after) =>
-        SettingDefinition.Definitions
-            .Where(setting => setting.Changed(before, after))
-            .Aggregate(SettingsEffect.None, static (effect, setting) => effect | setting.Effect)
-        | AdvancedSettings.EffectsBetween(before.Advanced, after.Advanced);
+    internal static SettingsEffect Effects(SettingsValues before, SettingsValues after)
+    {
+        SettingsEffect effect = AdvancedSettings.EffectsBetween(before.Advanced, after.Advanced);
+        foreach (SettingDefinition setting in SettingDefinition.Definitions)
+        {
+            if (!setting.Changed(before, after))
+            {
+                continue;
+            }
+
+            if (ReferenceEquals(setting, InternetLists))
+            {
+                effect |= ProgramLists.ProgramEnforcementChanged(before.InternetLists, after.InternetLists, emptyWhitelistChangesDefault: false)
+                    ? SettingsEffect.Internet | SettingsEffect.Websites
+                    : SettingsEffect.Websites;
+            }
+            else if (ReferenceEquals(setting, TunnelLists))
+            {
+                effect |= ProgramLists.ProgramEnforcementChanged(before.TunnelLists, after.TunnelLists, emptyWhitelistChangesDefault: true)
+                    ? SettingsEffect.Connection | SettingsEffect.Websites
+                    : SettingsEffect.Websites;
+            }
+            else
+            {
+                effect |= setting.Effect;
+            }
+        }
+
+        return effect;
+    }
 }
 
 /// <summary>
@@ -1265,9 +1380,12 @@ public sealed class AppSettings
         SettingsEffect? pendingEffect = null;
         lock (Gate)
         {
-            if (UpdateLocked(setting.Write(Values, value)))
+            SettingsValues before = Values;
+            SettingsValues next = setting.Write(before, value);
+            SettingsEffect calculatedEffect = SettingDefinitions.Effects(before, next);
+            if (UpdateLocked(next))
             {
-                pendingEffect = setting.Effect;
+                pendingEffect = calculatedEffect;
             }
         }
 
@@ -1508,7 +1626,14 @@ public sealed class AppSettings
                     needsMigration = true;
                 }
 
-                profiles.Add(new(name, (legacyProfile.Settings ?? SettingDefinitions.Defaults).Normalized()));
+                SettingsValues migratedSettings = (legacyProfile.Settings ?? SettingDefinitions.Defaults).Normalized();
+                if (legacyProfile.Settings?.WebsiteFilters is { } legacyWeb)
+                {
+                    migratedSettings = MigrateLegacyWebsiteFilters(migratedSettings, legacyWeb);
+                    needsMigration = true;
+                }
+
+                profiles.Add(new(name, migratedSettings));
                 if (selected is null && legacyProfile.Id == stored.ActiveProfileId)
                 {
                     selected = name;
@@ -1645,7 +1770,94 @@ public sealed class AppSettings
         public string? Name { get; init; }
 
         /// <summary>Profile settings payload.</summary>
-        public SettingsValues? Settings { get; init; }
+        public LegacySettingsValues? Settings { get; init; }
+    }
+
+    /// <summary>Deserialization subtype capturing transient v2.3.0 <c>WebsiteFilters</c> data for one-time migration into unified lists.</summary>
+    sealed record LegacySettingsValues : SettingsValues
+    {
+        /// <summary>Legacy v2.3.0 separate website filters block, or <c>null</c> when absent.</summary>
+        public LegacyWebsiteFilters? WebsiteFilters { get; init; }
+    }
+
+    /// <summary>Legacy v2.3.0 website filter envelope migrated into <see cref="SettingsValues.InternetLists"/> and <see cref="SettingsValues.TunnelLists"/>.</summary>
+    sealed record LegacyWebsiteFilters
+    {
+        public bool Enabled { get; init; } = true;
+        public ImmutableArray<LegacyWebsiteRule> Rules { get; init; } = [];
+    }
+
+    /// <summary>Legacy v2.3.0 website rule entry.</summary>
+    sealed record LegacyWebsiteRule(string? Domain, bool IncludeSubdomains = true, string? Action = null);
+
+    /// <summary>Moves rules from a transient v2.3.0 <c>WebsiteFilters</c> block into unified Internet and Tunnel lists.</summary>
+    static SettingsValues MigrateLegacyWebsiteFilters(SettingsValues values, LegacyWebsiteFilters legacy)
+    {
+        ProgramLists internet = values.InternetLists;
+        ProgramLists tunnel = values.TunnelLists;
+
+        if (!legacy.Rules.IsDefaultOrEmpty)
+        {
+            List<WebsiteRule> internetBlack = [.. internet.WebsiteBlacklist];
+            List<WebsiteRule> tunnelWhite = [.. tunnel.WebsiteWhitelist];
+            List<WebsiteRule> tunnelBlack = [.. tunnel.WebsiteBlacklist];
+            bool addedInternetBlack = false;
+            bool addedTunnelWhite = false;
+            bool addedTunnelBlack = false;
+
+            foreach (LegacyWebsiteRule? rule in legacy.Rules)
+            {
+                if (rule is null || string.IsNullOrWhiteSpace(rule.Domain))
+                {
+                    continue;
+                }
+
+                var candidate = new WebsiteRule(rule.Domain, rule.IncludeSubdomains);
+                if (string.Equals(rule.Action, "Block", StringComparison.OrdinalIgnoreCase))
+                {
+                    internetBlack.Add(candidate);
+                    addedInternetBlack = true;
+                }
+                else if (string.Equals(rule.Action, "Tor", StringComparison.OrdinalIgnoreCase))
+                {
+                    tunnelWhite.Add(candidate);
+                    addedTunnelWhite = true;
+                }
+                else
+                {
+                    tunnelBlack.Add(candidate);
+                    addedTunnelBlack = true;
+                }
+            }
+
+            if (addedInternetBlack)
+            {
+                internet = internet with
+                {
+                    Mode = ProgramLists.ComposeMode(internet.WhitelistEnabled, blacklistEnabled: true),
+                    WebsiteBlacklist = [.. internetBlack]
+                };
+            }
+
+            if (addedTunnelWhite || addedTunnelBlack)
+            {
+                tunnel = tunnel with
+                {
+                    Mode = ProgramLists.ComposeMode(
+                        tunnel.WhitelistEnabled || addedTunnelWhite,
+                        tunnel.BlacklistEnabled || addedTunnelBlack),
+                    WebsiteWhitelist = [.. tunnelWhite],
+                    WebsiteBlacklist = [.. tunnelBlack]
+                };
+            }
+        }
+
+        return (values with
+        {
+            WebsiteFilteringEnabled = legacy.Enabled,
+            InternetLists = internet,
+            TunnelLists = tunnel
+        }).Normalized();
     }
 
     #endregion

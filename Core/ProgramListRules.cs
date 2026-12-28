@@ -99,12 +99,13 @@ public static class ProgramListRules
 
     /// <summary>Formats a concise diagnostic summary of <paramref name="lists"/> for log output.</summary>
     /// <param name="name">Logical list title (for example, <c>Internet lists</c> or <c>Tunnel lists</c>).</param>
-    /// <param name="lists">Program list mode and entries.</param>
+    /// <param name="lists">Program and website list mode and entries.</param>
     /// <returns>Single-line diagnostic description.</returns>
     public static string Describe(string name, ProgramLists lists) => lists.Mode switch
     {
-        ProgramListMode.Whitelist => $"{name}: white list, {lists.Whitelist.Length} program(s)",
-        ProgramListMode.Blacklist => $"{name}: black list, {lists.Blacklist.Length} program(s)",
+        ProgramListMode.Whitelist => $"{name}: white list, {lists.Whitelist.Length} program(s), {lists.WebsiteWhitelist.Length} website(s)",
+        ProgramListMode.Blacklist => $"{name}: black list, {lists.Blacklist.Length} program(s), {lists.WebsiteBlacklist.Length} website(s)",
+        ProgramListMode.Both => $"{name}: white+black list, white={lists.Whitelist.Length}p/{lists.WebsiteWhitelist.Length}w, black={lists.Blacklist.Length}p/{lists.WebsiteBlacklist.Length}w",
         _ => $"{name}: off"
     };
 

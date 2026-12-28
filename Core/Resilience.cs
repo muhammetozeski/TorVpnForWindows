@@ -90,6 +90,10 @@ internal static class Resilience
     /// <param name="totalTimeout">Overall pipeline time limit, or <c>null</c> to use <see cref="DefaultTotalTimeout"/>.</param>
     /// <param name="retryDelay">Initial retry backoff delay, or <c>null</c> to use <see cref="AsyncRetryDelay"/>.</param>
     /// <param name="operationName">Operation identifier recorded in attempt and retry logs.</param>
+    /// <param name="logRoutineAttempts">
+    /// <c>true</c> to log per-attempt start/finish records; <c>false</c> on high-frequency packet paths
+    /// so only retries and abandoned-task faults are logged.
+    /// </param>
     /// <returns>The value produced by the successful attempt.</returns>
     public static async Task<T> ExecuteResilientlyAsync<T>(
         Func<CancellationToken, Task<T>> operation,
@@ -99,7 +103,8 @@ internal static class Resilience
         TimeSpan? attemptTimeout = null,
         TimeSpan? totalTimeout = null,
         TimeSpan? retryDelay = null,
-        [CallerMemberName] string operationName = "")
+        [CallerMemberName] string operationName = "",
+        bool logRoutineAttempts = true)
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(shouldRetry);
@@ -150,7 +155,7 @@ internal static class Resilience
                 bool completed = false;
                 try
                 {
-                    if (IsLogEnabled)
+                    if (IsLogEnabled && logRoutineAttempts)
                     {
                         LogSafely($"operation={operationName}; state=attempt-started; attempt={attempt}", isRun: IsLogEnabled);
                     }
@@ -173,7 +178,7 @@ internal static class Resilience
                 finally
                 {
                     attemptStopwatch.Stop();
-                    if (IsLogEnabled)
+                    if (IsLogEnabled && logRoutineAttempts)
                     {
                         LogSafely(
                             $"operation={operationName}; state=attempt-finished; attempt={attempt}; completed={completed}; elapsedMs={attemptStopwatch.Elapsed.TotalMilliseconds:F3}",
@@ -185,7 +190,7 @@ internal static class Resilience
         finally
         {
             totalStopwatch.Stop();
-            if (IsLogEnabled)
+            if (IsLogEnabled && logRoutineAttempts)
             {
                 LogSafely(
                     $"operation={operationName}; state=resilience-finished; attempts={attemptNumber}; elapsedMs={totalStopwatch.Elapsed.TotalMilliseconds:F3}",
@@ -194,7 +199,7 @@ internal static class Resilience
         }
     }
 
-    /// <inheritdoc cref="ExecuteResilientlyAsync{T}(Func{CancellationToken, Task{T}}, Func{Exception, bool}, CancellationToken, int?, TimeSpan?, TimeSpan?, TimeSpan?, string)"/>
+    /// <inheritdoc cref="ExecuteResilientlyAsync{T}(Func{CancellationToken, Task{T}}, Func{Exception, bool}, CancellationToken, int?, TimeSpan?, TimeSpan?, TimeSpan?, string, bool)"/>
     public static Task ExecuteResilientlyAsync(
         Func<CancellationToken, Task> operation,
         Func<Exception, bool> shouldRetry,
@@ -203,14 +208,15 @@ internal static class Resilience
         TimeSpan? attemptTimeout = null,
         TimeSpan? totalTimeout = null,
         TimeSpan? retryDelay = null,
-        [CallerMemberName] string operationName = "")
+        [CallerMemberName] string operationName = "",
+        bool logRoutineAttempts = true)
     {
         ArgumentNullException.ThrowIfNull(operation);
         return ExecuteResilientlyAsync(async token =>
         {
             await operation(token).ConfigureAwait(false);
             return true;
-        }, shouldRetry, cancellationToken, retryCount, attemptTimeout, totalTimeout, retryDelay, operationName);
+        }, shouldRetry, cancellationToken, retryCount, attemptTimeout, totalTimeout, retryDelay, operationName, logRoutineAttempts);
     }
 
     /// <summary>Clamps a timeout value into Polly's legal positive duration range.</summary>

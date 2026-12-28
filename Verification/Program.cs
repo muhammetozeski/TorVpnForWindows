@@ -42,6 +42,7 @@ internal static class Program
             SparseAndAdvancedSettings(folder);
             LocalizationAndThemeContracts();
             MainWindowLogAndTrafficPipeline(folder);
+            WebsiteCases.RunAll(folder);
             if (settingsOnly)
             {
                 Console.WriteLine("Settings verification passed.");
@@ -52,7 +53,6 @@ internal static class Program
             Bridges();
             Paths(folder);
             ConnectivityGuard(folder);
-            WebsiteCases.RunAsync(folder, FindRepoSingBox()).GetAwaiter().GetResult();
             Check(
                 ControlCases.RunAsync(Path.Combine(folder, "control")).GetAwaiter().GetResult() == 0,
                 "Control protocol and entry-address cases");

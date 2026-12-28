@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <strings>
   <LanguageName>English</LanguageName>
+  <Version>2.3.1</Version>
   <s name="ErrorStartupFailed">The application could not start. Details were recorded in the log file.</s>
   <s name="ErrorActionFailed">The operation could not complete. Details are in the log; existing settings were preserved.</s>
   <s name="ErrorSettingsCorrupt">The settings file could not be read and was left untouched; the application started with temporary recovery settings.</s>
@@ -128,14 +129,44 @@
   <s name="SettingStartMinimized">Start minimized</s>
 
   <s name="SettingInternetLists">Internet access</s>
-  <s name="SettingInternetListsHint">Works like a firewall, whether Tor is connected or not. With the white list on, only the listed programs can reach the internet. With the black list on, the listed programs cannot reach it at all. Only one of them can be on.</s>
+  <s name="SettingInternetListsHint">Works like a firewall; program rules apply at all times and website rules apply while connected. When the white list is on, only listed items may reach the internet; when the black list is on, listed items are blocked.</s>
   <s name="SettingTunnelLists">Tunnel</s>
-  <s name="SettingTunnelListsHint">With the white list on, only the listed programs go through Tor and everything else uses the normal connection. With the black list on, the listed programs use the normal connection and everything else goes through Tor. Only one of them can be on.</s>
+  <s name="SettingTunnelListsHint">When the white list is on, only listed programs and websites go through Tor. When the black list is on, listed programs and websites (VPN exceptions) go out directly.</s>
   <s name="ListWhite">White list</s>
   <s name="ListBlack">Black list</s>
   <s name="ListEdit">Edit</s>
   <s name="ListCountFormat">{0} program(s)</s>
   <s name="ListCountNone">No programs</s>
+  <s name="ListCountWebsitesFormat">{0} websites</s>
+  <s name="ListCountBothFormat">{0} programs, {1} websites</s>
+  <s name="ListCountEmpty">No entries</s>
+  <s name="ListTabPrograms">Programs</s>
+  <s name="ListTabWebsites">Websites</s>
+  <s name="ListFilterTargetLabel">Active filter list</s>
+  <s name="WebsiteDomainPlaceholder">Domain, IP, or URL (e.g. gemini.google.com)</s>
+  <s name="WebsiteScopeSubdomains">Include subdomains</s>
+  <s name="WebsiteScopeExact">Exact host only</s>
+  <s name="WebsiteRulesHeader">WEBSITES ON THIS LIST</s>
+  <s name="WebsiteRulesEmpty">No websites on this list. Add one above or pick from recent domains below.</s>
+  <s name="WebsiteRecentHeader">RECENT DOMAINS</s>
+  <s name="WebsiteRecentEmpty">No domains observed yet (domains appear here as traffic flows while connected).</s>
+  <s name="WebsiteInvalidDomain">Enter a valid domain, IP address, or HTTP/HTTPS URL: {0}</s>
+  <s name="WebsiteTorOnlyCannotBypass">.onion and .exit addresses can only resolve inside Tor and cannot be added to the tunnel black list.</s>
+  <s name="WebsiteRouteDirect">Direct</s>
+  <s name="WebsiteRouteTor">Tor</s>
+  <s name="WebsiteRouteBlock">Blocked</s>
+  <s name="WebsiteFilteringToggleLabel">Website rules active</s>
+  <s name="WebsiteExtensionButton">Chrome extension</s>
+  <s name="WebsiteExtensionHint">Left-click toggles the site in the Tunnel black list (exception); right-click opens detailed filter selection.</s>
+  <s name="WebsiteExtensionPathCopied">Chrome extension folder copied to clipboard: {0}</s>
+  <s name="ExtensionReadOnlyProfile">The Default profile is read-only. Select an editable profile to make changes.</s>
+  <s name="ExtensionMenuEnabled">Website rules active</s>
+  <s name="ExtensionMenuOpenSelector">Detailed filter selection (open in VPN app)…</s>
+  <s name="ExtensionTooltipDefault">Tor VPN: Left-click to add tunnel exception</s>
+  <s name="ExtensionTooltipDisabled">Tor VPN: Website rules paused</s>
+  <s name="ExtensionTooltipDirect">Tor VPN: In Tunnel black list / VPN exception (click to remove)</s>
+  <s name="ExtensionTooltipTorRule">Tor VPN: In Tunnel white list</s>
+  <s name="ExtensionTooltipBlock">Tor VPN: Blocked by Internet access list</s>
 
   <s name="ListWindowInternetWhite">Internet white list</s>
   <s name="ListWindowInternetWhiteHint">With the white list on, only these programs can reach the internet.</s>
@@ -284,6 +315,12 @@
 
   <s name="AdvAppExitShutdownTimeout">Application exit tunnel teardown timeout</s>
 
+  <s name="AdvDomainRouterSniffFirstByteTimeout">Domain router first-byte sniff timeout</s>
+  <s name="AdvDomainRouterSniffRecordCompletionTimeout">Fragmented TLS/HTTP record sniff timeout</s>
+  <s name="AdvDomainRouterDnsQueryTimeout">Domain router DNS query timeout</s>
+  <s name="AdvDomainRouterRecentDomainsCapacity">Recent domains retained in memory</s>
+  <s name="AdvExtensionBridgeServerPreferredPort">Chrome extension local bridge port</s>
+
   <s name="LogCopy">Copy</s>
   <s name="LogClear">Clear</s>
   <s name="LogOpenFolder">Open folder</s>
@@ -301,47 +338,4 @@
   <s name="ErrorNeedsAdmin">This program needs administrator rights to create the network adapter.</s>
   <s name="ConfirmQuitTitle">Quit</s>
   <s name="ConfirmQuitWhileConnected">The tunnel is up. Quitting will disconnect it. Continue?</s>
-
-  <s name="SettingWebsiteFilters">Website filters</s>
-  <s name="SettingWebsiteFiltersHint">Bypass Tor directly, pin to Tor, or block selected domains. Changes apply instantly without dropping the tunnel.</s>
-  <s name="WebsiteStateActive">Filtering active</s>
-  <s name="WebsiteStatePassive">Filtering paused</s>
-  <s name="WebsiteCountNone">No rules</s>
-  <s name="WebsiteCountFormat">{0} rule(s)</s>
-  <s name="WebsiteResetEnabled">Reset filtering switch to default</s>
-  <s name="WebsiteResetRules">Clear all website rules</s>
-  <s name="WebsiteExtensionButton">Chrome extension</s>
-  <s name="WebsiteExtensionHint">Copies the path and opens the folder.</s>
-  <s name="WebsiteExtensionPathCopied">Chrome extension folder copied: {0}</s>
-  <s name="WebsiteWindowTitle">Website filters</s>
-  <s name="WebsiteWindowHint">Manage domains, subdomain scope, and Chrome extension click behavior here.</s>
-  <s name="WebsiteDefaultAction">Unlisted websites</s>
-  <s name="WebsiteChromeAddAction">Chrome click rule action</s>
-  <s name="WebsiteChromeAddScope">Chrome click domain scope</s>
-  <s name="WebsiteActionDirect">Direct (VPN exception)</s>
-  <s name="WebsiteActionTor">Tor tunnel</s>
-  <s name="WebsiteActionBlock">Block</s>
-  <s name="WebsiteScopeSubdomains">Include subdomains</s>
-  <s name="WebsiteScopeExact">Exact host only</s>
-  <s name="WebsiteAddScopeSiteHost">Site host (strip www)</s>
-  <s name="WebsiteAddScopeRegistrable">Registrable root domain</s>
-  <s name="WebsiteAddScopeExact">Exact host</s>
-  <s name="WebsiteRulesHeader">SAVED RULES</s>
-  <s name="WebsiteRulesEmpty">No website rules saved yet. Add one above or click the Chrome extension icon.</s>
-  <s name="WebsiteRecentHeader">RECENT DOMAINS (IN MEMORY)</s>
-  <s name="WebsiteRecentEmpty">No domains observed yet.</s>
-  <s name="WebsiteInvalidDomain">Enter a valid domain, IP literal, or HTTP/HTTPS URL: {0}</s>
-  <s name="ExtensionReadOnlyProfile">The Default profile is read-only. Select an editable profile to make changes.</s>
-  <s name="ExtensionMenuEnabled">Website filtering active</s>
-  <s name="ExtensionTooltipDefault">Tor VPN: Site not listed (click to add)</s>
-  <s name="ExtensionTooltipDisabled">Tor VPN: Website filtering paused</s>
-  <s name="ExtensionTooltipDirect">Tor VPN: Direct bypass / VPN exception (click to remove)</s>
-  <s name="ExtensionTooltipTorRule">Tor VPN: Pinned to Tor tunnel (click to remove)</s>
-  <s name="ExtensionTooltipBlock">Tor VPN: Blocked site (click to remove)</s>
-
-  <s name="AdvDomainRouterSniffFirstByteTimeout">Domain router first-byte sniff timeout</s>
-  <s name="AdvDomainRouterSniffRecordCompletionTimeout">Fragmented TLS/HTTP sniff completion timeout</s>
-  <s name="AdvDomainRouterDnsQueryTimeout">Domain router DNS query timeout</s>
-  <s name="AdvDomainRouterRecentDomainsCapacity">In-memory recent domains capacity</s>
-  <s name="AdvExtensionBridgeServerPreferredPort">Chrome extension loopback bridge port</s>
 </strings>

@@ -64,7 +64,7 @@ public sealed class InternetFirewall : IDisposable
                 DiscoveredInfrastructure.Add(spelling);
             }
 
-            if (Session is not null && Lists?.Mode == ProgramListMode.Whitelist)
+            if (Session is not null && EnforceProgramWhitelist(Lists))
             {
                 foreach (string spelling in spellings)
                 {
@@ -112,6 +112,12 @@ public sealed class InternetFirewall : IDisposable
         }
     }
 
+    /// <summary>Determines whether <paramref name="lists"/> requires WFP default-deny executable whitelisting.</summary>
+    static bool EnforceProgramWhitelist(ProgramLists? lists) =>
+        lists is not null &&
+        lists.WhitelistEnabled &&
+        (!lists.Whitelist.IsDefaultOrEmpty || lists.WebsiteWhitelist.IsDefaultOrEmpty);
+
     /// <summary>Builds and swaps the replacement WFP internet-list session when the effective configuration changes.</summary>
     /// <param name="lists">Target internet whitelist/blacklist configuration.</param>
     /// <param name="binaries">Resolved helper binaries always permitted in whitelist mode.</param>
@@ -119,27 +125,31 @@ public sealed class InternetFirewall : IDisposable
     {
         DiscoveredInfrastructure.RemoveWhere(Binaries.IsFaulty);
 
-        if (lists.Mode == ProgramListMode.Off && AppliedConfiguration == nameof(ProgramListMode.Off))
+        bool enforceWhitelist = EnforceProgramWhitelist(lists);
+        bool enforceBlacklist = !enforceWhitelist && lists.BlacklistEnabled && !lists.Blacklist.IsDefaultOrEmpty;
+        bool activeWfp = enforceWhitelist || enforceBlacklist;
+
+        if (!activeWfp && AppliedConfiguration == nameof(ProgramListMode.Off))
         {
             return;
         }
 
         IReadOnlyList<string> entries = [];
         string configuration;
-        if (lists.Mode == ProgramListMode.Off)
+        if (!activeWfp)
         {
             configuration = nameof(ProgramListMode.Off);
         }
         else
         {
             var policy = new NetworkPolicy(new SettingsValues { InternetLists = lists }, binaries);
-            entries = policy.InternetPaths;
+            entries = enforceWhitelist ? policy.InternetWhitelistPaths : policy.InternetBlacklistPaths;
             string[] allInfrastructure = policy.InfrastructurePaths
                 .Concat(DiscoveredInfrastructure)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            configuration = $"{lists.Mode}#" +
+            configuration = $"{(enforceWhitelist ? "Whitelist" : "Blacklist")}#" +
                 string.Join("|", entries.Concat(allInfrastructure)
                     .Select(static entry => $"{entry.ToUpperInvariant()}:{File.Exists(entry)}")
                     .Order(StringComparer.Ordinal)) + "#" +
@@ -158,14 +168,14 @@ public sealed class InternetFirewall : IDisposable
 
         try
         {
-            if (lists.Mode != ProgramListMode.Off)
+            if (activeWfp)
             {
                 nextSession = WfpSession.Open(
                     AppConstants.DisplayName,
                     "Internet list filters, removed when the process exits.",
                     "Internet lists");
 
-                if (lists.Mode == ProgramListMode.Blacklist)
+                if (!enforceWhitelist)
                 {
                     BuildBlacklist(nextSession, entries);
                 }

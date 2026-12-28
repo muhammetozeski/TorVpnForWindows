@@ -23,9 +23,9 @@
 
     <ApplicationManifest>app.manifest</ApplicationManifest>
 
-    <Version>2.3.0</Version>
-    <AssemblyVersion>2.3.0.0</AssemblyVersion>
-    <FileVersion>2.3.0.0</FileVersion>
+    <Version>2.3.1</Version>
+    <AssemblyVersion>2.3.1.0</AssemblyVersion>
+    <FileVersion>2.3.1.0</FileVersion>
     <Product>Tor VPN for Windows</Product>
     <AssemblyTitle>Tor VPN for Windows</AssemblyTitle>
     <Description>Routes all Windows traffic through the Tor network using a TUN adapter.</Description>
@@ -63,9 +63,9 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <Compile Remove="Verification\**\*.cs;publish\**\*.cs" />
+    <Compile Remove="Verification\**\*.cs;publish\**\*.cs;ChromeExtension\**\*" />
     <Page Remove="Verification\**\*.xaml;publish\**\*.xaml" />
-    <None Remove="Localization\lang.en.xml" />
+    <None Remove="Localization\lang.en.xml;ChromeExtension\**\*" />
 
     <!--
       WithCulture="false" is not optional here. The SDK reads a file named <name>.<culture>.<ext>
@@ -121,27 +121,28 @@
   <PropertyGroup>
     <ToolsDirectory>$(MSBuildProjectDirectory)\AppData\Tools</ToolsDirectory>
     <ToolsArchive>$(BaseIntermediateOutputPath)payload.zip</ToolsArchive>
-    <ExtensionDirectory>$(MSBuildProjectDirectory)\ChromeExtension</ExtensionDirectory>
-    <ExtensionArchive>$(BaseIntermediateOutputPath)extension.zip</ExtensionArchive>
+    <ChromeExtensionDirectory>$(MSBuildProjectDirectory)\ChromeExtension</ChromeExtensionDirectory>
+    <ChromeExtensionArchive>$(BaseIntermediateOutputPath)extension.zip</ChromeExtensionArchive>
   </PropertyGroup>
   <ItemGroup>
     <ToolFile Include="$(ToolsDirectory)\**\*" />
-    <ExtensionFile Include="$(ExtensionDirectory)\**\*" Exclude="$(ExtensionDirectory)\config.js" />
+    <ChromeExtensionFile Include="$(ChromeExtensionDirectory)\**\*" />
   </ItemGroup>
   <Target Name="PackTools" Inputs="@(ToolFile)" Outputs="$(ToolsArchive)" Condition="'$(_TargetAssemblyProjectName)' == ''">
     <Error Condition="'@(ToolFile)' == ''" Text="Tools are missing. Run the tools preparation script." />
     <MakeDir Directories="$(BaseIntermediateOutputPath)" />
     <ZipDirectory SourceDirectory="$(ToolsDirectory)" DestinationFile="$(ToolsArchive)" Overwrite="true" />
   </Target>
-  <Target Name="EmbedTools" BeforeTargets="PrepareForBuild" DependsOnTargets="PackTools" Condition="'$(_TargetAssemblyProjectName)' == ''">
-    <ItemGroup><EmbeddedResource Include="$(ToolsArchive)" LogicalName="TorVpnForWindows.payload.zip" Visible="false" /></ItemGroup>
-  </Target>
-  <Target Name="PackExtension" Inputs="@(ExtensionFile)" Outputs="$(ExtensionArchive)" Condition="'$(_TargetAssemblyProjectName)' == ''">
+  <Target Name="PackChromeExtension" Inputs="@(ChromeExtensionFile)" Outputs="$(ChromeExtensionArchive)" Condition="'$(_TargetAssemblyProjectName)' == ''">
+    <Error Condition="'@(ChromeExtensionFile)' == ''" Text="ChromeExtension files are missing." />
     <MakeDir Directories="$(BaseIntermediateOutputPath)" />
-    <ZipDirectory SourceDirectory="$(ExtensionDirectory)" DestinationFile="$(ExtensionArchive)" Overwrite="true" />
+    <ZipDirectory SourceDirectory="$(ChromeExtensionDirectory)" DestinationFile="$(ChromeExtensionArchive)" Overwrite="true" />
   </Target>
-  <Target Name="EmbedExtension" BeforeTargets="PrepareForBuild" DependsOnTargets="PackExtension" Condition="'$(_TargetAssemblyProjectName)' == ''">
-    <ItemGroup><EmbeddedResource Include="$(ExtensionArchive)" LogicalName="TorVpnForWindows.extension.zip" Visible="false" /></ItemGroup>
+  <Target Name="EmbedTools" BeforeTargets="PrepareForBuild" DependsOnTargets="PackTools;PackChromeExtension" Condition="'$(_TargetAssemblyProjectName)' == ''">
+    <ItemGroup>
+      <EmbeddedResource Include="$(ToolsArchive)" LogicalName="TorVpnForWindows.payload.zip" Visible="false" />
+      <EmbeddedResource Include="$(ChromeExtensionArchive)" LogicalName="TorVpnForWindows.extension.zip" Visible="false" />
+    </ItemGroup>
   </Target>
 
 </Project>

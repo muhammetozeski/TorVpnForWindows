@@ -123,7 +123,7 @@ static class Socks5Protocol
                     return (false, null, null, 0);
                 }
 
-                if (WebsiteFilters.TryNormalizeDomain(Encoding.ASCII.GetString(domainBytes), out string normalized, out _, out bool isIpLiteral))
+                if (DomainRules.TryNormalizeDomain(Encoding.ASCII.GetString(domainBytes), out string normalized, out _, out bool isIpLiteral))
                 {
                     if (isIpLiteral) ip = normalized; else domain = normalized;
                 }

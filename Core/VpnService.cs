@@ -2177,7 +2177,7 @@ public sealed class VpnService : IAsyncDisposable
 
                 if (effect.HasFlag(SettingsEffect.Websites))
                 {
-                    ActiveSingBox?.UpdateWebsiteFilters(Settings.Values.WebsiteFilters);
+                    ActiveSingBox?.UpdateWebsitePolicy(Settings.Values);
                 }
 
                 if (effect.HasFlag(SettingsEffect.Connection))

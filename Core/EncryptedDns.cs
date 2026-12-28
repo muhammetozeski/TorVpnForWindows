@@ -881,7 +881,8 @@ public static class EncryptedDns
                     retryCount: viaTor ? 0 : Math.Max(0, QueryRetryCount),
                     attemptTimeout: effectiveTimeout,
                     totalTimeout: totalTimeout,
-                    operationName: nameof(ForwardWireQueryAsync)).ConfigureAwait(false);
+                    operationName: nameof(ForwardWireQueryAsync),
+                    logRoutineAttempts: false).ConfigureAwait(false);
 
                 UnhealthyResolvers.TryRemove(resolver, out _);
                 return payload;
@@ -939,7 +940,7 @@ public static class EncryptedDns
     /// <param name="offset">Byte offset updated past the name field in the outer stream.</param>
     /// <param name="name">Decoded dot-joined domain name when successful.</param>
     /// <returns><c>true</c> when the name decoded within packet and pointer-jump bounds; otherwise <c>false</c>.</returns>
-    internal static bool TryReadName(ReadOnlySpan<byte> packet, ref int offset, out string name)
+    static bool TryReadName(ReadOnlySpan<byte> packet, ref int offset, out string name)
     {
         name = string.Empty;
         List<string> labels = [];
@@ -1000,7 +1001,7 @@ public static class EncryptedDns
     /// <param name="packet">Complete DNS wire packet.</param>
     /// <param name="offset">Current byte offset updated past the name field.</param>
     /// <returns><c>true</c> when the name bounds are valid; otherwise <c>false</c>.</returns>
-    internal static bool TrySkipName(ReadOnlySpan<byte> packet, ref int offset)
+    static bool TrySkipName(ReadOnlySpan<byte> packet, ref int offset)
     {
         int jumps = 0;
         while (offset < packet.Length && jumps++ < MaxDnsPointerJumps)
