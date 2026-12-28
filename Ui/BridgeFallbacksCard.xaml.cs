@@ -108,12 +108,32 @@ public partial class BridgeFallbacksCard : UserControl
         CancelActiveDrag();
         HintText.Text = Strings.BridgeFallbackHint;
         AddStepButton.Content = Strings.BridgeFallbackAddStep;
-        ResetButton.ToolTip = Strings.SettingReset;
+        AddStepButton.ToolTip = Strings.TipBridgeFallbackAddStep;
+        ResetButton.ToolTip = Strings.TipBridgeFallbackReset;
         PrimaryBadgeText.Text = Strings.BridgeFallbackStartLabel;
+        PrimaryTimeoutBox.ToolTip = Strings.TipBridgeFallbackPrimaryTimeout;
         PrimarySuffixText.Text = Strings.BridgeFallbackIfFailsSuffix;
         EndActionLabel.Text = Strings.BridgeFallbackEndLabel;
+        EndActionLabel.ToolTip = Strings.TipBridgeFallbackEndCombo;
+        ComboTooltip.SetMenuDescription(EndActionCombo, Strings.TipBridgeFallbackEndCombo);
         Render();
     }
+
+    /// <summary>Returns the localized detailed tooltip description for <paramref name="mode"/>.</summary>
+    /// <param name="mode">Bridge transport mode.</param>
+    /// <param name="hasCustomBridges">Whether custom bridge lines are configured on the active profile.</param>
+    /// <returns>Localized option explanation text.</returns>
+    public static string DescriptionFor(BridgeMode mode, bool hasCustomBridges = true) => mode switch
+    {
+        BridgeMode.None => Strings.TipBridgeNoneItem,
+        BridgeMode.Obfs4 => Strings.TipBridgeObfs4Item,
+        BridgeMode.Snowflake => Strings.TipBridgeSnowflakeItem,
+        BridgeMode.Meek => Strings.TipBridgeMeekItem,
+        BridgeMode.Custom => hasCustomBridges
+            ? Strings.TipBridgeCustomItem
+            : $"{Strings.TipBridgeCustomItem} {Strings.TipBridgeCustomEmptyNote}",
+        _ => string.Empty
+    };
 
     /// <summary>Returns the localized display label for a <see cref="BridgeMode"/>.</summary>
     /// <param name="mode">Bridge transport mode.</param>
@@ -149,14 +169,30 @@ public partial class BridgeFallbacksCard : UserControl
 
             List<SelectionOption<BridgeFallbackEndAction>> endChoices =
             [
-                new(BridgeFallbackEndAction.RestartChain, Strings.BridgeFallbackEndRestart),
-                new(BridgeFallbackEndAction.StayObfs4, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeObfs4)),
-                new(BridgeFallbackEndAction.StayMeek, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeMeek)),
-                new(BridgeFallbackEndAction.StaySnowflake, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeSnowflake)),
-                new(BridgeFallbackEndAction.StayCustom, string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeCustom))
+                new(
+                    BridgeFallbackEndAction.RestartChain,
+                    Strings.BridgeFallbackEndRestart,
+                    Strings.TipBridgeFallbackEndRestartItem),
+                new(
+                    BridgeFallbackEndAction.StayObfs4,
+                    string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeObfs4),
+                    string.Format(CultureInfo.CurrentCulture, Strings.TipBridgeFallbackEndStayItemFormat, Strings.BridgeObfs4)),
+                new(
+                    BridgeFallbackEndAction.StayMeek,
+                    string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeMeek),
+                    string.Format(CultureInfo.CurrentCulture, Strings.TipBridgeFallbackEndStayItemFormat, Strings.BridgeMeek)),
+                new(
+                    BridgeFallbackEndAction.StaySnowflake,
+                    string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeSnowflake),
+                    string.Format(CultureInfo.CurrentCulture, Strings.TipBridgeFallbackEndStayItemFormat, Strings.BridgeSnowflake)),
+                new(
+                    BridgeFallbackEndAction.StayCustom,
+                    string.Format(CultureInfo.CurrentCulture, Strings.BridgeFallbackEndStayFormat, Strings.BridgeCustom),
+                    string.Format(CultureInfo.CurrentCulture, Strings.TipBridgeFallbackEndStayItemFormat, Strings.BridgeCustom))
             ];
             EndActionCombo.ItemsSource = endChoices;
             EndActionCombo.SelectedItem = endChoices.FirstOrDefault(option => option.Value == EndAction) ?? endChoices[0];
+            ComboTooltip.Refresh(EndActionCombo);
 
             RowsPanel.Children.Clear();
             StepTimeoutEditors.Clear();
@@ -216,7 +252,8 @@ public partial class BridgeFallbacksCard : UserControl
             FontWeight = FontWeights.Bold,
             FontSize = 13,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 6, 0)
+            Margin = new Thickness(0, 0, 6, 0),
+            ToolTip = Strings.TipBridgeFallbackDragGrip
         };
         Grid.SetColumn(grip, 0);
 
@@ -234,7 +271,8 @@ public partial class BridgeFallbacksCard : UserControl
                 mode,
                 mode == BridgeMode.Custom && !HasCustomBridges
                     ? $"{LabelFor(mode)} {Strings.BridgeFallbackCustomEmpty}"
-                    : LabelFor(mode)))
+                    : LabelFor(mode),
+                DescriptionFor(mode, HasCustomBridges)))
             .ToList();
 
         var modeCombo = new ComboBox
@@ -245,6 +283,8 @@ public partial class BridgeFallbacksCard : UserControl
             Margin = new Thickness(0, 0, 6, 0),
             Opacity = step.Enabled ? 1.0 : DisabledComboOpacity
         };
+        ComboTooltip.SetMenuDescription(modeCombo, Strings.TipBridgeFallbackStepModeCombo);
+        ComboTooltip.Refresh(modeCombo);
         modeCombo.SelectionChanged += (_, _) =>
         {
             if (UpdatingControls || row.Tag is not int rowIndex || modeCombo.SelectedItem is not SelectionOption<BridgeMode> picked)
@@ -269,7 +309,8 @@ public partial class BridgeFallbacksCard : UserControl
             Padding = new Thickness(5, 3, 5, 3),
             HorizontalContentAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Cursor = Cursors.IBeam
+            Cursor = Cursors.IBeam,
+            ToolTip = Strings.TipBridgeFallbackStepTimeout
         };
         void CommitStepTimeout()
         {
@@ -321,7 +362,8 @@ public partial class BridgeFallbacksCard : UserControl
             Style = (Style)FindResource(SwitchStyleResourceKey),
             IsChecked = step.Enabled,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 6, 0)
+            Margin = new Thickness(0, 0, 6, 0),
+            ToolTip = Strings.TipBridgeFallbackStepToggle
         };
         toggle.Click += (_, arguments) =>
         {
@@ -347,7 +389,8 @@ public partial class BridgeFallbacksCard : UserControl
             Content = "\u2715",
             Padding = new Thickness(7, 2, 7, 2),
             FontSize = 11,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = Strings.TipBridgeFallbackStepRemove
         };
         removeButton.Click += (_, arguments) =>
         {

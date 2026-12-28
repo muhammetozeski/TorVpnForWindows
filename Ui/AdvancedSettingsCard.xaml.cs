@@ -57,7 +57,11 @@ public partial class AdvancedSettingsCard : UserControl
     {
         TitleText.Text = Strings.AdvancedCardTitle;
         HintText.Text = Strings.AdvancedCardHint;
+        HeaderBar.ToolTip = Strings.TipAdvancedHeader;
         ResetAllButton.Content = Strings.AdvancedResetAll;
+        ResetAllButton.ToolTip = Strings.TipAdvancedResetAll;
+        SearchBox.ToolTip = Strings.TipAdvancedSearch;
+        ClearSearchButton.ToolTip = Strings.TipAdvancedClearSearch;
         SearchPlaceholder.Text = Strings.AdvancedSearchPlaceholder;
         EmptyMatchText.Text = Strings.AdvancedNoMatch;
 
@@ -339,6 +343,7 @@ public partial class AdvancedSettingsCard : UserControl
                 Height = EnumComboHeight,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            ComboTooltip.SetMenuDescription(combo, entry.DisplayDescription);
             combo.SelectionChanged += (_, _) =>
             {
                 if (IsBinding || !IsEditable || combo.SelectedItem is not SelectionOption<object> picked)
@@ -492,7 +497,7 @@ public partial class AdvancedSettingsCard : UserControl
         }
     }
 
-    /// <summary>Populates <paramref name="row"/>'s tooltip with its technical key, compiled default, and valid numeric bounds.</summary>
+    /// <summary>Populates <paramref name="row"/>'s tooltip with its localized explanation, technical key, compiled default, and valid numeric bounds.</summary>
     /// <param name="row">Row view binding to update.</param>
     static void UpdateRowTooltip(RowBinding row)
     {
@@ -503,7 +508,15 @@ public partial class AdvancedSettingsCard : UserControl
             Strings.AdvancedDefaultTooltipFormat,
             entry.FormatValue(entry.CodeDefault) + unit);
 
-        List<string> lines = [entry.Key, defaultText];
+        List<string> lines = [];
+        if (!string.IsNullOrWhiteSpace(entry.DisplayDescription))
+        {
+            lines.Add(entry.DisplayDescription.Trim());
+            lines.Add(string.Empty);
+        }
+
+        lines.Add(entry.Key);
+        lines.Add(defaultText);
         if (!double.IsNaN(entry.Attribute.Min) && !double.IsNaN(entry.Attribute.Max))
         {
             lines.Add(string.Format(
@@ -513,7 +526,15 @@ public partial class AdvancedSettingsCard : UserControl
                 entry.Attribute.Max.ToString("0.###", CultureInfo.InvariantCulture) + unit));
         }
 
-        row.RowBorder.ToolTip = string.Join(Environment.NewLine, lines);
+        string tooltip = string.Join(Environment.NewLine, lines);
+        row.RowBorder.ToolTip = tooltip;
+        ToolTipService.SetInitialShowDelay(row.RowBorder, 250);
+        ToolTipService.SetShowDuration(row.RowBorder, 25000);
+        if (row.Editor is ComboBox combo)
+        {
+            ComboTooltip.SetMenuDescription(combo, entry.DisplayDescription);
+            ComboTooltip.Refresh(combo);
+        }
     }
 
     #endregion

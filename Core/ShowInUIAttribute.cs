@@ -71,6 +71,7 @@ public sealed class ShowInUIAttribute(string? timeSpanFactory = null) : Attribut
 public sealed partial class ShowInUIEntry
 {
     const string LocalizedTitlePrefix = "Adv";
+    const string LocalizedTipPrefix = "AdvTip";
     const string NumberDisplayFormat = "0.######";
     const int RoundingDigits = 6;
     const double FloatingEqualityTolerance = 1e-6;
@@ -112,6 +113,7 @@ public sealed partial class ShowInUIEntry
     readonly Func<double, TimeSpan>? FromTimeUnit;
     readonly Func<TimeSpan, double>? ToTimeUnit;
     readonly FieldInfo? LocalizedTitleField;
+    readonly FieldInfo? LocalizedTipField;
     readonly FieldInfo? LocalizedUnitField;
 
     /// <summary>Captures the compiled default, unit converters, and localization bindings for one reflected setting.</summary>
@@ -148,6 +150,7 @@ public sealed partial class ShowInUIEntry
         CodeDefault = CloneValue(getter());
         FallbackTitle = HumanizePascalCase(memberName);
         LocalizedTitleField = typeof(Strings).GetField(LocalizedTitlePrefix + typeName + memberName, StringFieldFlags);
+        LocalizedTipField = typeof(Strings).GetField(LocalizedTipPrefix + typeName + memberName, StringFieldFlags);
 
         if (valueType == typeof(TimeSpan))
         {
@@ -176,6 +179,9 @@ public sealed partial class ShowInUIEntry
 
     /// <summary>Localized display label in the active UI language, or <see cref="FallbackTitle"/> if absent.</summary>
     public string DisplayTitle => (LocalizedTitleField?.GetValue(null) as string) ?? FallbackTitle;
+
+    /// <summary>Optional localized detailed tooltip explanation for this advanced setting.</summary>
+    public string? DisplayDescription => LocalizedTipField?.GetValue(null) as string;
 
     /// <summary>Localized unit suffix in the active UI language, or empty string for dimensionless values.</summary>
     public string UnitLabel => (LocalizedUnitField?.GetValue(null) as string) ?? string.Empty;

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <strings>
   <LanguageName>English</LanguageName>
-  <Version>2.3.1</Version>
+  <Version>2.3.2</Version>
   <s name="ErrorStartupFailed">The application could not start. Details were recorded in the log file.</s>
   <s name="ErrorActionFailed">The operation could not complete. Details are in the log; existing settings were preserved.</s>
   <s name="ErrorSettingsCorrupt">The settings file could not be read and was left untouched; the application started with temporary recovery settings.</s>
@@ -142,26 +142,20 @@
   <s name="ListCountEmpty">No entries</s>
   <s name="ListTabPrograms">Programs</s>
   <s name="ListTabWebsites">Websites</s>
-  <s name="ListFilterTargetLabel">Active filter list</s>
   <s name="WebsiteDomainPlaceholder">Domain, IP, or URL (e.g. gemini.google.com)</s>
   <s name="WebsiteScopeSubdomains">Include subdomains</s>
   <s name="WebsiteScopeExact">Exact host only</s>
   <s name="WebsiteRulesHeader">WEBSITES ON THIS LIST</s>
-  <s name="WebsiteRulesEmpty">No websites on this list. Add one above or pick from recent domains below.</s>
-  <s name="WebsiteRecentHeader">RECENT DOMAINS</s>
-  <s name="WebsiteRecentEmpty">No domains observed yet (domains appear here as traffic flows while connected).</s>
+  <s name="WebsiteRulesEmpty">No websites on this list. Type a domain, IP, or URL above and click Add.</s>
   <s name="WebsiteInvalidDomain">Enter a valid domain, IP address, or HTTP/HTTPS URL: {0}</s>
   <s name="WebsiteTorOnlyCannotBypass">.onion and .exit addresses can only resolve inside Tor and cannot be added to the tunnel black list.</s>
-  <s name="WebsiteRouteDirect">Direct</s>
-  <s name="WebsiteRouteTor">Tor</s>
-  <s name="WebsiteRouteBlock">Blocked</s>
   <s name="WebsiteFilteringToggleLabel">Website rules active</s>
   <s name="WebsiteExtensionButton">Chrome extension</s>
-  <s name="WebsiteExtensionHint">Left-click toggles the site in the Tunnel black list (exception); right-click opens detailed filter selection.</s>
+  <s name="WebsiteExtensionHint">Left-click toggles the site in the Tunnel black list (exception); right-click opens it in any filter list.</s>
   <s name="WebsiteExtensionPathCopied">Chrome extension folder copied to clipboard: {0}</s>
   <s name="ExtensionReadOnlyProfile">The Default profile is read-only. Select an editable profile to make changes.</s>
   <s name="ExtensionMenuEnabled">Website rules active</s>
-  <s name="ExtensionMenuOpenSelector">Detailed filter selection (open in VPN app)…</s>
+  <s name="ExtensionMenuOpenSelector">Edit in filter list…</s>
   <s name="ExtensionTooltipDefault">Tor VPN: Left-click to add tunnel exception</s>
   <s name="ExtensionTooltipDisabled">Tor VPN: Website rules paused</s>
   <s name="ExtensionTooltipDirect">Tor VPN: In Tunnel black list / VPN exception (click to remove)</s>
@@ -318,8 +312,176 @@
   <s name="AdvDomainRouterSniffFirstByteTimeout">Domain router first-byte sniff timeout</s>
   <s name="AdvDomainRouterSniffRecordCompletionTimeout">Fragmented TLS/HTTP record sniff timeout</s>
   <s name="AdvDomainRouterDnsQueryTimeout">Domain router DNS query timeout</s>
-  <s name="AdvDomainRouterRecentDomainsCapacity">Recent domains retained in memory</s>
   <s name="AdvExtensionBridgeServerPreferredPort">Chrome extension local bridge port</s>
+
+  <s name="TipProfileCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipProfileDefaultItem">[TOOLTIP_PENDING]</s>
+  <s name="TipProfileCustomItem">[TOOLTIP_PENDING]</s>
+  <s name="TipNewProfileButton">[TOOLTIP_PENDING]</s>
+  <s name="TipProfileNameBox">[TOOLTIP_PENDING]</s>
+  <s name="TipProfileShortcutButton">[TOOLTIP_PENDING]</s>
+
+  <s name="TipLanguageCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipLanguageSystemItem">[TOOLTIP_PENDING]</s>
+  <s name="TipLanguageExplicitItemFormat">[TOOLTIP_PENDING] {0}</s>
+
+  <s name="TipExitCountryCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipExitCountryAnyItem">[TOOLTIP_PENDING]</s>
+  <s name="TipExitCountrySpecificItemFormat">[TOOLTIP_PENDING] {0} ({1})</s>
+
+  <s name="TipBridgeCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeNoneItem">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeObfs4Item">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeSnowflakeItem">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeMeekItem">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeCustomItem">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeCustomEmptyNote">[TOOLTIP_PENDING]</s>
+
+  <s name="TipMeekFrontCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipMeekFrontDefaultItem">[TOOLTIP_PENDING]</s>
+  <s name="TipMeekFrontMixedItem">[TOOLTIP_PENDING]</s>
+  <s name="TipMeekFrontSpecificItemFormat">[TOOLTIP_PENDING] {0} ({1})</s>
+  <s name="TipCustomBridgeBox">[TOOLTIP_PENDING]</s>
+
+  <s name="TipKillSwitch">[TOOLTIP_PENDING]</s>
+  <s name="TipStrictRoute">[TOOLTIP_PENDING]</s>
+  <s name="TipAllowLan">[TOOLTIP_PENDING]</s>
+  <s name="TipWebsiteFilteringToggle">[TOOLTIP_PENDING]</s>
+  <s name="TipChromeExtensionButton">[TOOLTIP_PENDING]</s>
+  <s name="TipAutoConnect">[TOOLTIP_PENDING]</s>
+  <s name="TipMinimizeToTray">[TOOLTIP_PENDING]</s>
+  <s name="TipStartMinimized">[TOOLTIP_PENDING]</s>
+  <s name="TipTunNameBox">[TOOLTIP_PENDING]</s>
+  <s name="TipMtuBox">[TOOLTIP_PENDING]</s>
+
+  <s name="TipBridgeFallbackAddStep">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackReset">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackPrimaryTimeout">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackStepModeCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackStepTimeout">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackStepToggle">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackStepRemove">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackDragGrip">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackEndCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackEndRestartItem">[TOOLTIP_PENDING]</s>
+  <s name="TipBridgeFallbackEndStayItemFormat">[TOOLTIP_PENDING] {0}</s>
+
+  <s name="TipInternetWhiteEdit">[TOOLTIP_PENDING]</s>
+  <s name="TipInternetWhiteToggle">[TOOLTIP_PENDING]</s>
+  <s name="TipInternetWhiteReset">[TOOLTIP_PENDING]</s>
+  <s name="TipInternetBlackEdit">[TOOLTIP_PENDING]</s>
+  <s name="TipInternetBlackToggle">[TOOLTIP_PENDING]</s>
+  <s name="TipInternetBlackReset">[TOOLTIP_PENDING]</s>
+  <s name="TipInternetModeReset">[TOOLTIP_PENDING]</s>
+
+  <s name="TipTunnelWhiteEdit">[TOOLTIP_PENDING]</s>
+  <s name="TipTunnelWhiteToggle">[TOOLTIP_PENDING]</s>
+  <s name="TipTunnelWhiteReset">[TOOLTIP_PENDING]</s>
+  <s name="TipTunnelBlackEdit">[TOOLTIP_PENDING]</s>
+  <s name="TipTunnelBlackToggle">[TOOLTIP_PENDING]</s>
+  <s name="TipTunnelBlackReset">[TOOLTIP_PENDING]</s>
+  <s name="TipTunnelModeReset">[TOOLTIP_PENDING]</s>
+
+  <s name="TipAdvancedHeader">[TOOLTIP_PENDING]</s>
+  <s name="TipAdvancedSearch">[TOOLTIP_PENDING]</s>
+  <s name="TipAdvancedClearSearch">[TOOLTIP_PENDING]</s>
+  <s name="TipAdvancedResetAll">[TOOLTIP_PENDING]</s>
+
+  <s name="TipWebsiteScopeSubdomains">[TOOLTIP_PENDING]</s>
+  <s name="TipWebsiteScopeExact">[TOOLTIP_PENDING]</s>
+  <s name="TipWebsiteRemoveButton">[TOOLTIP_PENDING]</s>
+  <s name="TipListWindowActiveToggle">[TOOLTIP_PENDING]</s>
+  <s name="TipListTabPrograms">[TOOLTIP_PENDING]</s>
+  <s name="TipListTabWebsites">[TOOLTIP_PENDING]</s>
+  <s name="TipListProgramSearch">[TOOLTIP_PENDING]</s>
+  <s name="TipListProgramRefresh">[TOOLTIP_PENDING]</s>
+  <s name="TipListProgramBrowse">[TOOLTIP_PENDING]</s>
+  <s name="TipWebsiteDomainInput">[TOOLTIP_PENDING]</s>
+  <s name="TipWebsiteScopeCombo">[TOOLTIP_PENDING]</s>
+  <s name="TipWebsiteAddButton">[TOOLTIP_PENDING]</s>
+  <s name="TipListWindowClose">[TOOLTIP_PENDING]</s>
+
+  <s name="AdvTipVpnServiceRetryBackoffSeconds">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceStageSwitchDelay">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceMinStageRemainingSlice">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceNewIdentityDelay">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceStallPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceStallByteThreshold">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceDefaultStallAllowance">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceMeekStallAllowance">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceSnowflakeStallAllowance">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceNetworkWaitPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceHealthCheckInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceHealthFailuresBeforeGivingUp">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceRouteFailuresBeforeGivingUp">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceTunnelProbeUrls">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceTunnelProbeAttempts">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceTunnelProbeConnectTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceTunnelProbeRequestTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceTunnelProbeRetryDelay">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceStatsPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceStatsErrorDelay">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceMaxConsecutivePreControlFailures">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceShutdownCommandGateTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceDiscoveryFastWindow">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceDiscoveryFastPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipVpnServiceDiscoverySlowPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipNetworkWatcherSettleTime">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipResilienceSyncMaxRetries">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipResilienceSyncRetryDelay">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipResilienceAsyncDefaultRetries">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipResilienceAsyncRetryDelay">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipResilienceDefaultAttemptTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipResilienceDefaultTotalTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorRunnerBootstrapPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorRunnerEarlyBridgeFailureMaxProgress">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorRunnerControlPortTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorRunnerControlPortPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorControlClientCookiePollAttempts">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorControlClientCookiePollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorControlClientCommandTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipTorControlClientReaderStopTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipBridgeProviderCacheLifetime">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipBridgeProviderDirectPlanTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipBridgeProviderRefreshConnectTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipBridgeProviderRefreshRequestTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipBridgeNameResolverMaxConcurrentLookups">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSessionEndpointsOnionMapRange">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxRunnerAdapterGoneTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxRunnerAdapterUpTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxRunnerAdapterPollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxRunnerAdapterAddressSettleDelay">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxRunnerMaxRecoveryAttempts">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxConfigBuilderTunIpv4">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxConfigBuilderTunIpv6">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxConfigBuilderLogLevel">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipSingBoxConfigBuilderPrivateRanges">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipEncryptedDnsDefaultResolvers">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipEncryptedDnsTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipEncryptedDnsQueryRetryCount">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipEncryptedDnsTotalTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipEncryptedDnsConnectTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipEncryptedDnsUnhealthyResolverCooldown">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipEncryptedDnsMaxCnameDepth">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipNetworkProbeAdapterGonePollInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipWfpSessionTransactionTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipExitIpCheckerConnectTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipExitIpCheckerRequestTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipChildProcessGracefulStopTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipChildProcessKillAttemptTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipChildProcessKillTotalTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipChildProcessJobTerminateTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipChildProcessRegistryLeftoverKillTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipBinariesVersionProbeTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipLoggerMaxInMemory">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipLoggerMaxFileBytes">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipLoggerRepeatsBeforeCollapsing">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipLoggerRepeatSummaryInterval">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipAppExitShutdownTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipDomainRouterSniffFirstByteTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipDomainRouterSniffRecordCompletionTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipDomainRouterDnsQueryTimeout">[TOOLTIP_PENDING]</s>
+  <s name="AdvTipExtensionBridgeServerPreferredPort">[TOOLTIP_PENDING]</s>
 
   <s name="LogCopy">Copy</s>
   <s name="LogClear">Clear</s>

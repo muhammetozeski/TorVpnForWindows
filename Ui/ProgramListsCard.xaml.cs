@@ -25,10 +25,26 @@ public partial class ProgramListsCard : UserControl
     /// <summary>Raised when the user clicks Edit on either row (<c>true</c> for whitelist, <c>false</c> for blacklist).</summary>
     public event Action<bool>? EditRequested;
 
-    /// <summary>Localized display texts bound to this card.</summary>
+    /// <summary>Localized display texts and per-control tooltips bound to this card.</summary>
     /// <param name="Title">Card heading text.</param>
     /// <param name="Hint">Explanatory card subtitle.</param>
-    public sealed record CardTexts(string Title, string Hint);
+    /// <param name="WhiteEditTooltip">Tooltip explaining what editing the whitelist opens.</param>
+    /// <param name="WhiteToggleTooltip">Tooltip explaining the concrete effect of enabling the whitelist switch.</param>
+    /// <param name="WhiteResetTooltip">Tooltip explaining what resetting whitelist entries clears.</param>
+    /// <param name="BlackEditTooltip">Tooltip explaining what editing the blacklist opens.</param>
+    /// <param name="BlackToggleTooltip">Tooltip explaining the concrete effect of enabling the blacklist switch.</param>
+    /// <param name="BlackResetTooltip">Tooltip explaining what resetting blacklist entries clears.</param>
+    /// <param name="ModeResetTooltip">Tooltip explaining what resetting both switches does while preserving entries.</param>
+    public sealed record CardTexts(
+        string Title,
+        string Hint,
+        string WhiteEditTooltip,
+        string WhiteToggleTooltip,
+        string WhiteResetTooltip,
+        string BlackEditTooltip,
+        string BlackToggleTooltip,
+        string BlackResetTooltip,
+        string ModeResetTooltip);
 
     #region Public Operations
 
@@ -50,9 +66,15 @@ public partial class ProgramListsCard : UserControl
         BlackLabel.Text = Strings.ListBlack;
         WhiteEditButton.Content = Strings.ListEdit;
         BlackEditButton.Content = Strings.ListEdit;
-        WhiteResetButton.ToolTip = Strings.ListResetEntries;
-        BlackResetButton.ToolTip = Strings.ListResetEntries;
-        ModeResetButton.ToolTip = Strings.ListResetMode;
+        WhiteEditButton.ToolTip = texts.WhiteEditTooltip;
+        BlackEditButton.ToolTip = texts.BlackEditTooltip;
+        WhiteToggle.ToolTip = texts.WhiteToggleTooltip;
+        BlackToggle.ToolTip = texts.BlackToggleTooltip;
+        WhiteLabel.ToolTip = texts.WhiteToggleTooltip;
+        BlackLabel.ToolTip = texts.BlackToggleTooltip;
+        WhiteResetButton.ToolTip = texts.WhiteResetTooltip;
+        BlackResetButton.ToolTip = texts.BlackResetTooltip;
+        ModeResetButton.ToolTip = texts.ModeResetTooltip;
 
         Render();
     }

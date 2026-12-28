@@ -180,31 +180,24 @@ internal static class Strings
     public static string ListCountEmpty = "Kural yok";
     public static string ListTabPrograms = "Programlar";
     public static string ListTabWebsites = "Web siteleri";
-    public static string ListFilterTargetLabel = "Düzenlenen filtre";
     public static string WebsiteDomainPlaceholder = "Alan adı, IP veya adres (ör. gemini.google.com)";
     public static string WebsiteScopeSubdomains = "Alt alan adları dahil";
     public static string WebsiteScopeExact = "Yalnızca tam adres";
     public static string WebsiteRulesHeader = "LİSTEDEKİ WEB SİTELERİ";
     public static string WebsiteRulesEmpty =
-        "Bu listede web sitesi yok. Yukarıdan yazarak veya aşağıdaki son alan adlarından ekleyebilirsiniz.";
-    public static string WebsiteRecentHeader = "SON BAĞLANILAN ALAN ADLARI";
-    public static string WebsiteRecentEmpty =
-        "Henüz gözlenen alan adı yok (VPN bağlıyken trafik geçtikçe burada listelenir).";
+        "Bu listede web sitesi yok. Yukarıya alan adı, IP veya adres yazıp Ekle'ye basın.";
     public static string WebsiteInvalidDomain = "Geçerli bir alan adı, IP veya HTTP/HTTPS adresi girin: {0}";
     public static string WebsiteTorOnlyCannotBypass =
         ".onion ve .exit adresleri yalnızca Tor üzerinden çözülebilir; tünel kara listesine eklenemez.";
-    public static string WebsiteRouteDirect = "Doğrudan";
-    public static string WebsiteRouteTor = "Tor";
-    public static string WebsiteRouteBlock = "Engelli";
     public static string WebsiteFilteringToggleLabel = "Web sitesi kuralları etkin";
     public static string WebsiteExtensionButton = "Chrome eklentisi";
     public static string WebsiteExtensionHint =
-        "Sol tık siteyi Tünel kara listesine (istisna) ekler/çıkarır; sağ tık detaylı filtre seçimini açar.";
+        "Sol tık siteyi Tünel kara listesine (istisna) ekler/çıkarır; sağ tık istediğiniz filtre listesinde açar.";
     public static string WebsiteExtensionPathCopied = "Chrome eklenti klasörü panoya kopyalandı: {0}";
     public static string ExtensionReadOnlyProfile =
         "Varsayılan profil salt okunurdur. Değişiklik için düzenlenebilir bir profil seçin.";
     public static string ExtensionMenuEnabled = "Web sitesi kuralları etkin";
-    public static string ExtensionMenuOpenSelector = "Detaylı filtre seçimi (VPN programında aç)…";
+    public static string ExtensionMenuOpenSelector = "Filtre listesinde düzenle…";
     public static string ExtensionTooltipDefault = "Tor VPN: Tünel istisnası eklemek için sol tıkla";
     public static string ExtensionTooltipDisabled = "Tor VPN: Web sitesi kuralları pasif";
     public static string ExtensionTooltipDirect = "Tor VPN: Tünel kara listesinde / VPN istisnası (çıkarmak için tıkla)";
@@ -367,8 +360,178 @@ internal static class Strings
     public static string AdvDomainRouterSniffFirstByteTimeout = "Alan adı ilk bayt bekleme süresi";
     public static string AdvDomainRouterSniffRecordCompletionTimeout = "Parçalı TLS/HTTP okuma zaman aşımı";
     public static string AdvDomainRouterDnsQueryTimeout = "Alan adı yönlendirici DNS zaman aşımı";
-    public static string AdvDomainRouterRecentDomainsCapacity = "Bellekte tutulacak son alan adı sayısı";
     public static string AdvExtensionBridgeServerPreferredPort = "Chrome eklentisi yerel bağlantı portu";
+
+    // ---- settings & dropdown tooltips ----
+    public static string TipProfileCombo = "[TOOLTIP_PENDING]";
+    public static string TipProfileDefaultItem = "[TOOLTIP_PENDING]";
+    public static string TipProfileCustomItem = "[TOOLTIP_PENDING]";
+    public static string TipNewProfileButton = "[TOOLTIP_PENDING]";
+    public static string TipProfileNameBox = "[TOOLTIP_PENDING]";
+    public static string TipProfileShortcutButton = "[TOOLTIP_PENDING]";
+
+    public static string TipLanguageCombo = "[TOOLTIP_PENDING]";
+    public static string TipLanguageSystemItem = "[TOOLTIP_PENDING]";
+    public static string TipLanguageExplicitItemFormat = "[TOOLTIP_PENDING] {0}";
+
+    public static string TipExitCountryCombo = "[TOOLTIP_PENDING]";
+    public static string TipExitCountryAnyItem = "[TOOLTIP_PENDING]";
+    public static string TipExitCountrySpecificItemFormat = "[TOOLTIP_PENDING] {0} ({1})";
+
+    public static string TipBridgeCombo = "[TOOLTIP_PENDING]";
+    public static string TipBridgeNoneItem = "[TOOLTIP_PENDING]";
+    public static string TipBridgeObfs4Item = "[TOOLTIP_PENDING]";
+    public static string TipBridgeSnowflakeItem = "[TOOLTIP_PENDING]";
+    public static string TipBridgeMeekItem = "[TOOLTIP_PENDING]";
+    public static string TipBridgeCustomItem = "[TOOLTIP_PENDING]";
+    public static string TipBridgeCustomEmptyNote = "[TOOLTIP_PENDING]";
+
+    public static string TipMeekFrontCombo = "[TOOLTIP_PENDING]";
+    public static string TipMeekFrontDefaultItem = "[TOOLTIP_PENDING]";
+    public static string TipMeekFrontMixedItem = "[TOOLTIP_PENDING]";
+    public static string TipMeekFrontSpecificItemFormat = "[TOOLTIP_PENDING] {0} ({1})";
+    public static string TipCustomBridgeBox = "[TOOLTIP_PENDING]";
+
+    public static string TipKillSwitch = "[TOOLTIP_PENDING]";
+    public static string TipStrictRoute = "[TOOLTIP_PENDING]";
+    public static string TipAllowLan = "[TOOLTIP_PENDING]";
+    public static string TipWebsiteFilteringToggle = "[TOOLTIP_PENDING]";
+    public static string TipChromeExtensionButton = "[TOOLTIP_PENDING]";
+    public static string TipAutoConnect = "[TOOLTIP_PENDING]";
+    public static string TipMinimizeToTray = "[TOOLTIP_PENDING]";
+    public static string TipStartMinimized = "[TOOLTIP_PENDING]";
+    public static string TipTunNameBox = "[TOOLTIP_PENDING]";
+    public static string TipMtuBox = "[TOOLTIP_PENDING]";
+
+    public static string TipBridgeFallbackAddStep = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackReset = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackPrimaryTimeout = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackStepModeCombo = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackStepTimeout = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackStepToggle = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackStepRemove = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackDragGrip = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackEndCombo = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackEndRestartItem = "[TOOLTIP_PENDING]";
+    public static string TipBridgeFallbackEndStayItemFormat = "[TOOLTIP_PENDING] {0}";
+
+    public static string TipInternetWhiteEdit = "[TOOLTIP_PENDING]";
+    public static string TipInternetWhiteToggle = "[TOOLTIP_PENDING]";
+    public static string TipInternetWhiteReset = "[TOOLTIP_PENDING]";
+    public static string TipInternetBlackEdit = "[TOOLTIP_PENDING]";
+    public static string TipInternetBlackToggle = "[TOOLTIP_PENDING]";
+    public static string TipInternetBlackReset = "[TOOLTIP_PENDING]";
+    public static string TipInternetModeReset = "[TOOLTIP_PENDING]";
+
+    public static string TipTunnelWhiteEdit = "[TOOLTIP_PENDING]";
+    public static string TipTunnelWhiteToggle = "[TOOLTIP_PENDING]";
+    public static string TipTunnelWhiteReset = "[TOOLTIP_PENDING]";
+    public static string TipTunnelBlackEdit = "[TOOLTIP_PENDING]";
+    public static string TipTunnelBlackToggle = "[TOOLTIP_PENDING]";
+    public static string TipTunnelBlackReset = "[TOOLTIP_PENDING]";
+    public static string TipTunnelModeReset = "[TOOLTIP_PENDING]";
+
+    public static string TipAdvancedHeader = "[TOOLTIP_PENDING]";
+    public static string TipAdvancedSearch = "[TOOLTIP_PENDING]";
+    public static string TipAdvancedClearSearch = "[TOOLTIP_PENDING]";
+    public static string TipAdvancedResetAll = "[TOOLTIP_PENDING]";
+
+    public static string TipWebsiteScopeSubdomains = "[TOOLTIP_PENDING]";
+    public static string TipWebsiteScopeExact = "[TOOLTIP_PENDING]";
+    public static string TipWebsiteRemoveButton = "[TOOLTIP_PENDING]";
+    public static string TipListWindowActiveToggle = "[TOOLTIP_PENDING]";
+    public static string TipListTabPrograms = "[TOOLTIP_PENDING]";
+    public static string TipListTabWebsites = "[TOOLTIP_PENDING]";
+    public static string TipListProgramSearch = "[TOOLTIP_PENDING]";
+    public static string TipListProgramRefresh = "[TOOLTIP_PENDING]";
+    public static string TipListProgramBrowse = "[TOOLTIP_PENDING]";
+    public static string TipWebsiteDomainInput = "[TOOLTIP_PENDING]";
+    public static string TipWebsiteScopeCombo = "[TOOLTIP_PENDING]";
+    public static string TipWebsiteAddButton = "[TOOLTIP_PENDING]";
+    public static string TipListWindowClose = "[TOOLTIP_PENDING]";
+
+    // ---- advanced [ShowInUI] tooltips ----
+    public static string AdvTipVpnServiceRetryBackoffSeconds = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceStageSwitchDelay = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceMinStageRemainingSlice = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceNewIdentityDelay = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceStallPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceStallByteThreshold = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceDefaultStallAllowance = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceMeekStallAllowance = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceSnowflakeStallAllowance = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceNetworkWaitPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceHealthCheckInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceHealthFailuresBeforeGivingUp = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceRouteFailuresBeforeGivingUp = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceTunnelProbeUrls = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceTunnelProbeAttempts = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceTunnelProbeConnectTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceTunnelProbeRequestTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceTunnelProbeRetryDelay = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceStatsPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceStatsErrorDelay = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceMaxConsecutivePreControlFailures = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceShutdownCommandGateTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceDiscoveryFastWindow = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceDiscoveryFastPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipVpnServiceDiscoverySlowPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipNetworkWatcherSettleTime = "[TOOLTIP_PENDING]";
+    public static string AdvTipResilienceSyncMaxRetries = "[TOOLTIP_PENDING]";
+    public static string AdvTipResilienceSyncRetryDelay = "[TOOLTIP_PENDING]";
+    public static string AdvTipResilienceAsyncDefaultRetries = "[TOOLTIP_PENDING]";
+    public static string AdvTipResilienceAsyncRetryDelay = "[TOOLTIP_PENDING]";
+    public static string AdvTipResilienceDefaultAttemptTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipResilienceDefaultTotalTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorRunnerBootstrapPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorRunnerEarlyBridgeFailureMaxProgress = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorRunnerControlPortTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorRunnerControlPortPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorControlClientCookiePollAttempts = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorControlClientCookiePollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorControlClientCommandTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipTorControlClientReaderStopTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipBridgeProviderCacheLifetime = "[TOOLTIP_PENDING]";
+    public static string AdvTipBridgeProviderDirectPlanTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipBridgeProviderRefreshConnectTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipBridgeProviderRefreshRequestTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipBridgeNameResolverMaxConcurrentLookups = "[TOOLTIP_PENDING]";
+    public static string AdvTipSessionEndpointsOnionMapRange = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxRunnerAdapterGoneTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxRunnerAdapterUpTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxRunnerAdapterPollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxRunnerAdapterAddressSettleDelay = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxRunnerMaxRecoveryAttempts = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxConfigBuilderTunIpv4 = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxConfigBuilderTunIpv6 = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxConfigBuilderLogLevel = "[TOOLTIP_PENDING]";
+    public static string AdvTipSingBoxConfigBuilderPrivateRanges = "[TOOLTIP_PENDING]";
+    public static string AdvTipEncryptedDnsDefaultResolvers = "[TOOLTIP_PENDING]";
+    public static string AdvTipEncryptedDnsTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipEncryptedDnsQueryRetryCount = "[TOOLTIP_PENDING]";
+    public static string AdvTipEncryptedDnsTotalTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipEncryptedDnsConnectTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipEncryptedDnsUnhealthyResolverCooldown = "[TOOLTIP_PENDING]";
+    public static string AdvTipEncryptedDnsMaxCnameDepth = "[TOOLTIP_PENDING]";
+    public static string AdvTipNetworkProbeAdapterGonePollInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipWfpSessionTransactionTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipExitIpCheckerConnectTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipExitIpCheckerRequestTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipChildProcessGracefulStopTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipChildProcessKillAttemptTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipChildProcessKillTotalTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipChildProcessJobTerminateTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipChildProcessRegistryLeftoverKillTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipBinariesVersionProbeTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipLoggerMaxInMemory = "[TOOLTIP_PENDING]";
+    public static string AdvTipLoggerMaxFileBytes = "[TOOLTIP_PENDING]";
+    public static string AdvTipLoggerRepeatsBeforeCollapsing = "[TOOLTIP_PENDING]";
+    public static string AdvTipLoggerRepeatSummaryInterval = "[TOOLTIP_PENDING]";
+    public static string AdvTipAppExitShutdownTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipDomainRouterSniffFirstByteTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipDomainRouterSniffRecordCompletionTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipDomainRouterDnsQueryTimeout = "[TOOLTIP_PENDING]";
+    public static string AdvTipExtensionBridgeServerPreferredPort = "[TOOLTIP_PENDING]";
 
     // ---- log tab ----
     public static string LogCopy = "Kopyala";

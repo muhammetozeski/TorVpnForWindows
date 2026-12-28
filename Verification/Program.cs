@@ -218,6 +218,9 @@ internal static class Program
         Check(
             entries.All(static entry => !string.IsNullOrWhiteSpace(entry.DisplayTitle) && entry.DisplayTitle != entry.FallbackTitle),
             "Every [ShowInUI] entry resolves an explicit localized Turkish label");
+        Check(
+            entries.All(static entry => !string.IsNullOrWhiteSpace(entry.DisplayDescription)),
+            "Every [ShowInUI] entry resolves an explicit localized Turkish tooltip description (AdvTip*)");
 
         // Verify unique positive Order values per declaring type across all [ShowInUI] fields (including VpnService).
         bool allOrdersUniquePerType = entries
@@ -245,8 +248,9 @@ internal static class Program
                 .Select(static element => element.Attribute("name")?.Value ?? string.Empty)
                 .ToHashSet(StringComparer.Ordinal);
             Check(
-                entries.All(entry => englishNames.Contains("Adv" + entry.TypeName + entry.MemberName)),
-                "Every [ShowInUI] entry has a matching English translation in lang.en.xml");
+                entries.All(entry => englishNames.Contains("Adv" + entry.TypeName + entry.MemberName) &&
+                                     englishNames.Contains("AdvTip" + entry.TypeName + entry.MemberName)),
+                "Every [ShowInUI] entry has matching English title and tooltip description in lang.en.xml");
         }
 
         string file = Path.Combine(folder, "sparse-settings.json");
@@ -418,6 +422,10 @@ internal static class Program
         Check(
             missingInEnglish.Length == 0 && extraInEnglish.Length == 0,
             $"Strings.cs and lang.en.xml have exact 100% key parity ({turkishDefaults.Count} keys)");
+        Check(
+            turkishDefaults.All(static pair => !string.IsNullOrWhiteSpace(pair.Value) && !pair.Value.Contains("[TOOLTIP_PENDING]", StringComparison.Ordinal)) &&
+            englishEntries.All(static pair => !string.IsNullOrWhiteSpace(pair.Value) && !pair.Value.Contains("[TOOLTIP_PENDING]", StringComparison.Ordinal)),
+            "All Turkish and English localization strings (including all Tip* and AdvTip* tooltips) are populated with real text");
 
         bool placeholdersMatch = turkishDefaults.All(pair =>
         {
@@ -550,6 +558,14 @@ internal static class Program
         try
         {
             PumpDispatcher(window.Dispatcher);
+
+            var sampleOption = new SelectionOption<bool>(true, "Alt alan adları dahil", "Örnek seçenek açıklaması");
+            object? comboCard = ComboTooltip.BuildTooltipContent("Örnek menü açıklaması", sampleOption);
+            Check(
+                sampleOption.ToString() == "Alt alan adları dahil" &&
+                comboCard is System.Windows.Controls.StackPanel cardPanel &&
+                cardPanel.Children.Count == 4,
+                "SelectionOption.ToString returns clean Label and ComboTooltip composes two-part menu+option tooltip card");
 
             const int burstCount = 150;
             int observedEntries = 0;

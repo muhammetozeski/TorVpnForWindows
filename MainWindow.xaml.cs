@@ -207,11 +207,25 @@ public partial class MainWindow : Window
 
         InternetListsCard.ApplyTexts(new ProgramListsCard.CardTexts(
             Strings.SettingInternetLists,
-            Strings.SettingInternetListsHint));
+            Strings.SettingInternetListsHint,
+            Strings.TipInternetWhiteEdit,
+            Strings.TipInternetWhiteToggle,
+            Strings.TipInternetWhiteReset,
+            Strings.TipInternetBlackEdit,
+            Strings.TipInternetBlackToggle,
+            Strings.TipInternetBlackReset,
+            Strings.TipInternetModeReset));
 
         TunnelListsCard.ApplyTexts(new ProgramListsCard.CardTexts(
             Strings.SettingTunnelLists,
-            Strings.SettingTunnelListsHint));
+            Strings.SettingTunnelListsHint,
+            Strings.TipTunnelWhiteEdit,
+            Strings.TipTunnelWhiteToggle,
+            Strings.TipTunnelWhiteReset,
+            Strings.TipTunnelBlackEdit,
+            Strings.TipTunnelBlackToggle,
+            Strings.TipTunnelBlackReset,
+            Strings.TipTunnelModeReset));
 
         WebsiteFilteringLabel.Text = Strings.WebsiteFilteringToggleLabel;
         ChromeExtensionButton.Content = Strings.WebsiteExtensionButton;
@@ -228,6 +242,8 @@ public partial class MainWindow : Window
         MtuLabel.Text = Strings.SettingMtu;
         RestartNeededText.Text = Strings.SettingRestartNeeded;
 
+        ApplySettingsTooltips();
+
         LogCopyButton.Content = Strings.LogCopy;
         LogClearButton.Content = Strings.LogClear;
         LogFolderButton.Content = Strings.LogOpenFolder;
@@ -243,7 +259,69 @@ public partial class MainWindow : Window
         Tray.ApplyStrings();
     }
 
-    /// <summary>Rebuilds language, exit-country, bridge-mode, and Meek-front dropdown items using current localized labels.</summary>
+    /// <summary>Applies detailed user-perspective tooltips across all controls on the Settings tab.</summary>
+    void ApplySettingsTooltips()
+    {
+        ProfileLabel.ToolTip = Strings.TipProfileCombo;
+        ComboTooltip.SetMenuDescription(ProfileCombo, Strings.TipProfileCombo);
+        NewProfileButton.ToolTip = Strings.TipNewProfileButton;
+        ProfileNameLabel.ToolTip = Strings.TipProfileNameBox;
+        ProfileNameBox.ToolTip = Strings.TipProfileNameBox;
+        ProfileShortcutButton.ToolTip = Strings.TipProfileShortcutButton;
+
+        LanguageLabel.ToolTip = Strings.TipLanguageCombo;
+        ComboTooltip.SetMenuDescription(LanguageCombo, Strings.TipLanguageCombo);
+
+        ExitCountryLabelSetting.ToolTip = Strings.TipExitCountryCombo;
+        ExitCountryHint.ToolTip = Strings.TipExitCountryCombo;
+        ComboTooltip.SetMenuDescription(ExitCountryCombo, Strings.TipExitCountryCombo);
+
+        BridgeLabel.ToolTip = Strings.TipBridgeCombo;
+        BridgeHint.ToolTip = Strings.TipBridgeCombo;
+        ComboTooltip.SetMenuDescription(BridgeCombo, Strings.TipBridgeCombo);
+
+        MeekFrontLabel.ToolTip = Strings.TipMeekFrontCombo;
+        MeekFrontHint.ToolTip = Strings.TipMeekFrontCombo;
+        ComboTooltip.SetMenuDescription(MeekFrontCombo, Strings.TipMeekFrontCombo);
+
+        CustomBridgeHint.ToolTip = Strings.TipCustomBridgeBox;
+        CustomBridgeBox.ToolTip = Strings.TipCustomBridgeBox;
+
+        KillSwitchLabel.ToolTip = Strings.TipKillSwitch;
+        KillSwitchHint.ToolTip = Strings.TipKillSwitch;
+        KillSwitchToggle.ToolTip = Strings.TipKillSwitch;
+
+        StrictRouteLabel.ToolTip = Strings.TipStrictRoute;
+        StrictRouteHint.ToolTip = Strings.TipStrictRoute;
+        StrictRouteToggle.ToolTip = Strings.TipStrictRoute;
+
+        AllowLanLabel.ToolTip = Strings.TipAllowLan;
+        AllowLanHint.ToolTip = Strings.TipAllowLan;
+        AllowLanToggle.ToolTip = Strings.TipAllowLan;
+
+        WebsiteFilteringLabel.ToolTip = Strings.TipWebsiteFilteringToggle;
+        WebsiteFilteringToggle.ToolTip = Strings.TipWebsiteFilteringToggle;
+
+        ChromeExtensionButton.ToolTip = Strings.TipChromeExtensionButton;
+        ChromeExtensionHint.ToolTip = Strings.TipChromeExtensionButton;
+
+        AutoConnectLabel.ToolTip = Strings.TipAutoConnect;
+        AutoConnectToggle.ToolTip = Strings.TipAutoConnect;
+
+        MinimizeToTrayLabel.ToolTip = Strings.TipMinimizeToTray;
+        MinimizeToTrayToggle.ToolTip = Strings.TipMinimizeToTray;
+
+        StartMinimizedLabel.ToolTip = Strings.TipStartMinimized;
+        StartMinimizedToggle.ToolTip = Strings.TipStartMinimized;
+
+        TunNameLabel.ToolTip = Strings.TipTunNameBox;
+        TunNameBox.ToolTip = Strings.TipTunNameBox;
+
+        MtuLabel.ToolTip = Strings.TipMtuBox;
+        MtuBox.ToolTip = Strings.TipMtuBox;
+    }
+
+    /// <summary>Rebuilds language, exit-country, bridge-mode, and Meek-front dropdown items using current localized labels and option tooltips.</summary>
     void RebuildLocalizedCombos()
     {
         bool wasLoading = IsLoadingControls;
@@ -253,12 +331,15 @@ public partial class MainWindow : Window
         {
             List<SelectionOption<string>> languages =
             [
-                new(LocManager.SystemLanguage, Strings.LanguageSystem)
+                new(LocManager.SystemLanguage, Strings.LanguageSystem, Strings.TipLanguageSystemItem)
             ];
 
             foreach ((string code, string name) in LocManager.Available)
             {
-                languages.Add(new SelectionOption<string>(code, name));
+                languages.Add(new SelectionOption<string>(
+                    code,
+                    name,
+                    string.Format(CultureInfo.CurrentCulture, Strings.TipLanguageExplicitItemFormat, name)));
             }
 
             LanguageCombo.ItemsSource = languages;
@@ -266,9 +347,19 @@ public partial class MainWindow : Window
             LanguageCombo.SelectedItem =
                 languages.FirstOrDefault(language => string.Equals(language.Value, Settings.Values.Language, StringComparison.OrdinalIgnoreCase))
                 ?? languages[0];
+            ComboTooltip.Refresh(LanguageCombo);
 
             List<SelectionOption<string>> countries = ExitCountries.Build(Strings.ExitCountryAny)
-                .Select(static country => new SelectionOption<string>(country.Code ?? string.Empty, country.DisplayName))
+                .Select(static country => new SelectionOption<string>(
+                    country.Code ?? string.Empty,
+                    country.DisplayName,
+                    string.IsNullOrEmpty(country.Code)
+                        ? Strings.TipExitCountryAnyItem
+                        : string.Format(
+                            CultureInfo.CurrentCulture,
+                            Strings.TipExitCountrySpecificItemFormat,
+                            country.DisplayName,
+                            country.Code.ToUpperInvariant())))
                 .ToList();
 
             ExitCountryCombo.ItemsSource = countries;
@@ -276,14 +367,15 @@ public partial class MainWindow : Window
             ExitCountryCombo.SelectedItem =
                 countries.FirstOrDefault(country => string.Equals(country.Value, Settings.Values.ExitCountry ?? string.Empty, StringComparison.OrdinalIgnoreCase))
                 ?? countries[0];
+            ComboTooltip.Refresh(ExitCountryCombo);
 
             List<SelectionOption<BridgeMode>> bridgeModes =
             [
-                new(BridgeMode.None, Strings.BridgeNone),
-                new(BridgeMode.Obfs4, Strings.BridgeObfs4),
-                new(BridgeMode.Snowflake, Strings.BridgeSnowflake),
-                new(BridgeMode.Meek, Strings.BridgeMeek),
-                new(BridgeMode.Custom, Strings.BridgeCustom)
+                new(BridgeMode.None, Strings.BridgeNone, Strings.TipBridgeNoneItem),
+                new(BridgeMode.Obfs4, Strings.BridgeObfs4, Strings.TipBridgeObfs4Item),
+                new(BridgeMode.Snowflake, Strings.BridgeSnowflake, Strings.TipBridgeSnowflakeItem),
+                new(BridgeMode.Meek, Strings.BridgeMeek, Strings.TipBridgeMeekItem),
+                new(BridgeMode.Custom, Strings.BridgeCustom, Strings.TipBridgeCustomItem)
             ];
 
             if (PendingCustomModeWithoutLines &&
@@ -300,19 +392,24 @@ public partial class MainWindow : Window
             BridgeCombo.SelectedItem =
                 bridgeModes.FirstOrDefault(option => option.Value == displayBridgeMode)
                 ?? bridgeModes[0];
+            ComboTooltip.Refresh(BridgeCombo);
 
             List<SelectionOption<string>> fronts =
             [
-                new(string.Empty, Strings.MeekFrontDefault),
-                new(MeekFronts.Mixed, Strings.MeekFrontMixed)
+                new(string.Empty, Strings.MeekFrontDefault, Strings.TipMeekFrontDefaultItem),
+                new(MeekFronts.Mixed, Strings.MeekFrontMixed, Strings.TipMeekFrontMixedItem)
             ];
-            fronts.AddRange(MeekFronts.All.Select(static front => new SelectionOption<string>(front.Domain, $"{front.Domain} ({front.Description})")));
+            fronts.AddRange(MeekFronts.All.Select(static front => new SelectionOption<string>(
+                front.Domain,
+                $"{front.Domain} ({front.Description})",
+                string.Format(CultureInfo.CurrentCulture, Strings.TipMeekFrontSpecificItemFormat, front.Domain, front.Description))));
 
             MeekFrontCombo.ItemsSource = fronts;
             MeekFrontCombo.DisplayMemberPath = nameof(SelectionOption<string>.Label);
             MeekFrontCombo.SelectedItem =
                 fronts.FirstOrDefault(front => string.Equals(front.Value, Settings.Values.MeekFront ?? string.Empty, StringComparison.OrdinalIgnoreCase))
                 ?? fronts[0];
+            ComboTooltip.Refresh(MeekFrontCombo);
         }
         finally
         {
@@ -1248,18 +1345,24 @@ public partial class MainWindow : Window
         try
         {
             List<SelectionOption<string>> profiles = Settings.Profiles
-                .Select(static profile => new SelectionOption<string>(profile.Name, profile.Name))
+                .Select(static profile => new SelectionOption<string>(
+                    profile.Name,
+                    profile.Name,
+                    string.Equals(profile.Name, AppSettings.DefaultProfileName, StringComparison.OrdinalIgnoreCase)
+                        ? Strings.TipProfileDefaultItem
+                        : Strings.TipProfileCustomItem))
                 .ToList();
             ProfileCombo.ItemsSource = profiles;
             ProfileCombo.DisplayMemberPath = nameof(SelectionOption<string>.Label);
             ProfileCombo.SelectedItem = profiles.FirstOrDefault(profile => profile.Value == Settings.ActiveProfileName);
+            ComboTooltip.Refresh(ProfileCombo);
             ProfileNameBox.Text = Settings.ActiveProfileName;
             HeaderProfile.Text = string.Format(Strings.ProfileHeading, DisplayProfileName());
             ProfileShortcutButton.Content = Strings.ProfileShortcut;
             ProfileNameBox.IsEnabled = !Settings.IsDefaultProfile;
             SettingsEditor.IsEnabled = !Settings.IsDefaultProfile;
             AdvancedSettingsCardControl.Bind(Settings.Values, !Settings.IsDefaultProfile);
-            ProfileNameBox.ToolTip = Strings.ProfileName;
+            ProfileNameBox.ToolTip = Strings.TipProfileNameBox;
         }
         finally
         {
@@ -1272,7 +1375,7 @@ public partial class MainWindow : Window
     {
         ProfileLabel.Text = Strings.SettingProfile;
         ProfileNameLabel.Text = Strings.ProfileName;
-        NewProfileButton.ToolTip = Strings.ProfileNew;
+        NewProfileButton.ToolTip = Strings.TipNewProfileButton;
         AutomationProperties.SetName(NewProfileButton, Strings.ProfileNew);
         Application.Current.Resources[UiTheme.SettingResetTextResourceKey] = Strings.SettingReset;
         RefreshProfileControls();
@@ -1565,9 +1668,10 @@ public partial class MainWindow : Window
             window.ShowDialog();
         }, operationName: nameof(OpenFilterListEditor));
 
-    /// <summary>Restores the main window and opens or focuses the unified filter editor's Websites tab for the Chrome extension.</summary>
+    /// <summary>Restores the main window and opens or focuses the requested unified filter editor's Websites tab for the Chrome extension.</summary>
+    /// <param name="targetKind">Target filter list requested from the Chrome extension menu.</param>
     /// <param name="prefilledDomain">Optional active tab domain or URL to pre-fill and select.</param>
-    internal void OpenWebsiteFilterSelectorFromExtension(string? prefilledDomain) =>
+    internal void OpenWebsiteFilterSelectorFromExtension(FilterListKind targetKind, string? prefilledDomain) =>
         _ = Dispatcher.BeginInvoke(() =>
         {
             if (IsClosed)
@@ -1583,12 +1687,12 @@ public partial class MainWindow : Window
 
             if (ActiveListWindow is not null)
             {
-                ActiveListWindow.FocusWebsitesTab(prefilledDomain);
+                ActiveListWindow.FocusFilterList(targetKind, prefilledDomain);
                 return;
             }
 
             OpenFilterListEditor(
-                FilterListKind.TunnelBlacklist,
+                targetKind,
                 openWebsitesTab: true,
                 prefilledDomain: prefilledDomain);
         });

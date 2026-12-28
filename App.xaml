@@ -47,6 +47,47 @@
                 <Setter Property="Padding" Value="14" />
             </Style>
 
+            <!-- ToolTip (dark themed so implicit light TextBrush never renders white-on-white) -->
+            <Style TargetType="ToolTip">
+                <Setter Property="Background" Value="{StaticResource SurfaceRaisedBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+                <Setter Property="FontFamily" Value="{StaticResource UiFont}" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="Padding" Value="11,8" />
+                <Setter Property="HasDropShadow" Value="True" />
+                <Setter Property="MaxWidth" Value="410" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToolTip">
+                            <Border Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="7"
+                                    Padding="{TemplateBinding Padding}"
+                                    Margin="4,4,8,8"
+                                    MaxWidth="{TemplateBinding MaxWidth}">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.45" Color="{StaticResource PopupShadowColor}" />
+                                </Border.Effect>
+                                <ContentPresenter TextElement.Foreground="{TemplateBinding Foreground}"
+                                                  TextElement.FontFamily="{TemplateBinding FontFamily}"
+                                                  TextElement.FontSize="{TemplateBinding FontSize}">
+                                    <ContentPresenter.Resources>
+                                        <Style TargetType="TextBlock" BasedOn="{StaticResource BaseText}">
+                                            <Setter Property="FontSize" Value="12" />
+                                            <Setter Property="TextWrapping" Value="Wrap" />
+                                            <Setter Property="MaxWidth" Value="386" />
+                                        </Style>
+                                    </ContentPresenter.Resources>
+                                </ContentPresenter>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
             <!-- Buttons -->
             <Style TargetType="Button" x:Key="FlatButton">
                 <Setter Property="FontFamily" Value="{StaticResource UiFont}" />

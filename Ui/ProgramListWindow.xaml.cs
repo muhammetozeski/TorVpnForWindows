@@ -12,7 +12,7 @@ using TorVpnForWindows.Localization;
 namespace TorVpnForWindows.Ui;
 
 /// <summary>
-/// Unified live modal editor for all four Internet Access and Tunnel filter lists, supporting both
+/// Unified live modal editor for a single Internet Access or Tunnel filter list, supporting both
 /// executable-path rules and domain/IP website rules backed directly by <see cref="AppSettings"/>.
 /// </summary>
 public partial class ProgramListWindow : Window
@@ -21,15 +21,12 @@ public partial class ProgramListWindow : Window
 
     readonly AppSettings Settings;
     readonly HashSet<string> ListedProgramIdentities = new(StringComparer.OrdinalIgnoreCase);
-    readonly HashSet<string> ListedWebsiteDomains = new(StringComparer.OrdinalIgnoreCase);
     readonly ObservableCollection<ProgramRow> ListedRows = [];
     readonly ObservableCollection<ProgramRow> RunningRows = [];
     readonly ObservableCollection<WebsiteRuleRow> WebsiteRows = [];
-    readonly ObservableCollection<RecentDomainRow> RecentRows = [];
 
     FilterListKind ActiveKind;
     IReadOnlyList<RunningProgram> AllRunningPrograms = [];
-    IReadOnlyList<RecentDomainObservation> AllRecentDomains = [];
     bool IsLoadingRunning;
     bool IsUpdatingHeaderControls;
     bool IsRebuildingWebsiteRows;
@@ -37,7 +34,7 @@ public partial class ProgramListWindow : Window
 
     /// <summary>Initializes the unified live filter editor window for <paramref name="initialKind"/>.</summary>
     /// <param name="settings">Shared live application settings store.</param>
-    /// <param name="initialKind">Filter list selected when the window opens.</param>
+    /// <param name="initialKind">Filter list edited by this window.</param>
     /// <param name="openWebsitesTab"><c>true</c> to open directly on the Websites tab; <c>false</c> for Programs.</param>
     /// <param name="prefilledDomain">Optional domain text pre-filled and selected in the manual input box.</param>
     public ProgramListWindow(
@@ -54,7 +51,6 @@ public partial class ProgramListWindow : Window
         ListedBox.ItemsSource = ListedRows;
         RunningBox.ItemsSource = RunningRows;
         WebsiteRulesBox.ItemsSource = WebsiteRows;
-        RecentDomainsBox.ItemsSource = RecentRows;
 
         EditorTabs.SelectedItem = openWebsitesTab ? TabWebsites : TabPrograms;
 
@@ -72,15 +68,23 @@ public partial class ProgramListWindow : Window
     }
 
     /// <summary>
-    /// Switches to the Websites tab, optionally pre-fills and selects <paramref name="prefilledDomain"/>,
-    /// and brings this window to the foreground.
+    /// Switches this open editor to <paramref name="targetKind"/> on the Websites tab, pre-fills
+    /// <paramref name="prefilledDomain"/>, and brings the window to the foreground.
     /// </summary>
+    /// <param name="targetKind">Target filter list requested from the Chrome extension menu.</param>
     /// <param name="prefilledDomain">Optional hostname or URL to populate in the domain input box.</param>
-    public void FocusWebsitesTab(string? prefilledDomain)
+    public void FocusFilterList(FilterListKind targetKind, string? prefilledDomain)
     {
         if (IsWindowClosed)
         {
             return;
+        }
+
+        if (ActiveKind != targetKind)
+        {
+            ActiveKind = targetKind;
+            ApplyActiveHeader();
+            RefreshFromSettings();
         }
 
         EditorTabs.SelectedItem = TabWebsites;
@@ -133,13 +137,12 @@ public partial class ProgramListWindow : Window
         }
     });
 
-    /// <summary>Applies localized headings, tabs, dropdown options, placeholders, and button labels.</summary>
+    /// <summary>Applies localized headings, tabs, dropdown options, tooltips, placeholders, and button labels.</summary>
     void ApplyStrings()
     {
         IsUpdatingHeaderControls = true;
         try
         {
-            FilterTargetLabel.Text = Strings.ListFilterTargetLabel;
             TabPrograms.Header = Strings.ListTabPrograms;
             TabWebsites.Header = Strings.ListTabWebsites;
 
@@ -159,33 +162,20 @@ public partial class ProgramListWindow : Window
             AddWebsiteButton.Content = Strings.ListWindowAdd;
             WebsiteRulesHeader.Text = Strings.WebsiteRulesHeader;
             WebsiteRulesEmpty.Text = Strings.WebsiteRulesEmpty;
-            WebsiteRecentHeader.Text = Strings.WebsiteRecentHeader;
-            RecentSearchLabel.Text = Strings.ListWindowSearch;
-            RecentRefreshButton.Content = Strings.ListWindowRefresh;
-            RecentClearButton.Content = Strings.LogClear;
-            WebsiteRecentEmpty.Text = Strings.WebsiteRecentEmpty;
 
             ReadOnlyNoteText.Text = Strings.ExtensionReadOnlyProfile;
             CloseButton.Content = Strings.ListWindowClose;
 
-            FilterListOption[] targetOptions =
-            [
-                new(FilterListKind.InternetWhitelist, Strings.ListWindowInternetWhite),
-                new(FilterListKind.InternetBlacklist, Strings.ListWindowInternetBlack),
-                new(FilterListKind.TunnelWhitelist, Strings.ListWindowTunnelWhite),
-                new(FilterListKind.TunnelBlacklist, Strings.ListWindowTunnelBlack)
-            ];
-            TargetListCombo.ItemsSource = targetOptions;
-            TargetListCombo.SelectedItem = targetOptions.First(option => option.Kind == ActiveKind);
-
-            bool selectedIncludeSubdomains = AddScopeCombo.SelectedItem is ScopeOption currentScope
-                ? currentScope.IncludeSubdomains
+            bool selectedIncludeSubdomains = AddScopeCombo.SelectedItem is SelectionOption<bool> currentScope
+                ? currentScope.Value
                 : true;
-            ScopeOption[] addScopeOptions = CreateScopeOptions();
+            SelectionOption<bool>[] addScopeOptions = CreateScopeOptions();
             AddScopeCombo.ItemsSource = addScopeOptions;
-            AddScopeCombo.SelectedItem = addScopeOptions.First(option => option.IncludeSubdomains == selectedIncludeSubdomains);
+            AddScopeCombo.SelectedItem = addScopeOptions.First(option => option.Value == selectedIncludeSubdomains);
+            ComboTooltip.Refresh(AddScopeCombo);
 
             ApplyActiveHeader();
+            ApplyTooltips();
         }
         finally
         {
@@ -212,7 +202,7 @@ public partial class ProgramListWindow : Window
         DescriptionText.Text = description;
     }
 
-    /// <summary>Refreshes read-only controls, active toggle state, saved lists, and candidate lists from <see cref="Settings"/>.</summary>
+    /// <summary>Refreshes read-only controls, active toggle state, saved program rows, and saved website rows from <see cref="Settings"/>.</summary>
     void RefreshFromSettings()
     {
         bool canEdit = !Settings.IsDefaultProfile;
@@ -236,15 +226,14 @@ public partial class ProgramListWindow : Window
 
         RebuildListedPrograms(parent, canEdit);
         RebuildWebsiteRows(parent, canEdit);
-        RefreshRecentDomains();
     }
 
-    /// <summary>Builds the localized subdomain-scope options shared across the add bar and saved website rows.</summary>
+    /// <summary>Builds localized subdomain-scope options using <see cref="SelectionOption{T}"/> so custom ComboBox templates display clean labels and tooltips.</summary>
     /// <returns>Two-element array: index 0 includes subdomains, index 1 matches exact host only.</returns>
-    static ScopeOption[] CreateScopeOptions() =>
+    static SelectionOption<bool>[] CreateScopeOptions() =>
     [
-        new(true, Strings.WebsiteScopeSubdomains),
-        new(false, Strings.WebsiteScopeExact)
+        new(true, Strings.WebsiteScopeSubdomains, Strings.TipWebsiteScopeSubdomains),
+        new(false, Strings.WebsiteScopeExact, Strings.TipWebsiteScopeExact)
     ];
 
     /// <summary>Hides or shows the manual domain input placeholder overlay based on current text content.</summary>
@@ -257,36 +246,18 @@ public partial class ProgramListWindow : Window
 
     #region Filter List Helpers
 
-    /// <summary>Returns whether <paramref name="kind"/> belongs to <see cref="SettingsValues.InternetLists"/>.</summary>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <returns><c>true</c> for Internet lists; <c>false</c> for Tunnel lists.</returns>
     static bool IsInternetKind(FilterListKind kind) =>
         kind is FilterListKind.InternetWhitelist or FilterListKind.InternetBlacklist;
 
-    /// <summary>Returns whether <paramref name="kind"/> edits a whitelist rather than a blacklist.</summary>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <returns><c>true</c> for whitelists; <c>false</c> for blacklists.</returns>
     static bool IsWhitelistKind(FilterListKind kind) =>
         kind is FilterListKind.InternetWhitelist or FilterListKind.TunnelWhitelist;
 
-    /// <summary>Returns the parent <see cref="ProgramLists"/> record owning <paramref name="kind"/>.</summary>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <returns>Live <see cref="ProgramLists"/> snapshot from <see cref="Settings"/>.</returns>
     ProgramLists GetParentLists(FilterListKind kind) =>
         IsInternetKind(kind) ? Settings.Values.InternetLists : Settings.Values.TunnelLists;
 
-    /// <summary>Returns whether the whitelist or blacklist switch identified by <paramref name="kind"/> is enabled.</summary>
-    /// <param name="parent">Parent list pair.</param>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <returns><c>true</c> when the targeted switch is active.</returns>
     static bool IsKindEnabled(ProgramLists parent, FilterListKind kind) =>
         IsWhitelistKind(kind) ? parent.WhitelistEnabled : parent.BlacklistEnabled;
 
-    /// <summary>Returns a copy of <paramref name="parent"/> with the switch for <paramref name="kind"/> updated independently.</summary>
-    /// <param name="parent">Parent list pair.</param>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <param name="enabled">Desired switch state for <paramref name="kind"/>.</param>
-    /// <returns>Updated <see cref="ProgramLists"/> snapshot.</returns>
     static ProgramLists WithKindEnabled(ProgramLists parent, FilterListKind kind, bool enabled)
     {
         ProgramListMode nextMode = IsWhitelistKind(kind)
@@ -295,39 +266,18 @@ public partial class ProgramListWindow : Window
         return parent with { Mode = nextMode };
     }
 
-    /// <summary>Reads the executable-path array for <paramref name="kind"/> from <paramref name="parent"/>.</summary>
-    /// <param name="parent">Parent list pair.</param>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <returns>Stored executable paths.</returns>
     static ImmutableArray<string> GetPrograms(ProgramLists parent, FilterListKind kind) =>
         IsWhitelistKind(kind) ? parent.Whitelist : parent.Blacklist;
 
-    /// <summary>Reads the website-rule array for <paramref name="kind"/> from <paramref name="parent"/>.</summary>
-    /// <param name="parent">Parent list pair.</param>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <returns>Stored website rules.</returns>
     static ImmutableArray<WebsiteRule> GetWebsites(ProgramLists parent, FilterListKind kind) =>
         IsWhitelistKind(kind) ? parent.WebsiteWhitelist : parent.WebsiteBlacklist;
 
-    /// <summary>Returns a copy of <paramref name="parent"/> with the executable array for <paramref name="kind"/> replaced.</summary>
-    /// <param name="parent">Parent list pair.</param>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <param name="entries">Replacement executable array.</param>
-    /// <returns>Updated <see cref="ProgramLists"/> snapshot.</returns>
     static ProgramLists WithPrograms(ProgramLists parent, FilterListKind kind, ImmutableArray<string> entries) =>
         IsWhitelistKind(kind) ? parent with { Whitelist = entries } : parent with { Blacklist = entries };
 
-    /// <summary>Returns a copy of <paramref name="parent"/> with the website rule array for <paramref name="kind"/> replaced.</summary>
-    /// <param name="parent">Parent list pair.</param>
-    /// <param name="kind">Filter list identifier.</param>
-    /// <param name="rules">Replacement website rule array.</param>
-    /// <returns>Updated <see cref="ProgramLists"/> snapshot.</returns>
     static ProgramLists WithWebsites(ProgramLists parent, FilterListKind kind, ImmutableArray<WebsiteRule> rules) =>
         IsWhitelistKind(kind) ? parent with { WebsiteWhitelist = rules } : parent with { WebsiteBlacklist = rules };
 
-    /// <summary>Persists <paramref name="updated"/> into the appropriate live setting definition.</summary>
-    /// <param name="kind">Filter list identifier identifying Internet vs. Tunnel.</param>
-    /// <param name="updated">Updated <see cref="ProgramLists"/> value.</param>
     void CommitParentLists(FilterListKind kind, ProgramLists updated)
     {
         if (IsInternetKind(kind))
@@ -344,9 +294,6 @@ public partial class ProgramListWindow : Window
 
     #region Programs Tab
 
-    /// <summary>Rebuilds <see cref="ListedRows"/> and <see cref="ListedProgramIdentities"/> for the active filter list.</summary>
-    /// <param name="parent">Current parent list pair.</param>
-    /// <param name="canEdit">Whether row removal buttons should be enabled.</param>
     void RebuildListedPrograms(ProgramLists parent, bool canEdit)
     {
         ImmutableArray<string> entries = GetPrograms(parent, ActiveKind);
@@ -380,11 +327,9 @@ public partial class ProgramListWindow : Window
             : string.Format(CultureInfo.CurrentCulture, Strings.ListCountFormat, entries.Length);
 
         ListedEmpty.Visibility = entries.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-
         ApplyProgramSearch();
     }
 
-    /// <summary>Enumerates active user-facing processes on a worker thread and updates <see cref="RunningRows"/>.</summary>
     async Task RefreshRunningAsync()
     {
         if (IsLoadingRunning || IsWindowClosed)
@@ -425,7 +370,6 @@ public partial class ProgramListWindow : Window
         }
     }
 
-    /// <summary>Filters <see cref="AllRunningPrograms"/> against <c>SearchBox.Text</c> and populates <see cref="RunningRows"/>.</summary>
     void ApplyProgramSearch()
     {
         if (IsLoadingRunning)
@@ -461,15 +405,10 @@ public partial class ProgramListWindow : Window
         RunningEmpty.Visibility = RunningRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    /// <summary>Checks whether <paramref name="path"/> or its canonicalized target is already present in <see cref="ListedProgramIdentities"/>.</summary>
-    /// <param name="path">Candidate executable path.</param>
-    /// <returns><c>true</c> when already covered by the active list.</returns>
     bool IsProgramListed(string path) =>
         ListedProgramIdentities.Contains(path) ||
         (ExecutablePaths.Canonicalize(path) is string resolved && ListedProgramIdentities.Contains(resolved));
 
-    /// <summary>Normalizes and persists <paramref name="path"/> into the active filter list immediately.</summary>
-    /// <param name="path">Selected or running executable path.</param>
     void AddProgram(string path)
     {
         if (Settings.IsDefaultProfile)
@@ -495,14 +434,21 @@ public partial class ProgramListWindow : Window
         }
 
         ProgramLists parent = GetParentLists(ActiveKind);
-        ImmutableArray<string> nextEntries = GetPrograms(parent, ActiveKind).Add(normalized);
-        CommitParentLists(ActiveKind, WithPrograms(parent, ActiveKind, nextEntries));
+        ImmutableArray<string> currentPrograms = GetPrograms(parent, ActiveKind);
+        bool wasEmptyAndOff = !IsKindEnabled(parent, ActiveKind) &&
+                              currentPrograms.IsDefaultOrEmpty &&
+                              GetWebsites(parent, ActiveKind).IsDefaultOrEmpty;
+        ProgramLists updated = WithPrograms(parent, ActiveKind, currentPrograms.Add(normalized));
+        if (wasEmptyAndOff)
+        {
+            updated = WithKindEnabled(updated, ActiveKind, enabled: true);
+        }
+
+        CommitParentLists(ActiveKind, updated);
         Log($"{ActiveKind}: added program {normalized}", isRun: IsLogEnabled);
         RefreshFromSettings();
     }
 
-    /// <summary>Removes <paramref name="path"/> from the active filter list immediately.</summary>
-    /// <param name="path">Stored executable path to remove.</param>
     void RemoveProgram(string path)
     {
         if (Settings.IsDefaultProfile)
@@ -531,23 +477,17 @@ public partial class ProgramListWindow : Window
 
     #region Websites Tab
 
-    /// <summary>Rebuilds <see cref="WebsiteRows"/> and <see cref="ListedWebsiteDomains"/> for the active filter list.</summary>
-    /// <param name="parent">Current parent list pair.</param>
-    /// <param name="canEdit">Whether row controls should be enabled.</param>
     void RebuildWebsiteRows(ProgramLists parent, bool canEdit)
     {
         ImmutableArray<WebsiteRule> rules = GetWebsites(parent, ActiveKind);
-        ScopeOption[] scopeOptions = CreateScopeOptions();
+        SelectionOption<bool>[] scopeOptions = CreateScopeOptions();
 
         IsRebuildingWebsiteRows = true;
         try
         {
             WebsiteRows.Clear();
-            ListedWebsiteDomains.Clear();
-
             foreach (WebsiteRule rule in rules)
             {
-                ListedWebsiteDomains.Add(rule.Domain);
                 bool isIpLiteral = IPAddress.TryParse(rule.Domain, out _);
                 WebsiteRows.Add(new WebsiteRuleRow(
                     rule.Domain,
@@ -555,7 +495,8 @@ public partial class ProgramListWindow : Window
                     isIpLiteral,
                     canEdit,
                     scopeOptions,
-                    Strings.ListWindowRemove));
+                    Strings.ListWindowRemove,
+                    Strings.TipWebsiteRemoveButton));
             }
         }
         finally
@@ -569,47 +510,6 @@ public partial class ProgramListWindow : Window
         WebsiteRulesEmpty.Visibility = rules.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    /// <summary>Snapshots recent in-memory domain observations from <see cref="DomainRouter"/> and reapplies search filtering.</summary>
-    void RefreshRecentDomains()
-    {
-        AllRecentDomains = DomainRouter.GetRecentDomains();
-        ApplyRecentSearch();
-    }
-
-    /// <summary>Filters <see cref="AllRecentDomains"/> against <c>RecentSearchBox.Text</c> and populates <see cref="RecentRows"/>.</summary>
-    void ApplyRecentSearch()
-    {
-        bool canEdit = !Settings.IsDefaultProfile;
-        string query = RecentSearchBox.Text.Trim();
-        RecentRows.Clear();
-
-        foreach (RecentDomainObservation observation in AllRecentDomains)
-        {
-            if (query.Length > 0 && !observation.Domain.Contains(query, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            bool listed = ListedWebsiteDomains.Contains(observation.Domain);
-            (string routeLabel, Brush routeBrush) = observation.LastAction switch
-            {
-                WebsiteAction.Direct => (Strings.WebsiteRouteDirect, UiTheme.SuccessBrush),
-                WebsiteAction.Block => (Strings.WebsiteRouteBlock, UiTheme.DangerBrush),
-                _ => (Strings.WebsiteRouteTor, UiTheme.AccentBrush)
-            };
-
-            RecentRows.Add(new RecentDomainRow(
-                observation.Domain,
-                routeLabel,
-                routeBrush,
-                listed ? Strings.ListWindowAlreadyListed : Strings.ListWindowAdd,
-                actionEnabled: canEdit && !listed));
-        }
-
-        WebsiteRecentEmpty.Visibility = RecentRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    /// <summary>Validates <c>DomainInputBox.Text</c> and appends it to the active list when valid.</summary>
     void AddWebsiteFromInput()
     {
         string rawInput = DomainInputBox.Text.Trim();
@@ -618,7 +518,7 @@ public partial class ProgramListWindow : Window
             return;
         }
 
-        bool includeSubdomains = AddScopeCombo.SelectedItem is not ScopeOption option || option.IncludeSubdomains;
+        bool includeSubdomains = AddScopeCombo.SelectedItem is not SelectionOption<bool> option || option.Value;
         if (AddWebsiteRule(rawInput, includeSubdomains))
         {
             DomainInputBox.Text = string.Empty;
@@ -626,13 +526,6 @@ public partial class ProgramListWindow : Window
         }
     }
 
-    /// <summary>
-    /// Validates, normalizes, and persists <paramref name="rawInput"/> into the active filter list.
-    /// Automatically turns on the target list's switch only when adding the very first rule to a disabled empty list.
-    /// </summary>
-    /// <param name="rawInput">User-entered hostname, wildcard pattern, URL, or IP literal.</param>
-    /// <param name="includeSubdomains">Whether subdomains should match when the target is not an IP literal.</param>
-    /// <returns><c>true</c> when input was valid and handled; <c>false</c> when validation rejected it.</returns>
     bool AddWebsiteRule(string rawInput, bool includeSubdomains)
     {
         if (Settings.IsDefaultProfile)
@@ -680,14 +573,11 @@ public partial class ProgramListWindow : Window
         }
 
         CommitParentLists(ActiveKind, updated);
-        Log($"{ActiveKind}: added website {newRule.Domain} (subdomains={newRule.IncludeSubdomains}, autoEnabled={wasEmptyAndOff})", isRun: IsLogEnabled);
+        Log($"{ActiveKind}: added website rule (subdomains={newRule.IncludeSubdomains}, autoEnabled={wasEmptyAndOff})", isRun: IsLogEnabled);
         RefreshFromSettings();
         return true;
     }
 
-    /// <summary>Updates the subdomain-matching scope of an existing website rule inside the active list.</summary>
-    /// <param name="domain">Normalized domain to update.</param>
-    /// <param name="includeSubdomains">New subdomain matching flag.</param>
     void UpdateWebsiteScope(string domain, bool includeSubdomains)
     {
         if (Settings.IsDefaultProfile || IPAddress.TryParse(domain, out _))
@@ -706,12 +596,10 @@ public partial class ProgramListWindow : Window
         ];
 
         CommitParentLists(ActiveKind, WithWebsites(parent, ActiveKind, nextRules));
-        Log($"{ActiveKind}: updated website scope for {domain} to subdomains={includeSubdomains}", isRun: IsLogEnabled);
+        Log($"{ActiveKind}: updated website rule scope to subdomains={includeSubdomains}", isRun: IsLogEnabled);
         RefreshFromSettings();
     }
 
-    /// <summary>Removes <paramref name="domain"/> from the active filter list immediately.</summary>
-    /// <param name="domain">Normalized domain or IP literal to remove.</param>
     void RemoveWebsite(string domain)
     {
         if (Settings.IsDefaultProfile)
@@ -732,7 +620,7 @@ public partial class ProgramListWindow : Window
         }
 
         CommitParentLists(ActiveKind, WithWebsites(parent, ActiveKind, nextRules));
-        Log($"{ActiveKind}: removed website {domain}", isRun: IsLogEnabled);
+        Log($"{ActiveKind}: removed website rule", isRun: IsLogEnabled);
         RefreshFromSettings();
     }
 
@@ -740,10 +628,9 @@ public partial class ProgramListWindow : Window
 
     #region Event Handlers
 
-    /// <summary>Loads running programs asynchronously and optionally focuses the pre-filled domain input box.</summary>
-    /// <param name="focusDomainInput">Whether to focus and select <c>DomainInputBox</c> on load.</param>
     async void OnDialogLoaded(bool focusDomainInput)
     {
+        ApplyTooltips();
         if (focusDomainInput)
         {
             DomainInputBox.Focus();
@@ -753,27 +640,31 @@ public partial class ProgramListWindow : Window
         await RunSafelyAsync(_ => RefreshRunningAsync(), operationName: nameof(OnDialogLoaded));
     }
 
-    /// <summary>Switches the active filter list when the user selects another entry in <c>TargetListCombo</c>.</summary>
-    /// <param name="sender">Target list combo box.</param>
-    /// <param name="arguments">Selection-changed event arguments.</param>
-    void OnTargetListChanged(object sender, SelectionChangedEventArgs arguments)
+    /// <summary>Applies descriptive tooltips to every interactive control in the filter editor window.</summary>
+    void ApplyTooltips()
     {
-        if (IsUpdatingHeaderControls || TargetListCombo.SelectedItem is not FilterListOption option || option.Kind == ActiveKind)
-        {
-            return;
-        }
-
-        RunSafely(() =>
-        {
-            ActiveKind = option.Kind;
-            ApplyActiveHeader();
-            RefreshFromSettings();
-        }, operationName: nameof(OnTargetListChanged));
+        ActiveListToggle.ToolTip = Strings.TipListWindowActiveToggle;
+        TabPrograms.ToolTip = Strings.TipListTabPrograms;
+        TabWebsites.ToolTip = Strings.TipListTabWebsites;
+        SearchBox.ToolTip = Strings.TipListProgramSearch;
+        RefreshButton.ToolTip = Strings.TipListProgramRefresh;
+        BrowseButton.ToolTip = Strings.TipListProgramBrowse;
+        DomainInputBox.ToolTip = Strings.TipWebsiteDomainInput;
+        ComboTooltip.SetMenuDescription(AddScopeCombo, Strings.TipWebsiteScopeCombo);
+        ComboTooltip.Refresh(AddScopeCombo);
+        AddWebsiteButton.ToolTip = Strings.TipWebsiteAddButton;
+        CloseButton.ToolTip = Strings.TipListWindowClose;
     }
 
-    /// <summary>Toggles enforcement for the currently selected whitelist or blacklist independently.</summary>
-    /// <param name="sender">Active list toggle switch.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
+    void OnRowScopeComboLoaded(object sender, RoutedEventArgs arguments)
+    {
+        if (sender is ComboBox combo)
+        {
+            ComboTooltip.SetMenuDescription(combo, Strings.TipWebsiteScopeCombo);
+            ComboTooltip.Refresh(combo);
+        }
+    }
+
     void OnActiveListToggleClick(object sender, RoutedEventArgs arguments)
     {
         if (IsUpdatingHeaderControls || Settings.IsDefaultProfile)
@@ -797,9 +688,6 @@ public partial class ProgramListWindow : Window
         }, operationName: nameof(OnActiveListToggleClick));
     }
 
-    /// <summary>Adds or removes the clicked row's executable path depending on <see cref="ProgramRow.IsListed"/>.</summary>
-    /// <param name="sender">Clicked row action button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
     void OnRowActionClick(object sender, RoutedEventArgs arguments) =>
         RunSafely(() =>
         {
@@ -818,21 +706,12 @@ public partial class ProgramListWindow : Window
             }
         }, operationName: nameof(OnRowActionClick));
 
-    /// <summary>Filters the running-programs list whenever the search box text changes.</summary>
-    /// <param name="sender">Search text box.</param>
-    /// <param name="arguments">Text-changed event arguments.</param>
     void OnSearchChanged(object sender, TextChangedEventArgs arguments) =>
         RunSafely(ApplyProgramSearch, operationName: nameof(OnSearchChanged));
 
-    /// <summary>Re-enumerates active user-facing processes when Refresh is clicked.</summary>
-    /// <param name="sender">Clicked Refresh button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
     async void OnRefreshClick(object sender, RoutedEventArgs arguments) =>
         await RunSafelyAsync(_ => RefreshRunningAsync(), operationName: nameof(OnRefreshClick));
 
-    /// <summary>Opens a file picker allowing the user to add one or more <c>.exe</c> files from disk.</summary>
-    /// <param name="sender">Clicked Browse button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
     void OnBrowseClick(object sender, RoutedEventArgs arguments) =>
         RunSafely(() =>
         {
@@ -855,14 +734,8 @@ public partial class ProgramListWindow : Window
             }
         }, operationName: nameof(OnBrowseClick));
 
-    /// <summary>Updates placeholder visibility when the manual domain input box changes.</summary>
-    /// <param name="sender">Domain input text box.</param>
-    /// <param name="arguments">Text-changed event arguments.</param>
     void OnDomainInputTextChanged(object sender, TextChangedEventArgs arguments) => UpdateDomainPlaceholder();
 
-    /// <summary>Submits the manual domain input box when the user presses Enter.</summary>
-    /// <param name="sender">Domain input text box.</param>
-    /// <param name="arguments">Key-down event arguments.</param>
     void OnDomainInputKeyDown(object sender, KeyEventArgs arguments)
     {
         if (arguments.Key == Key.Enter)
@@ -872,31 +745,22 @@ public partial class ProgramListWindow : Window
         }
     }
 
-    /// <summary>Validates and adds the manually entered domain or IP rule when Add is clicked.</summary>
-    /// <param name="sender">Clicked Add button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
     void OnAddWebsiteClick(object sender, RoutedEventArgs arguments) =>
         RunSafely(AddWebsiteFromInput, operationName: nameof(OnAddWebsiteClick));
 
-    /// <summary>Persists a scope change when the user flips a saved website row's scope dropdown.</summary>
-    /// <param name="sender">Row scope combo box.</param>
-    /// <param name="arguments">Selection-changed event arguments.</param>
     void OnWebsiteScopeChanged(object sender, SelectionChangedEventArgs arguments)
     {
         if (IsRebuildingWebsiteRows ||
             Settings.IsDefaultProfile ||
-            sender is not ComboBox { DataContext: WebsiteRuleRow row, SelectedItem: ScopeOption option } ||
-            option.IncludeSubdomains == row.IncludeSubdomains)
+            sender is not ComboBox { DataContext: WebsiteRuleRow row, SelectedItem: SelectionOption<bool> option } ||
+            option.Value == row.IncludeSubdomains)
         {
             return;
         }
 
-        RunSafely(() => UpdateWebsiteScope(row.Domain, option.IncludeSubdomains), operationName: nameof(OnWebsiteScopeChanged));
+        RunSafely(() => UpdateWebsiteScope(row.Domain, option.Value), operationName: nameof(OnWebsiteScopeChanged));
     }
 
-    /// <summary>Removes the clicked row's website rule from the active filter list.</summary>
-    /// <param name="sender">Clicked row Remove button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
     void OnRemoveWebsiteClick(object sender, RoutedEventArgs arguments) =>
         RunSafely(() =>
         {
@@ -906,61 +770,11 @@ public partial class ProgramListWindow : Window
             }
         }, operationName: nameof(OnRemoveWebsiteClick));
 
-    /// <summary>Filters recent domain observations whenever the recent-domains search box text changes.</summary>
-    /// <param name="sender">Recent domains search text box.</param>
-    /// <param name="arguments">Text-changed event arguments.</param>
-    void OnRecentSearchChanged(object sender, TextChangedEventArgs arguments) =>
-        RunSafely(ApplyRecentSearch, operationName: nameof(OnRecentSearchChanged));
-
-    /// <summary>Reloads recent domain observations from <see cref="DomainRouter"/>.</summary>
-    /// <param name="sender">Clicked Refresh button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
-    void OnRefreshRecentClick(object sender, RoutedEventArgs arguments) =>
-        RunSafely(RefreshRecentDomains, operationName: nameof(OnRefreshRecentClick));
-
-    /// <summary>Clears all in-memory recent domain observations and refreshes the view.</summary>
-    /// <param name="sender">Clicked Clear button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
-    void OnClearRecentClick(object sender, RoutedEventArgs arguments) =>
-        RunSafely(() =>
-        {
-            DomainRouter.ClearRecentDomains();
-            RefreshRecentDomains();
-        }, operationName: nameof(OnClearRecentClick));
-
-    /// <summary>Adds the clicked recent domain to the active filter list using the currently selected add scope.</summary>
-    /// <param name="sender">Clicked row Add button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
-    void OnAddRecentDomainClick(object sender, RoutedEventArgs arguments) =>
-        RunSafely(() =>
-        {
-            if ((sender as FrameworkElement)?.DataContext is not RecentDomainRow row)
-            {
-                return;
-            }
-
-            bool includeSubdomains = AddScopeCombo.SelectedItem is not ScopeOption option || option.IncludeSubdomains;
-            _ = AddWebsiteRule(row.Domain, includeSubdomains);
-        }, operationName: nameof(OnAddRecentDomainClick));
-
-    /// <summary>Closes the unified filter editor dialog.</summary>
-    /// <param name="sender">Clicked Close button.</param>
-    /// <param name="arguments">Click routed event arguments.</param>
     void OnCloseClick(object sender, RoutedEventArgs arguments) => Close();
 
     #endregion
 
     #region Row Models
-
-    /// <summary>Dropdown choice mapping one <see cref="FilterListKind"/> to its localized title.</summary>
-    /// <param name="Kind">Targeted filter list.</param>
-    /// <param name="Label">Localized list title.</param>
-    sealed record FilterListOption(FilterListKind Kind, string Label);
-
-    /// <summary>Dropdown choice mapping a subdomain-matching flag to its localized label.</summary>
-    /// <param name="IncludeSubdomains"><c>true</c> to match subdomains; <c>false</c> for exact host only.</param>
-    /// <param name="Label">Localized scope caption.</param>
-    public sealed record ScopeOption(bool IncludeSubdomains, string Label);
 
     /// <summary>WPF data-bound row model representing one entry in either the saved or running program list.</summary>
     /// <param name="path">Executable path shown and added/removed on action click.</param>
@@ -1011,13 +825,15 @@ public partial class ProgramListWindow : Window
     /// <param name="canEdit">Whether the active profile permits editing.</param>
     /// <param name="scopeOptions">Localized scope dropdown items.</param>
     /// <param name="removeText">Localized Remove button label.</param>
+    /// <param name="removeTooltip">Localized tooltip shown on the Remove button.</param>
     public sealed class WebsiteRuleRow(
         string domain,
         bool includeSubdomains,
         bool isIpLiteral,
         bool canEdit,
-        IReadOnlyList<ScopeOption> scopeOptions,
-        string removeText)
+        IReadOnlyList<SelectionOption<bool>> scopeOptions,
+        string removeText,
+        string removeTooltip)
     {
         /// <summary>Normalized domain or IP literal.</summary>
         public string Domain { get; } = domain;
@@ -1035,42 +851,16 @@ public partial class ProgramListWindow : Window
         public bool CanChangeScope => !IsIpLiteral && CanEdit;
 
         /// <summary>Localized scope dropdown choices.</summary>
-        public IReadOnlyList<ScopeOption> ScopeOptions { get; } = scopeOptions;
+        public IReadOnlyList<SelectionOption<bool>> ScopeOptions { get; } = scopeOptions;
 
         /// <summary>Zero-based dropdown index matching <see cref="IncludeSubdomains"/> (forced to exact for IP literals).</summary>
         public int SelectedScopeIndex => !IsIpLiteral && IncludeSubdomains ? 0 : 1;
 
         /// <summary>Localized Remove button caption.</summary>
         public string RemoveText { get; } = removeText;
-    }
 
-    /// <summary>WPF data-bound row model representing one recently observed hostname.</summary>
-    /// <param name="domain">Normalized observed hostname.</param>
-    /// <param name="routeLabel">Localized last routing action caption.</param>
-    /// <param name="routeBrush">Accent brush representing the last routing action.</param>
-    /// <param name="actionText">Localized Add or Already listed button caption.</param>
-    /// <param name="actionEnabled">Whether the Add button is currently enabled.</param>
-    public sealed class RecentDomainRow(
-        string domain,
-        string routeLabel,
-        Brush routeBrush,
-        string actionText,
-        bool actionEnabled)
-    {
-        /// <summary>Normalized observed hostname.</summary>
-        public string Domain { get; } = domain;
-
-        /// <summary>Localized last routing decision label.</summary>
-        public string RouteLabel { get; } = routeLabel;
-
-        /// <summary>Foreground brush reflecting the last routing decision.</summary>
-        public Brush RouteBrush { get; } = routeBrush;
-
-        /// <summary>Localized action button caption.</summary>
-        public string ActionText { get; } = actionText;
-
-        /// <summary>Whether the action button is clickable.</summary>
-        public bool ActionEnabled { get; } = actionEnabled;
+        /// <summary>Localized tooltip text for the Remove button.</summary>
+        public string RemoveTooltip { get; } = removeTooltip;
     }
 
     #endregion
