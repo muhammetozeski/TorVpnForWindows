@@ -310,13 +310,11 @@ public sealed class DomainRouter : IAsyncDisposable
                 return;
             }
 
-            // For Tor, pass the domain name (ATYP=0x03) so exit relay resolves remotely without local DNS exposure.
-            // For Direct, dial the already-resolved targetIp when available to avoid a redundant second DoH lookup.
-            string dialTarget = action == WebsiteAction.Direct
-                ? (!string.IsNullOrWhiteSpace(targetIp) ? targetIp : effectiveHost ?? string.Empty)
-                : (!string.IsNullOrWhiteSpace(effectiveHost) && !IPAddress.TryParse(effectiveHost, out _)
-                    ? effectiveHost
-                    : targetIp ?? effectiveHost ?? string.Empty);
+            // Pass the hostname (ATYP=0x03) whenever known: Tor resolves remotely at the exit relay, while
+            // sing-box direct-bridge-in resolves over encrypted direct-dns DoH (avoiding stale Tor-exit CDN IPs).
+            string dialTarget = !string.IsNullOrWhiteSpace(effectiveHost) && !IPAddress.TryParse(effectiveHost, out _)
+                ? effectiveHost
+                : targetIp ?? effectiveHost ?? string.Empty;
             if (string.IsNullOrWhiteSpace(dialTarget) || targetPort is <= 0 or > 65535)
             {
                 return;
