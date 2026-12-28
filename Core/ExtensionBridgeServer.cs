@@ -6,21 +6,24 @@ namespace TorVpnForWindows.Core;
 /// <summary>
 /// Loopback-only authenticated HTTP/JSON server pairing the companion Chrome MV3 extension with
 /// <see cref="SettingsValues.TunnelLists"/> (left-click VPN exception toggle), master website-rule
-/// active/passive toggling, and opening the detailed desktop filter selector on right-click.
+/// active/passive toggling, and opening any of the four desktop filter windows on right-click.
+/// Uses a per-installation random loopback port by default so local web pages cannot fingerprint a fixed port.
 /// </summary>
 [ShowInUISection(AdvancedSection.ProcessesAndLogging, Order = 35)]
 public sealed class ExtensionBridgeServer : IAsyncDisposable
 {
     const bool IsLogEnabled = true;
     const int PortProbeCount = 10;
+    const int RandomPortMin = 20000;
+    const int RandomPortMaxExclusive = 60000;
     const int MaxRequestHeaderBytes = 16384;
     const int MaxRequestBodyBytes = 8192;
     const string TokenHeaderName = "x-torvpn-token";
     const string AllowedOriginPrefix = "chrome-extension://";
 
-    /// <summary>Preferred loopback port probed first when starting the extension API listener.</summary>
-    [ShowInUI(Min = 1024, Max = 65535, Order = 1)]
-    public static int PreferredPort = 19255;
+    /// <summary>Explicit loopback port override (<c>0</c> = per-installation random port stored alongside the token).</summary>
+    [ShowInUI(Min = 0, Max = 65535, Order = 1)]
+    public static int PreferredPort = 0;
 
     static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -36,6 +39,7 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
     readonly CancellationTokenSource ShutdownCancellation = new();
     readonly byte[] ExpectedTokenBytes;
     readonly string AllowedOrigin;
+    readonly int SavedRandomPort;
 
     TcpListener? Listener;
     Task? AcceptLoopTask;
@@ -54,21 +58,30 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
     {
         Settings = settings;
         VpnStateProvider = vpnStateProvider;
-        Token = string.IsNullOrWhiteSpace(tokenOverride) ? LoadOrCreateToken() : tokenOverride.Trim();
+        if (!string.IsNullOrWhiteSpace(tokenOverride))
+        {
+            Token = tokenOverride.Trim();
+            SavedRandomPort = 0;
+        }
+        else
+        {
+            (SavedRandomPort, Token) = LoadOrCreateEndpointCredentials();
+        }
+
         ExpectedTokenBytes = Encoding.UTF8.GetBytes(Token);
         AllowedOrigin = AllowedOriginPrefix + (string.IsNullOrWhiteSpace(expectedExtensionId)
             ? AppConstants.ChromeExtensionId
             : expectedExtensionId.Trim());
     }
 
-    /// <summary>Raised when the Chrome extension requests opening the desktop detailed filter selector for an active tab URL.</summary>
-    public event Action<string?>? OpenFilterSelectorRequested;
+    /// <summary>Raised when the Chrome extension requests opening one of the four desktop filter windows for an active tab domain.</summary>
+    public event Action<FilterListKind, string?>? OpenFilterSelectorRequested;
 
     /// <summary>Actual loopback TCP port bound by this server instance.</summary>
     public int ActivePort { get; private set; }
 
     /// <summary>Starts the loopback HTTP listener and optionally unpacks/pairs <c>AppData\ChromeExtension</c>.</summary>
-    /// <param name="portOverride">Optional explicit port (<c>0</c> = ephemeral; <c>null</c> = probe <see cref="PreferredPort"/>).</param>
+    /// <param name="portOverride">Optional explicit port (<c>0</c> = ephemeral; <c>null</c> = configured or per-install random port).</param>
     /// <param name="syncExtensionFiles">Whether to extract and write <c>config.js</c>.</param>
     public void Start(int? portOverride = null, bool syncExtensionFiles = true)
     {
@@ -77,7 +90,7 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
             return;
         }
 
-        TcpListener bound = BindListener(portOverride);
+        TcpListener bound = BindListener(portOverride, SavedRandomPort);
         ActivePort = ((IPEndPoint)bound.LocalEndpoint).Port;
         Listener = bound;
         if (syncExtensionFiles)
@@ -138,7 +151,7 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
         Log("ExtensionBridgeServer stopped", isRun: IsLogEnabled);
     }
 
-    static TcpListener BindListener(int? portOverride)
+    static TcpListener BindListener(int? portOverride, int savedRandomPort)
     {
         if (portOverride is int explicitPort)
         {
@@ -147,16 +160,20 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
             return listener;
         }
 
-        int startPort = Math.Clamp(PreferredPort, 1024, 65535 - PortProbeCount);
-        for (int offset = 0; offset < PortProbeCount; offset++)
+        int preferred = PreferredPort >= 1024 ? PreferredPort : savedRandomPort;
+        if (preferred >= 1024)
         {
-            try
+            int startPort = Math.Clamp(preferred, 1024, 65535 - PortProbeCount);
+            for (int offset = 0; offset < PortProbeCount; offset++)
             {
-                var attempt = new TcpListener(IPAddress.Loopback, startPort + offset);
-                attempt.Start();
-                return attempt;
+                try
+                {
+                    var attempt = new TcpListener(IPAddress.Loopback, startPort + offset);
+                    attempt.Start();
+                    return attempt;
+                }
+                catch (SocketException) { }
             }
-            catch (SocketException) { }
         }
 
         var fallback = new TcpListener(IPAddress.Loopback, 0);
@@ -164,20 +181,36 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
         return fallback;
     }
 
-    static string LoadOrCreateToken()
+    static (int Port, string Token) LoadOrCreateEndpointCredentials()
     {
+        string? existingToken = null;
+        int existingPort = 0;
         try
         {
-            if (File.Exists(AppPaths.ExtensionTokenFile) && File.ReadAllText(AppPaths.ExtensionTokenFile).Trim() is { Length: >= 32 } existing)
+            if (File.Exists(AppPaths.ExtensionTokenFile))
             {
-                return existing;
+                string raw = File.ReadAllText(AppPaths.ExtensionTokenFile).Trim();
+                int separator = raw.IndexOf(':');
+                if (separator > 0 &&
+                    int.TryParse(raw[..separator], NumberStyles.None, CultureInfo.InvariantCulture, out int parsedPort) &&
+                    parsedPort is >= 1024 and <= 65535 &&
+                    raw[(separator + 1)..].Trim() is { Length: >= 32 } parsedToken)
+                {
+                    return (parsedPort, parsedToken);
+                }
+
+                if (separator < 0 && raw.Length >= 32)
+                {
+                    existingToken = raw;
+                }
             }
         }
         catch { }
 
-        string generated = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        AtomicFile.WriteAllText(AppPaths.ExtensionTokenFile, generated, writeThrough: true);
-        return generated;
+        int port = existingPort >= 1024 ? existingPort : RandomNumberGenerator.GetInt32(RandomPortMin, RandomPortMaxExclusive);
+        string token = existingToken ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        AtomicFile.WriteAllText(AppPaths.ExtensionTokenFile, $"{port}:{token}", writeThrough: true);
+        return (port, token);
     }
 
     async Task AcceptLoopAsync(TcpListener listener, CancellationToken token)
@@ -260,7 +293,7 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
                 return (400, "Bad Request", JsonSerializer.Serialize(new { error = "Invalid or Tor-only hostname." }, JsonOptions));
 
             Settings.Set(SettingDefinitions.TunnelLists, updatedTunnel);
-            Log($"Chrome extension {(added ? "added" : "removed")} tunnel blacklist exception '{affectedDomain}'", isRun: IsLogEnabled);
+            Log($"Chrome extension {(added ? "added" : "removed")} tunnel blacklist exception", isRun: IsLogEnabled);
             return (200, "OK", BuildStatusJson(targetUrl, added, affectedDomain));
         }
 
@@ -282,11 +315,14 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
         if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
             request.Path.Equals("/api/websites/open-selector", StringComparison.OrdinalIgnoreCase))
         {
-            string? targetUrl = TryDeserialize<UrlPayload>(request.Body)?.Url;
-            string? cleanDomain = DomainRules.ExtractQuickSiteRule(targetUrl)?.Domain;
-            OpenFilterSelectorRequested?.Invoke(cleanDomain);
-            Log($"Chrome extension requested detailed filter selector (domain='{cleanDomain ?? "none"}')", isRun: IsLogEnabled);
-            return (200, "OK", BuildStatusJson(targetUrl));
+            SelectorPayload? payload = TryDeserialize<SelectorPayload>(request.Body);
+            FilterListKind targetKind = Enum.TryParse(payload?.List, ignoreCase: true, out FilterListKind parsedKind) && Enum.IsDefined(parsedKind)
+                ? parsedKind
+                : FilterListKind.TunnelBlacklist;
+            string? cleanDomain = DomainRules.ExtractQuickSiteRule(payload?.Url)?.Domain;
+            OpenFilterSelectorRequested?.Invoke(targetKind, cleanDomain);
+            Log($"Chrome extension requested filter editor ({targetKind})", isRun: IsLogEnabled);
+            return (200, "OK", BuildStatusJson(payload?.Url));
         }
 
         return (404, "Not Found", JsonSerializer.Serialize(new { error = "Endpoint not found." }, JsonOptions));
@@ -335,6 +371,10 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
             new StatusLabels(
                 Strings.ExtensionMenuEnabled,
                 Strings.ExtensionMenuOpenSelector,
+                Strings.ListWindowTunnelBlack,
+                Strings.ListWindowTunnelWhite,
+                Strings.ListWindowInternetBlack,
+                Strings.ListWindowInternetWhite,
                 Strings.ExtensionTooltipDefault,
                 Strings.ExtensionTooltipDisabled,
                 Strings.ExtensionTooltipDirect,
@@ -432,10 +472,15 @@ public sealed class ExtensionBridgeServer : IAsyncDisposable
 
     sealed record HttpRequestData(string Method, string Path, Dictionary<string, string> Query, Dictionary<string, string> Headers, string Body);
     sealed record UrlPayload(string? Url);
+    sealed record SelectorPayload(string? Url, string? List);
     sealed record EnabledPayload(bool Enabled);
     sealed record StatusLabels(
         string MenuEnabled,
         string MenuOpenSelector,
+        string MenuTunnelBlack,
+        string MenuTunnelWhite,
+        string MenuInternetBlack,
+        string MenuInternetWhite,
         string TooltipDefault,
         string TooltipDisabled,
         string TooltipDirect,

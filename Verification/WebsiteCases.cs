@@ -21,6 +21,7 @@ internal static class WebsiteCases
     const string TestExtensionToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const string ChromePath = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
     const ushort RecordTypeA = 1;
+    const ushort RecordTypeAaaa = 28;
     const ushort RecordTypeSvcb = 64;
     const ushort RecordTypeHttps = 65;
     const int DnsRcodeNoError = 0;
@@ -510,6 +511,17 @@ internal static class WebsiteCases
             pong.AsSpan().SequenceEqual(ping),
             "DomainRouter.UpdatePolicy preserves an unaffected open relay socket");
 
+        // Zero-RAM-history contract: DomainRouter exposes no RecentDomain members, and Tor DNS port suppresses AAAA immediately.
+        Check(
+            !typeof(DomainRouter).GetMembers(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static)
+                .Any(static member => member.Name.Contains("RecentDomain", StringComparison.OrdinalIgnoreCase)),
+            "DomainRouter stores zero RecentDomains history in RAM");
+
+        byte[] torAaaaReply = await SendUdpDnsQueryAsync(endpoints.TorDefaultDnsPort, "example.com", RecordTypeAaaa, 0x4567, cts.Token);
+        Check(
+            IsEmptyDnsReply(torAaaaReply, 0x4567, DnsRcodeNoError),
+            "DomainRouter TorDefaultDnsPort returns immediate empty NOERROR for AAAA (type 28) under ipv4_only guarantee");
+
         // UDP DNS checks on both TorDefaultDnsPort and DirectDefaultDnsPort.
         foreach ((int dnsPort, string label) in new[] { (endpoints.TorDefaultDnsPort, "TorDefaultDnsPort"), (endpoints.DirectDefaultDnsPort, "DirectDefaultDnsPort") })
         {
@@ -548,10 +560,12 @@ internal static class WebsiteCases
         string expectedHost = $"127.0.0.1:{port}";
         string expectedOrigin = $"chrome-extension://{TestExtensionId}";
 
+        FilterListKind? selectorKind = null;
         string? selectorDomain = null;
         int selectorEvents = 0;
-        server.OpenFilterSelectorRequested += domain =>
+        server.OpenFilterSelectorRequested += (kind, domain) =>
         {
+            selectorKind = kind;
             selectorDomain = domain;
             selectorEvents++;
         };
@@ -632,12 +646,13 @@ internal static class WebsiteCases
 
         RawHttpResponse openSelector = await SendRawHttpAsync(
             port, "POST", "/api/websites/open-selector", expectedHost, expectedOrigin, TestExtensionToken,
-            """{"url":"https://www.Example.COM/foo?bar=1"}""");
+            """{"list":"InternetBlacklist","url":"https://www.Example.COM/foo?bar=1"}""");
         Check(
             openSelector.StatusCode == 200 &&
             selectorEvents == 1 &&
+            selectorKind == FilterListKind.InternetBlacklist &&
             selectorDomain == "example.com",
-            "ExtensionBridgeServer POST /api/websites/open-selector fires OpenFilterSelectorRequested with normalized domain");
+            "ExtensionBridgeServer POST /api/websites/open-selector fires OpenFilterSelectorRequested with requested list and normalized domain");
     }
 
     /// <summary>Validates generated live-router <c>sing-box</c> configurations for Blacklist and Both profile shapes.</summary>

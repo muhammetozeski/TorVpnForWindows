@@ -662,14 +662,11 @@ public static class SingBoxConfigBuilder
             });
         }
 
-        List<DnsRule> dnsRules =
-        [
-            new() { DomainSuffix = OnionDomainSuffixes, Server = ResolverTag.Onion }
-        ];
-
+        List<DnsRule> dnsRules = [];
         ResolverTag dnsFinal;
         if (!useLiveRouter)
         {
+            dnsRules.Add(new() { DomainSuffix = OnionDomainSuffixes, Server = ResolverTag.Onion });
             string[] directDnsMatchers = infrastructure.Concat(direct).Distinct(StringComparer.Ordinal).ToArray();
             if (directDnsMatchers.Length > 0)
             {
@@ -680,7 +677,9 @@ public static class SingBoxConfigBuilder
         }
         else
         {
+            // Suppress HTTPS/SVCB before onion-dns so .onion lookups never trigger Tor UDP DNSPort WinSock 10054 bursts.
             dnsRules.Add(new() { QueryType = EchSuppressionQueryTypes, Action = RouteAction.Predefined, Rcode = DnsRcodeNoError });
+            dnsRules.Add(new() { DomainSuffix = OnionDomainSuffixes, Server = ResolverTag.Onion });
             if (infrastructure.Length > 0)
             {
                 dnsRules.Add(new() { ProcessPathRegex = infrastructure, Server = ResolverTag.Direct });

@@ -23,15 +23,10 @@ public sealed record DomainRouterEndpoints(
     string DirectBridgeUsername,
     string DirectBridgePassword);
 
-/// <summary>In-memory record of a recently queried or connected hostname for live UI discovery.</summary>
-/// <param name="Domain">Normalized lowercase hostname.</param>
-/// <param name="LastAction">Routing action applied when last observed.</param>
-/// <param name="LastSeenUtc">UTC timestamp of the latest observation.</param>
-public sealed record RecentDomainObservation(string Domain, WebsiteAction LastAction, DateTimeOffset LastSeenUtc);
-
 /// <summary>
 /// Live loopback TCP/DNS router enforcing unified <see cref="SettingsValues.InternetLists"/> and
-/// <see cref="SettingsValues.TunnelLists"/> website rules without restarting Tor or Wintun.
+/// <see cref="SettingsValues.TunnelLists"/> website rules without restarting Tor or Wintun, while
+/// keeping zero browsing-domain history in memory or on disk.
 /// </summary>
 [ShowInUISection(AdvancedSection.TunnelAndDns, Order = 25)]
 public sealed class DomainRouter : IAsyncDisposable
@@ -43,12 +38,14 @@ public sealed class DomainRouter : IAsyncDisposable
     const int MaxInitialBufferBytes = 16384;
     const int MaxHttpSniffBytes = 8192;
     const int DnsHeaderLength = 12;
+    const ushort RecordTypeA = 1;
+    const ushort RecordTypeAaaa = 28;
     const ushort RecordTypeSvcb = 64;
     const ushort RecordTypeHttps = 65;
     const byte DnsRcodeNoError = 0;
     const byte DnsRcodeNxDomain = 3;
     const int IpHintTtlMinutes = 2;
-    const int MaxIpHints = 4096;
+    const int MaxIpHints = 1024;
     const int RelayBufferSize = 32768;
 
     /// <summary>Maximum wait for the client's first TCP payload byte before routing without sniffing.</summary>
@@ -63,12 +60,6 @@ public sealed class DomainRouter : IAsyncDisposable
     [ShowInUI(Min = 2, Max = 60, Order = 3)]
     public static TimeSpan DnsQueryTimeout = TimeSpan.FromSeconds(10);
 
-    /// <summary>Maximum number of recent hostnames retained strictly in memory.</summary>
-    [ShowInUI(Min = 20, Max = 1000, Order = 4)]
-    public static int RecentDomainsCapacity = 200;
-
-    static readonly Lock RecentGate = new();
-    static readonly Dictionary<string, RecentDomainObservation> RecentDomainsMap = new(StringComparer.Ordinal);
     static readonly byte[] TorUserBytes = Encoding.UTF8.GetBytes(TorUsername);
     static readonly byte[] DirectUserBytes = Encoding.UTF8.GetBytes(DirectUsername);
 
@@ -128,52 +119,6 @@ public sealed class DomainRouter : IAsyncDisposable
 
     /// <summary>Active loopback ports and ephemeral SOCKS5 credentials passed to <c>sing-box</c>.</summary>
     public DomainRouterEndpoints Endpoints => ActiveEndpoints;
-
-    /// <summary>Returns in-memory recent domain observations ordered newest first.</summary>
-    public static IReadOnlyList<RecentDomainObservation> GetRecentDomains()
-    {
-        lock (RecentGate)
-        {
-            return RecentDomainsMap.Values.OrderByDescending(static entry => entry.LastSeenUtc).ToArray();
-        }
-    }
-
-    /// <summary>Clears all in-memory recent domain observations.</summary>
-    public static void ClearRecentDomains()
-    {
-        lock (RecentGate)
-        {
-            RecentDomainsMap.Clear();
-        }
-    }
-
-    /// <summary>Records a normalized non-IP hostname and its last routing decision in memory.</summary>
-    /// <param name="domain">Observed hostname.</param>
-    /// <param name="action">Routing action applied.</param>
-    public static void RecordDomain(string? domain, WebsiteAction action)
-    {
-        if (!DomainRules.TryNormalizeDomain(domain, out string normalized, out _, out bool isIpLiteral) || isIpLiteral)
-        {
-            return;
-        }
-
-        int capacity = Math.Clamp(RecentDomainsCapacity, 20, 1000);
-        lock (RecentGate)
-        {
-            RecentDomainsMap[normalized] = new RecentDomainObservation(normalized, action, DateTimeOffset.UtcNow);
-            if (RecentDomainsMap.Count > capacity)
-            {
-                foreach (string stale in RecentDomainsMap.Values
-                    .OrderBy(static item => item.LastSeenUtc)
-                    .Take(RecentDomainsMap.Count - capacity)
-                    .Select(static item => item.Domain)
-                    .ToArray())
-                {
-                    RecentDomainsMap.Remove(stale);
-                }
-            }
-        }
-    }
 
     /// <summary>Starts TCP SOCKS5 and dual UDP DNS loopback listeners and reserves a conflict-free <c>direct-bridge-in</c> port.</summary>
     public void Start()
@@ -238,12 +183,20 @@ public sealed class DomainRouter : IAsyncDisposable
         var next = new UnifiedWebsitePolicy(settings);
         ActivePolicy = next;
 
+        foreach (KeyValuePair<string, IpHintEntry> cached in IpHintCache)
+        {
+            if (!next.HasExplicitRuleFor(cached.Value.Domain))
+            {
+                IpHintCache.TryRemove(cached.Key, out _);
+            }
+        }
+
         int evicted = 0;
         foreach (KeyValuePair<long, ActiveRelayConnection> entry in ActiveConnections)
         {
             ActiveRelayConnection connection = entry.Value;
-            WebsiteAction before = previous.Decide(connection.Host, connection.TargetIp, connection.ProgramUsesTorByDefault);
-            WebsiteAction after = next.Decide(connection.Host, connection.TargetIp, connection.ProgramUsesTorByDefault);
+            WebsiteAction before = previous.Decide(connection.MatchedRuleHost, connection.TargetIp, connection.ProgramUsesTorByDefault);
+            WebsiteAction after = next.Decide(connection.MatchedRuleHost, connection.TargetIp, connection.ProgramUsesTorByDefault);
             if (before != after && ActiveConnections.TryRemove(entry.Key, out ActiveRelayConnection? removed))
             {
                 removed.Dispose();
@@ -292,6 +245,7 @@ public sealed class DomainRouter : IAsyncDisposable
         try { tcp?.Stop(); } catch { }
         try { torDns?.Dispose(); } catch { }
         try { directDns?.Dispose(); } catch { }
+        IpHintCache.Clear();
         foreach (KeyValuePair<long, ActiveRelayConnection> entry in ActiveConnections)
         {
             if (ActiveConnections.TryRemove(entry.Key, out ActiveRelayConnection? connection))
@@ -351,27 +305,26 @@ public sealed class DomainRouter : IAsyncDisposable
             (byte[] initialPayload, string? sniffedHost) = await CaptureAndSniffAsync(clientStream, shutdownToken).ConfigureAwait(false);
             string? effectiveHost = sniffedHost ?? targetDomain ?? (targetIp is not null ? LookupIpHint(targetIp) : null);
             WebsiteAction action = ActivePolicy.Decide(effectiveHost, targetIp, programUsesTorByDefault);
-            if (!string.IsNullOrWhiteSpace(effectiveHost))
-            {
-                RecordDomain(effectiveHost, action);
-            }
-
             if (action == WebsiteAction.Block)
             {
                 return;
             }
 
-            string dialHost = !string.IsNullOrWhiteSpace(effectiveHost) && !IPAddress.TryParse(effectiveHost, out _)
-                ? effectiveHost
-                : targetIp ?? effectiveHost ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(dialHost) || targetPort is <= 0 or > 65535)
+            // For Tor, pass the domain name (ATYP=0x03) so exit relay resolves remotely without local DNS exposure.
+            // For Direct, dial the already-resolved targetIp when available to avoid a redundant second DoH lookup.
+            string dialTarget = action == WebsiteAction.Direct
+                ? (!string.IsNullOrWhiteSpace(targetIp) ? targetIp : effectiveHost ?? string.Empty)
+                : (!string.IsNullOrWhiteSpace(effectiveHost) && !IPAddress.TryParse(effectiveHost, out _)
+                    ? effectiveHost
+                    : targetIp ?? effectiveHost ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(dialTarget) || targetPort is <= 0 or > 65535)
             {
                 return;
             }
 
             upstream = action == WebsiteAction.Direct
-                ? await Socks5Protocol.ConnectUpstreamAsync(ActiveEndpoints.DirectBridgePort, ActiveEndpoints.DirectBridgeUsername, ActiveEndpoints.DirectBridgePassword, dialHost, targetPort, shutdownToken).ConfigureAwait(false)
-                : await Socks5Protocol.ConnectUpstreamAsync(TorSocksPort, null, null, dialHost, targetPort, shutdownToken).ConfigureAwait(false);
+                ? await Socks5Protocol.ConnectUpstreamAsync(ActiveEndpoints.DirectBridgePort, ActiveEndpoints.DirectBridgeUsername, ActiveEndpoints.DirectBridgePassword, dialTarget, targetPort, shutdownToken).ConfigureAwait(false)
+                : await Socks5Protocol.ConnectUpstreamAsync(TorSocksPort, null, null, dialTarget, targetPort, shutdownToken).ConfigureAwait(false);
             if (upstream is null)
             {
                 return;
@@ -601,11 +554,18 @@ public sealed class DomainRouter : IAsyncDisposable
             return;
         }
 
-        WebsiteAction action = ActivePolicy.Decide(qname, programUsesTorByDefault: programUsesTorByDefault);
-        RecordDomain(qname, action);
+        UnifiedWebsitePolicy policy = ActivePolicy;
+        WebsiteAction action = policy.Decide(qname, programUsesTorByDefault: programUsesTorByDefault);
         if (action == WebsiteAction.Block)
         {
             await SendUdpSafelyAsync(listener, remoteEndPoint, EncryptedDns.BuildEmptyWireReply(query, questionEnd, DnsRcodeNxDomain)).ConfigureAwait(false);
+            return;
+        }
+
+        // Enforce ipv4_only for Tor-bound queries (Tor exit IPv6 support is uneven; Direct queries honor AllowDirectIpv6).
+        if (qtype == RecordTypeAaaa && (action == WebsiteAction.Tor || !AllowDirectIpv6))
+        {
+            await SendUdpSafelyAsync(listener, remoteEndPoint, EncryptedDns.BuildEmptyWireReply(query, questionEnd, DnsRcodeNoError)).ConfigureAwait(false);
             return;
         }
 
@@ -622,12 +582,16 @@ public sealed class DomainRouter : IAsyncDisposable
         {
             reply[0] = query[0];
             reply[1] = query[1];
-            RecordAnswerIpHints(reply, qname);
+            if (policy.HasExplicitRuleFor(qname))
+            {
+                RecordRuleIpHints(reply, qname);
+            }
+
             await SendUdpSafelyAsync(listener, remoteEndPoint, reply).ConfigureAwait(false);
         }
     }
 
-    void RecordAnswerIpHints(byte[] reply, string qname)
+    void RecordRuleIpHints(byte[] reply, string qname)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (IpHintCache.Count >= MaxIpHints)
@@ -639,7 +603,7 @@ public sealed class DomainRouter : IAsyncDisposable
         }
 
         DateTimeOffset expires = now.AddMinutes(IpHintTtlMinutes);
-        foreach (ushort recordType in new ushort[] { 1, 28 })
+        foreach (ushort recordType in new ushort[] { RecordTypeA, RecordTypeAaaa })
         {
             (IReadOnlyList<IPAddress> addresses, _, int rcode) = EncryptedDns.ParseWireAnswerRecordsWithRcode(reply, recordType);
             if (rcode != 0) continue;
@@ -653,7 +617,11 @@ public sealed class DomainRouter : IAsyncDisposable
     string? LookupIpHint(string ip)
     {
         if (!IpHintCache.TryGetValue(ip, out IpHintEntry? entry)) return null;
-        if (entry.ExpiresUtc > DateTimeOffset.UtcNow) return entry.Domain;
+        if (entry.ExpiresUtc > DateTimeOffset.UtcNow && ActivePolicy.HasExplicitRuleFor(entry.Domain))
+        {
+            return entry.Domain;
+        }
+
         IpHintCache.TryRemove(ip, out _);
         return null;
     }
@@ -666,7 +634,7 @@ public sealed class DomainRouter : IAsyncDisposable
     sealed record IpHintEntry(string Domain, DateTimeOffset ExpiresUtc);
 
     sealed class ActiveRelayConnection(
-        string? host,
+        string? matchedRuleHost,
         string? targetIp,
         bool programUsesTorByDefault,
         TcpClient client,
@@ -675,7 +643,7 @@ public sealed class DomainRouter : IAsyncDisposable
         readonly CancellationTokenSource RelayCancellation = new();
         int Disposed;
 
-        public readonly string? Host = host;
+        public readonly string? MatchedRuleHost = matchedRuleHost;
         public readonly string? TargetIp = targetIp;
         public readonly bool ProgramUsesTorByDefault = programUsesTorByDefault;
         public CancellationToken Token => RelayCancellation.Token;

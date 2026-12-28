@@ -1,11 +1,14 @@
 import { API_PORT, API_TOKEN } from "./config.js";
 
 const MENU_ID_ENABLED = "torvpn-toggle-enabled";
-const MENU_ID_OPEN_SELECTOR = "torvpn-open-selector";
+const MENU_ID_PARENT = "torvpn-open-selector";
+const MENU_LIST_MAP = {
+  "torvpn-list-tunnel-black": "TunnelBlacklist",
+  "torvpn-list-tunnel-white": "TunnelWhitelist",
+  "torvpn-list-internet-black": "InternetBlacklist",
+  "torvpn-list-internet-white": "InternetWhitelist"
+};
 const BASE_URL = `http://127.0.0.1:${API_PORT}`;
-
-const DEFAULT_MENU_ENABLED_TITLE = "Website rules active";
-const DEFAULT_MENU_OPEN_SELECTOR_TITLE = "Detailed filter selection (open in VPN app)…";
 
 const ICONS_ACTIVE = {
   16: "icons/icon-16.png",
@@ -29,59 +32,10 @@ const ICONS_DISABLED = {
 };
 
 let menuQueue = Promise.resolve();
-
-function runMenuTask(task) {
-  menuQueue = menuQueue.then(task, task);
-  return menuQueue;
-}
-
-function removeAllMenuItems() {
-  return new Promise((resolve) => {
-    chrome.contextMenus.removeAll(() => {
-      void chrome.runtime.lastError;
-      resolve();
-    });
-  });
-}
-
-function createMenuItem(createProperties) {
-  return new Promise((resolve) => {
-    chrome.contextMenus.create(createProperties, () => {
-      void chrome.runtime.lastError;
-      resolve();
-    });
-  });
-}
-
-function updateMenuItem(id, updateProperties) {
-  return new Promise((resolve) => {
-    chrome.contextMenus.update(id, updateProperties, () => {
-      resolve(!chrome.runtime.lastError);
-    });
-  });
-}
-
-async function createAllMenuItems(enabledTitle, enabledChecked, openSelectorTitle) {
-  await removeAllMenuItems();
-  await createMenuItem({
-    id: MENU_ID_ENABLED,
-    title: enabledTitle,
-    type: "checkbox",
-    checked: enabledChecked,
-    contexts: ["action"]
-  });
-  await createMenuItem({
-    id: MENU_ID_OPEN_SELECTOR,
-    title: openSelectorTitle,
-    type: "normal",
-    contexts: ["action"]
-  });
-}
+let menuCreated = false;
 
 async function apiRequest(path, method = "GET", body = null) {
-  const headers = {
-    "X-TorVpn-Token": API_TOKEN
-  };
+  const headers = { "X-TorVpn-Token": API_TOKEN };
   const init = { method, headers };
   if (body !== null) {
     headers["Content-Type"] = "application/json";
@@ -94,33 +48,86 @@ async function apiRequest(path, method = "GET", body = null) {
   return await response.json();
 }
 
-function ensureContextMenu(
-  enabledTitle = DEFAULT_MENU_ENABLED_TITLE,
-  enabledChecked = true,
-  openSelectorTitle = DEFAULT_MENU_OPEN_SELECTOR_TITLE
-) {
-  return runMenuTask(async () => {
-    await createAllMenuItems(enabledTitle, enabledChecked, openSelectorTitle);
-  });
+function defaultLabels() {
+  return {
+    menuEnabled: "Website rules active",
+    menuOpenSelector: "Add/edit in filter list…",
+    menuTunnelBlack: "Tunnel black list (VPN exception)",
+    menuTunnelWhite: "Tunnel white list",
+    menuInternetBlack: "Internet black list (block)",
+    menuInternetWhite: "Internet white list"
+  };
 }
 
-function updateContextMenu(
-  enabledTitle = DEFAULT_MENU_ENABLED_TITLE,
-  enabledChecked = true,
-  openSelectorTitle = DEFAULT_MENU_OPEN_SELECTOR_TITLE
-) {
-  return runMenuTask(async () => {
-    const updatedEnabled = await updateMenuItem(MENU_ID_ENABLED, {
-      title: enabledTitle,
-      checked: enabledChecked
+function enqueueMenu(task) {
+  menuQueue = menuQueue.then(task, task);
+  return menuQueue;
+}
+
+function rebuildContextMenu(labels = defaultLabels(), checked = true) {
+  return enqueueMenu(() => new Promise((resolve) => {
+    chrome.contextMenus.removeAll(() => {
+      void chrome.runtime.lastError;
+      chrome.contextMenus.create({
+        id: MENU_ID_ENABLED,
+        title: labels.menuEnabled || "Website rules active",
+        type: "checkbox",
+        checked: Boolean(checked),
+        contexts: ["action"]
+      }, () => { void chrome.runtime.lastError; });
+
+      chrome.contextMenus.create({
+        id: MENU_ID_PARENT,
+        title: labels.menuOpenSelector || "Add/edit in filter list…",
+        type: "normal",
+        contexts: ["action"]
+      }, () => { void chrome.runtime.lastError; });
+
+      const children = [
+        ["torvpn-list-tunnel-black", labels.menuTunnelBlack || "Tunnel black list"],
+        ["torvpn-list-tunnel-white", labels.menuTunnelWhite || "Tunnel white list"],
+        ["torvpn-list-internet-black", labels.menuInternetBlack || "Internet black list"],
+        ["torvpn-list-internet-white", labels.menuInternetWhite || "Internet white list"]
+      ];
+      for (const [id, title] of children) {
+        chrome.contextMenus.create({
+          id,
+          parentId: MENU_ID_PARENT,
+          title,
+          type: "normal",
+          contexts: ["action"]
+        }, () => { void chrome.runtime.lastError; });
+      }
+      menuCreated = true;
+      resolve();
     });
-    const updatedSelector = await updateMenuItem(MENU_ID_OPEN_SELECTOR, {
-      title: openSelectorTitle
+  }));
+}
+
+function syncContextMenu(labels, checked) {
+  if (!menuCreated) {
+    return rebuildContextMenu(labels, checked);
+  }
+  return enqueueMenu(() => new Promise((resolve) => {
+    chrome.contextMenus.update(MENU_ID_ENABLED, {
+      title: labels.menuEnabled || "Website rules active",
+      checked: Boolean(checked)
+    }, () => {
+      if (chrome.runtime.lastError) {
+        menuCreated = false;
+        resolve(rebuildContextMenu(labels, checked));
+        return;
+      }
+      chrome.contextMenus.update(MENU_ID_PARENT, { title: labels.menuOpenSelector || "Add/edit in filter list…" }, () => { void chrome.runtime.lastError; });
+      chrome.contextMenus.update("torvpn-list-tunnel-black", { title: labels.menuTunnelBlack || "Tunnel black list" }, () => { void chrome.runtime.lastError; });
+      chrome.contextMenus.update("torvpn-list-tunnel-white", { title: labels.menuTunnelWhite || "Tunnel white list" }, () => { void chrome.runtime.lastError; });
+      chrome.contextMenus.update("torvpn-list-internet-black", { title: labels.menuInternetBlack || "Internet black list" }, () => { void chrome.runtime.lastError; });
+      chrome.contextMenus.update("torvpn-list-internet-white", { title: labels.menuInternetWhite || "Internet white list" }, () => {
+        void chrome.runtime.lastError;
+        resolve();
+      });
     });
-    if (!updatedEnabled || !updatedSelector) {
-      await createAllMenuItems(enabledTitle, enabledChecked, openSelectorTitle);
-    }
-  });
+  }));
 }
 
 function isHttpUrl(url) {
@@ -136,12 +143,8 @@ async function applyTabStatus(tabId, status) {
     return;
   }
 
-  const labels = status.labels || {};
-  await updateContextMenu(
-    labels.menuEnabled || DEFAULT_MENU_ENABLED_TITLE,
-    Boolean(status.enabled),
-    labels.menuOpenSelector || DEFAULT_MENU_OPEN_SELECTOR_TITLE
-  );
+  const labels = status.labels || defaultLabels();
+  await syncContextMenu(labels, Boolean(status.enabled));
 
   if (!status.enabled) {
     await chrome.action.setIcon({ tabId, path: ICONS_DISABLED });
@@ -201,12 +204,12 @@ async function refreshActiveTab() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  void ensureContextMenu();
+  void rebuildContextMenu();
   void refreshActiveTab();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  void ensureContextMenu();
+  void rebuildContextMenu();
   void refreshActiveTab();
 });
 
@@ -216,10 +219,8 @@ chrome.action.onClicked.addListener(async (tab) => {
   }
   if (!isHttpUrl(tab.url)) {
     try {
-      await apiRequest("/api/websites/open-selector", "POST", { url: "" });
-    } catch {
-      await applyTabStatus(tab.id, null);
-    }
+      await apiRequest("/api/websites/open-selector", "POST", { url: "", list: "TunnelBlacklist" });
+    } catch { }
     return;
   }
   try {
@@ -233,8 +234,12 @@ chrome.action.onClicked.addListener(async (tab) => {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === MENU_ID_ENABLED) {
     try {
-      await apiRequest("/api/websites/enabled", "POST", { enabled: Boolean(info.checked) });
-      await refreshActiveTab();
+      const status = await apiRequest("/api/websites/enabled", "POST", { enabled: Boolean(info.checked) });
+      if (tab && typeof tab.id === "number") {
+        await applyTabStatus(tab.id, status);
+      } else {
+        await refreshActiveTab();
+      }
     } catch {
       if (tab && typeof tab.id === "number") {
         await applyTabStatus(tab.id, null);
@@ -243,20 +248,18 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
 
-  if (info.menuItemId === MENU_ID_OPEN_SELECTOR) {
-    let targetTab = tab;
-    if (!targetTab || typeof targetTab.url !== "string") {
+  const targetList = MENU_LIST_MAP[info.menuItemId];
+  if (targetList) {
+    let activeUrl = tab && isHttpUrl(tab.url) ? tab.url : "";
+    if (!activeUrl) {
       const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-      targetTab = tabs[0];
-    }
-    const url = isHttpUrl(targetTab?.url) ? targetTab.url : "";
-    try {
-      await apiRequest("/api/websites/open-selector", "POST", { url });
-    } catch {
-      if (targetTab && typeof targetTab.id === "number") {
-        await applyTabStatus(targetTab.id, null);
+      if (tabs.length > 0 && isHttpUrl(tabs[0].url)) {
+        activeUrl = tabs[0].url;
       }
     }
+    try {
+      await apiRequest("/api/websites/open-selector", "POST", { url: activeUrl, list: targetList });
+    } catch { }
   }
 });
 
@@ -264,9 +267,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   try {
     const tab = await chrome.tabs.get(tabId);
     await refreshTab(tab);
-  } catch {
-    // Tab closed before lookup.
-  }
+  } catch { }
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {

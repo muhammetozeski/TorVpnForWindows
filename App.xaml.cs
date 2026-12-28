@@ -198,7 +198,7 @@ public partial class App : Application
         var window = new MainWindow(settings, Vpn);
         if (ExtensionBridge is not null)
         {
-            ExtensionBridge.OpenFilterSelectorRequested += domain => window.OpenWebsiteFilterSelectorFromExtension(domain);
+            ExtensionBridge.OpenFilterSelectorRequested += (kind, domain) => window.OpenWebsiteFilterSelectorFromExtension(kind, domain);
         }
 
         MainWindow = window;

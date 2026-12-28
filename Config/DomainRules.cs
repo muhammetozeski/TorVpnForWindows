@@ -439,6 +439,17 @@ public sealed class UnifiedWebsitePolicy
     /// <summary>Whether any Internet website rule (whitelist or blacklist) is currently active.</summary>
     public bool HasActiveInternetWebsiteRules => InternetWhitelist.Count > 0 || InternetBlacklist.Count > 0;
 
+    /// <summary>Checks whether <paramref name="normalizedHost"/> matches any user-configured rule so non-listed browsing domains are never cached in memory.</summary>
+    /// <param name="normalizedHost">Lowercase normalized hostname.</param>
+    /// <returns><c>true</c> only when <paramref name="normalizedHost"/> matches an active Internet or Tunnel website rule.</returns>
+    public bool HasExplicitRuleFor(string? normalizedHost) =>
+        Enabled &&
+        !string.IsNullOrEmpty(normalizedHost) &&
+        (InternetBlacklist.FindMatch(normalizedHost) is not null ||
+         InternetWhitelist.FindMatch(normalizedHost) is not null ||
+         TunnelBlacklist.FindMatch(normalizedHost) is not null ||
+         TunnelWhitelist.FindMatch(normalizedHost) is not null);
+
     /// <summary>
     /// Computes the effective <see cref="WebsiteAction"/> for a target hostname/IP arriving from a
     /// process whose program-level tunnel default is <paramref name="programUsesTorByDefault"/>.
